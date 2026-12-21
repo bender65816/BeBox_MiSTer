@@ -87,6 +87,7 @@ struct RunStats {
     uint64_t ddr_rd_1b_ops    = 0;
     uint64_t ddr_rd_4b_ops    = 0;
     uint64_t ddr_idle_checks  = 0;
+    uint64_t ddr_waitreq_chk  = 0;
 
     uint64_t total_tx() const {
         return pci_posted_wr + pci_mem_rd_1b + (pci_mem_rd_4b * 4) +
@@ -385,6 +386,14 @@ private:
     bool     ddr_nonpipe_busy_ = false;
     uint32_t ddr_wr_stall_     = 0;
     uint32_t ddr_vga_stall_    = 0;
+    bool     ddr_prev_valid_   = false;
+    bool     ddr_prev_busy_    = false;
+    bool     ddr_prev_rd_      = false;
+    bool     ddr_prev_we_      = false;
+    uint8_t  ddr_prev_burst_   = 0;
+    uint32_t ddr_prev_addr_    = 0;
+    uint8_t  ddr_prev_be_      = 0;
+    uint64_t ddr_prev_wdata_   = 0;
 
     [[noreturn]] void fail(const char* msg) {
         std::fprintf(stderr, "FAIL [%s]: %s\n", cfg_.name, msg);
@@ -1352,6 +1361,7 @@ private:
     // -----------------------------------------------------------------------
     void on_ddr_posedge(const DdrPre& p) {
         if (top_->rst_ddr) {
+            ddr_prev_valid_  = false;
             top_->ddr_busy   = 0;
             top_->ddr_rvalid = 0;
             top_->ddr_rdata  = 0;
@@ -1359,6 +1369,24 @@ private:
         }
 
         if (p.rd && p.we) fail("ddr_rd and ddr_we asserted simultaneously!");
+
+        // Avalon-MM waitrequest stability check: command/payload must hold unchanged while ddr_busy == 1
+        if (ddr_prev_valid_ && ddr_prev_busy_ && (ddr_prev_rd_ || ddr_prev_we_)) {
+            if (p.rd != ddr_prev_rd_ || p.we != ddr_prev_we_ ||
+                p.addr != ddr_prev_addr_ || p.burst != ddr_prev_burst_ ||
+                p.be != ddr_prev_be_ || (ddr_prev_we_ && p.wdata != ddr_prev_wdata_)) {
+                fail("Avalon-MM waitrequest violation: ddr_* changed/dropped while ddr_busy == 1!");
+            }
+            stats_.ddr_waitreq_chk++;
+        }
+        ddr_prev_valid_ = true;
+        ddr_prev_busy_  = p.busy;
+        ddr_prev_rd_    = p.rd;
+        ddr_prev_we_    = p.we;
+        ddr_prev_burst_ = p.burst;
+        ddr_prev_addr_  = p.addr;
+        ddr_prev_be_    = p.be;
+        ddr_prev_wdata_ = p.wdata;
 
         // Accept command on !busy
         if (!p.busy && (p.rd || p.we)) {
@@ -1548,13 +1576,15 @@ int main(int argc, char** argv) {
         grand.ddr_rd_1b_ops    += st.ddr_rd_1b_ops;
         grand.ddr_rd_4b_ops    += st.ddr_rd_4b_ops;
         grand.ddr_idle_checks  += st.ddr_idle_checks;
+        grand.ddr_waitreq_chk  += st.ddr_waitreq_chk;
     }
 
-    std::printf("=== ALL %zu SWEEPS PASSED: %llu total transactions | %llu TB ticks exact | %llu IRQ checks ===\n",
+    std::printf("=== ALL %zu SWEEPS PASSED: %llu total transactions | %llu TB ticks exact | %llu IRQ checks | %llu waitreq checks ===\n",
                 sweeps.size(),
                 static_cast<unsigned long long>(grand.total_tx()),
                 static_cast<unsigned long long>(grand.tb_ticks_recv),
-                static_cast<unsigned long long>(grand.irq_checks));
+                static_cast<unsigned long long>(grand.irq_checks),
+                static_cast<unsigned long long>(grand.ddr_waitreq_chk));
 
     if (grand.total_tx() < 50000ULL) {
         std::fprintf(stderr, "FAIL: total transactions %llu < 50000\n",

@@ -101,6 +101,36 @@ static inline uint32_t lwbrx(const volatile void *addr) {
     return v;
 }
 
+static inline uint32_t tb_read(void) {
+    uint32_t v;
+    __asm__ volatile("mftb %0" : "=r"(v));
+    return v;
+}
+
+static void delay_tb(uint32_t ticks) {
+    uint32_t start = tb_read();
+    while ((uint32_t)(tb_read() - start) < ticks) {}
+}
+
+static __attribute__((noinline)) void cmos_write(uint8_t idx, uint8_t val) {
+    out8(0x0070, idx);
+    out8(0x0071, val);
+}
+
+static __attribute__((noinline)) uint8_t cmos_read(uint8_t idx) {
+    out8(0x0070, idx);
+    return in8(0x0071);
+}
+
+static uint8_t cmos_expected_byte(uint8_t idx) {
+    if (idx == 14) return 0x42; // 'B'
+    if (idx == 15) return 0x65; // 'e'
+    if (idx == 16) return 0x42; // 'B'
+    if (idx == 17) return 0x58; // 'X'
+    if (idx == 50) return 0x42; // Non-0x19 century/boot byte
+    return (uint8_t)(((uint32_t)idx * 37U + 0x13U) & 0xFFU);
+}
+
 static void putc_com4(char c) {
     while ((in8(0x038D) & 0x20U) == 0) {}
     out8(0x0388, (uint8_t)c);
@@ -126,8 +156,8 @@ static void fail_io(uint32_t code, uint32_t got) {
 }
 
 // Execute a single SCSI CDB via NCR 53C810 SCRIPTS at BAR0 I/O 0x1000
-static uint8_t scsi_exec(uint8_t target_id, const uint8_t *cdb, uint32_t cdb_len,
-                         void *data_buf, uint32_t data_len, int is_write) {
+static __attribute__((noinline)) uint8_t scsi_exec(uint8_t target_id, const uint8_t *cdb, uint32_t cdb_len,
+                                                   void *data_buf, uint32_t data_len, int is_write) {
     volatile uint32_t *prog   = (volatile uint32_t *)0x00010000U;
     volatile uint8_t  *msg_o  = (volatile uint8_t  *)0x00010100U;
     volatile uint8_t  *cdb_b  = (volatile uint8_t  *)0x00010110U;
@@ -197,17 +227,235 @@ static uint8_t scsi_exec(uint8_t target_id, const uint8_t *cdb, uint32_t cdb_len
     return 0xFF;
 }
 
-static void wss_write(uint8_t reg, uint8_t val) {
+static __attribute__((noinline)) void wss_write(uint8_t reg, uint8_t val) {
     out8(0x0830, reg);
     out8(0x0831, val);
 }
 
-static uint8_t wss_read(uint8_t reg) {
+static __attribute__((noinline)) uint8_t wss_read(uint8_t reg) {
     out8(0x0830, reg);
     return in8(0x0831);
 }
 
+static __attribute__((noinline)) void verify_cmos_block(uint32_t err_base) {
+    uint32_t sum = 0;
+    for (uint8_t i = 14; i <= 62; i++) {
+        uint8_t got = cmos_read(i);
+        uint8_t exp = cmos_expected_byte(i);
+        if (got != exp) {
+            fail_io(err_base + ((i == 50) ? 1U : 0U),
+                    ((uint32_t)i << 16) | ((uint32_t)exp << 8) | got);
+        }
+        sum += got;
+    }
+    uint8_t cksum = cmos_read(63);
+    if (cksum != (uint8_t)(sum & 0xFFU)) {
+        fail_io(err_base + 2U, ((sum & 0xFFU) << 8) | cksum);
+    }
+}
+
+static __attribute__((noinline)) void svga_enable_640x480x32(void) {
+    // Enable Cirrus SVGA (PCI Dev 13: 0x80006804) I/O + MMIO
+    stwbrx((volatile void *)0x80000CF8U, 0x80006804U);
+    stwbrx((volatile void *)0x80000CFCU, 0x00000003U);
+
+    // Program 640x480x32-bpp (SR07=0x19, SR0F=0x38, Hidden DAC=0xC5, CR13=0xA0 -> 2560 B/row)
+    out8(0x03C4, 0x06); out8(0x03C5, 0x12);
+    out8(0x03C4, 0x07); out8(0x03C5, 0x19);
+    out8(0x03C4, 0x0F); out8(0x03C5, 0x38);
+    out8(0x03C4, 0x01); out8(0x03C5, 0x01);
+    (void)in8(0x03C8);
+    (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6);
+    out8(0x03C6, 0xC5);
+
+    out8(0x03D4, 0x01); out8(0x03D5, 79);
+    out8(0x03D4, 0x12); out8(0x03D5, 0xDF);
+    out8(0x03D4, 0x07); out8(0x03D5, 0x12);
+    out8(0x03D4, 0x0C); out8(0x03D5, 0x00);
+    out8(0x03D4, 0x0D); out8(0x03D5, 0x00);
+    out8(0x03D4, 0x1B); out8(0x03D5, 0x02);
+    out8(0x03D4, 0x13); out8(0x03D5, 0xA0);
+}
+
+static __attribute__((noinline)) void start_isa_dma_ch6(uint32_t pci_addr, uint16_t len_bytes) {
+    uint16_t cnt = (uint16_t)(len_bytes - 1U);
+    out8(0x00D4, 0x06); // Mask Ch 6
+    out8(0x00D6, 0x0A); // Demand Read (Mem->Dev), single-cycle, Ch 6
+    out8(0x04D6, 0x32); // 8-bit I/O count-by-bytes, Ch 6
+    out8(0x00D8, 0x00); // Clear byte flip-flop
+    out8(0x00C8, (uint8_t)(pci_addr & 0xFFU));
+    out8(0x00C8, (uint8_t)((pci_addr >> 8) & 0xFFU));
+    out8(0x0089, (uint8_t)((pci_addr >> 16) & 0xFFU));
+    out8(0x0489, (uint8_t)((pci_addr >> 24) & 0xFFU));
+    out8(0x00CA, (uint8_t)(cnt & 0xFFU));
+    out8(0x00CA, (uint8_t)(cnt >> 8));
+    out8(0x00D4, 0x02); // Unmask Ch 6
+}
+
+// BeOS sound.c ordering: R0 = 0x29 (TRD | I9), PEN = 1 before DMA unmask, 2 buffers w/ PI reload
+static __attribute__((noinline)) void run_sound_c_playback(uint8_t mark_start, uint8_t mark_end, uint32_t err_base) {
+    volatile int16_t *buf1 = (volatile int16_t *)0x00044000U;
+    volatile int16_t *buf2 = (volatile int16_t *)0x00045000U;
+    for (int f = 0; f < 24; f++) {
+        buf1[f * 2 + 0] = (int16_t)24000;
+        buf1[f * 2 + 1] = (int16_t)-20000;
+        buf2[f * 2 + 0] = (int16_t)-24000;
+        buf2[f * 2 + 1] = (int16_t)20000;
+    }
+    sync_mem();
+
+    wss_write(12, 0x40);        // Mode 2
+    wss_write(0x40 | 8, 0xDB);  // 16-bit BE stereo, 44.1 kHz
+    wss_write(0x40 | 9, 0x00);  // CAL=00, PEN=0, CEN=0
+    out8(0x0830, 0x00);         // Clear MCE
+    while (wss_read(11) & 0x20U) {}
+    wss_write(16, 0x80);        // OLB=1 (0 dB)
+    wss_write(2,  0x88);        // Mute AUX1
+    wss_write(3,  0x88);
+    wss_write(6,  0x00);        // DAC L 0 dB
+    wss_write(7,  0x00);        // DAC R 0 dB
+    wss_write(24, 0x00);        // Clear PI/CI/TI
+    wss_write(15, 23);          // 24 frames per PI
+    wss_write(14, 0);
+    wss_write(10, 0x02);        // IEN=1
+
+    out8(0x0C00, mark_start);
+    out8(0x00D4, 0x06);         // Keep Ch 6 masked while arming PEN=1
+    out8(0x0830, 0x29);         // TRD=1 | I9
+    out8(0x0831, 0x01);         // PEN=1 before start_isa_dma
+    start_isa_dma_ch6(0x80044000U, 96);
+
+    volatile uint32_t *int_src = (volatile uint32_t *)0x7FFFF2F0U;
+    int saw_pi = 0;
+    for (uint32_t spin = 0; spin < 400000U; spin++) {
+        if (*int_src & 0x00020000U) { saw_pi = 1; break; }
+    }
+    if (!saw_pi) fail_io(err_base + 0U, *int_src);
+    uint8_t i24_1 = wss_read(0x20 | 24);
+    if ((i24_1 & 0x10U) == 0 || (i24_1 & 0x0FU) != 0)
+        fail_io(err_base + 1U, i24_1);
+
+    // Reload DMA Ch 6 with Buffer 2 without clearing PEN, then clear PI while keeping TRD=1
+    start_isa_dma_ch6(0x80045000U, 96);
+    wss_write(0x20 | 24, i24_1 & (uint8_t)~0x10U);
+    for (uint32_t spin = 0; spin < 256U; spin++) {
+        if ((*int_src & 0x00020000U) == 0) break;
+    }
+    if (*int_src & 0x00020000U) fail_io(err_base + 2U, *int_src);
+
+    saw_pi = 0;
+    for (uint32_t spin = 0; spin < 400000U; spin++) {
+        if (*int_src & 0x00020000U) { saw_pi = 1; break; }
+    }
+    if (!saw_pi) fail_io(err_base + 3U, *int_src);
+    uint8_t i24_2 = wss_read(0x20 | 24);
+    if ((i24_2 & 0x10U) == 0 || (i24_2 & 0x0FU) != 0)
+        fail_io(err_base + 4U, i24_2);
+
+    wss_write(0x20 | 24, i24_2 & (uint8_t)~0x10U);
+    wss_write(9, 0x00);
+    if ((in8(0x00D0) & 0x04U) == 0) fail_io(err_base + 5U, 0);
+    out8(0x0C00, mark_end);
+}
+
+// r3.rom boot-menu 8042 raw Set-2 + 80 us delayed IBF poll + 8259A AEOI IRQ 1 (0xBFFFFFF0 IACK)
+static __attribute__((noinline)) void run_r3_kbd_pic_test(void) {
+    // Program 82378ZB Master 8259A PIC: ICW1=0x11, ICW2=0x00 (IRQ1->vec 0x01), ICW3=0x04, ICW4=0x03 (AEOI=1)
+    out8(0x0020, 0x11);
+    out8(0x0021, 0x00);
+    out8(0x0021, 0x04);
+    out8(0x0021, 0x03);
+    out8(0x0021, 0xFD); // Unmask only IRQ 1
+    out8(0x00A1, 0xFF); // Mask all Slave IRQs
+
+    // Drain any stale output byte before sending 0x60 Write Command Byte
+    while (in8(0x0064) & 0x01U) (void)in8(0x0060);
+
+    out8(0x0064, 0x60);
+    delay_tb(660U); // ~80 us @ 8.25 MHz TB (~2,667 clk_sys cycles: > 45 us, < 245 us)
+    uint8_t st1 = in8(0x0064);
+    uint8_t st2 = in8(0x0064);
+    int ibf_ok = ((st1 & 0x02U) != 0) && ((st2 & 0x02U) == 0);
+
+    out8(0x0060, 0x05); // cmd_byte = 0x05 (SYS=1, XLAT=0 raw Set-2, EN_IRQ1=1)
+    while (in8(0x0064) & 0x02U) {}
+
+    out8(0x0C00, 0x61); // Trigger host PS/2 Set-2 Down Arrow (make+break) + Return (make)
+
+    static const uint8_t exp_set2[6] = {0xE0, 0x72, 0xE0, 0xF0, 0x72, 0x5A};
+    volatile uint32_t *int_src = (volatile uint32_t *)0x7FFFF2F0U;
+
+    for (int i = 0; i < 6; i++) {
+        int saw_pic = 0;
+        for (uint32_t spin = 0; spin < 200000U; spin++) {
+            if (*int_src & (1U << 5)) { saw_pic = 1; break; }
+        }
+        if (!saw_pic) fail_io(0x941, (uint32_t)i);
+
+        uint8_t vec = *(volatile uint8_t *)0xBFFFFFF0U;
+        eieio();
+        if (vec != 0x01U) fail_io(0x942, ((uint32_t)i << 8) | vec);
+
+        uint8_t kst = in8(0x0064);
+        if ((kst & 0x21U) != 0x01U) fail_io(0x943, ((uint32_t)i << 8) | kst);
+
+        uint8_t sc = in8(0x0060);
+        if (sc != exp_set2[i])
+            fail_io(0x944, ((uint32_t)i << 16) | ((uint32_t)exp_set2[i] << 8) | sc);
+    }
+
+    out8(0x0021, 0xFF); // Re-mask Master PIC
+    for (uint32_t spin = 0; spin < 256U; spin++) {
+        if ((*int_src & (1U << 5)) == 0) break;
+    }
+    if (*int_src & (1U << 5)) fail_io(0x945, *int_src);
+    if (!ibf_ok) fail_io(0x940, ((uint32_t)st1 << 8) | st2);
+}
+
 void c_io_main(void) {
+    // Detect warm-reboot stage via CMOS[14..17] magic signature ("BeBX") + CMOS[64]
+    int is_warm = (cmos_read(14) == 0x42 && cmos_read(15) == 0x65 &&
+                   cmos_read(16) == 0x42 && cmos_read(17) == 0x58);
+    uint8_t boot_stage = is_warm ? cmos_read(64) : 0U;
+
+    if (boot_stage == 1U) {
+        puts_com4("[IO_TEST] Boot #2 (post-8042-0xFE): verifying CMOS [14..63]... ");
+        verify_cmos_block(0x900);
+        puts_com4("OK\n");
+
+        cmos_write(64, 0x02U);
+        svga_enable_640x480x32();
+        while ((in8(0x03DA) & 0x08U) != 0) {}
+
+        puts_com4("  Boot #2: SVGA active, requesting OSD warm_rst...\n");
+        out8(0x0C00, 0x72);
+
+        volatile uint32_t *scratch = (volatile uint32_t *)0x00060000U;
+        uint32_t idx = 0;
+        for (;;) {
+            scratch[idx & 0xFFFU] = idx ^ 0x5A5A0000U;
+            idx += 8U;
+        }
+    }
+
+    if (boot_stage == 2U) {
+        puts_com4("[IO_TEST] Boot #3 (post-OSD warm_rst): verifying CMOS [14..63]... ");
+        verify_cmos_block(0x910);
+        puts_com4("OK\n");
+
+        puts_com4("  Boot #3: post-warm-reset sound.c CS4231A playback... ");
+        run_sound_c_playback(0x73, 0x74, 0x920);
+        puts_com4("OK\n");
+
+        puts_com4("  Boot #3: r3.rom 8042 Set-2 + 80us IBF + 8259A AEOI IRQ1... ");
+        run_r3_kbd_pic_test();
+        puts_com4("OK\n");
+
+        puts_com4("[IO_TEST] ALL FULL-SYSTEM BEBOX I/O TESTS PASSED!\n");
+        out8(0x0C00, 0xA5);
+        for (;;) {}
+    }
+
     puts_com4("[IO_TEST] Starting full-system BeBox I/O regression...\n");
 
     // Enable NCR 53C810 (PCI Dev 12: 0x80006004) I/O + MMIO + Bus Master
@@ -641,26 +889,7 @@ void c_io_main(void) {
     // 7. Cirrus CL-GD5434 32-bpp TrueColor Pitch (16B CR13) & 32x32 HW Cursor
     // -----------------------------------------------------------------------
     puts_com4("  7. Cirrus CL-GD5434 32-bpp pitch & I-beam HW cursor scanout... ");
-    // Enable Cirrus SVGA (PCI Dev 13: 0x80006804) I/O + MMIO
-    stwbrx((volatile void *)0x80000CF8U, 0x80006804U);
-    stwbrx((volatile void *)0x80000CFCU, 0x00000003U);
-
-    // Program 640x480x32-bpp (SR07=0x19, SR0F=0x38, Hidden DAC=0xC5, CR13=0xA0 -> 160*16 = 2560 B/row)
-    out8(0x03C4, 0x06); out8(0x03C5, 0x12);
-    out8(0x03C4, 0x07); out8(0x03C5, 0x19);
-    out8(0x03C4, 0x0F); out8(0x03C5, 0x38);
-    out8(0x03C4, 0x01); out8(0x03C5, 0x01);
-    (void)in8(0x03C8);
-    (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6);
-    out8(0x03C6, 0xC5);
-
-    out8(0x03D4, 0x01); out8(0x03D5, 79);
-    out8(0x03D4, 0x12); out8(0x03D5, 0xDF);
-    out8(0x03D4, 0x07); out8(0x03D5, 0x12);
-    out8(0x03D4, 0x0C); out8(0x03D5, 0x00);
-    out8(0x03D4, 0x0D); out8(0x03D5, 0x00);
-    out8(0x03D4, 0x1B); out8(0x03D5, 0x02);
-    out8(0x03D4, 0x13); out8(0x03D5, 0xA0);
+    svga_enable_640x480x32();
 
     // Write distinct B,G,R,A pixels on row 0 (offset 0 & 1320), row 1 (offset 2560), and blue backdrop under cursor
     volatile uint32_t *lfb = (volatile uint32_t *)0xC0000000U;
@@ -702,7 +931,34 @@ void c_io_main(void) {
     }
     puts_com4("OK\n");
 
-    puts_com4("[IO_TEST] ALL FULL-SYSTEM BEBOX I/O TESTS PASSED!\n");
-    out8(0x0C00, 0xA5);
+    // -----------------------------------------------------------------------
+    // 8. Pre-Warm-Reset sound.c Multi-Buffer CS4231A Playback
+    // -----------------------------------------------------------------------
+    puts_com4("  8. Pre-warm-reset sound.c CS4231A (PEN before DMA + TRD + PI)... ");
+    run_sound_c_playback(0x62, 0x63, 0x800);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 9. Write BeBox CMOS [14..63] Checksum Block & Trigger 8042 0xFE Warm Reset
+    // -----------------------------------------------------------------------
+    puts_com4("  9. CMOS [14..63] boot-settings checksum + 8042 0xFE mid-SVGA reboot...\n");
+    {
+        uint32_t sum = 0;
+        for (uint8_t i = 14; i <= 62; i++) {
+            uint8_t v = cmos_expected_byte(i);
+            cmos_write(i, v);
+            sum += v;
+        }
+        cmos_write(63, (uint8_t)(sum & 0xFFU));
+        cmos_write(64, 0x01U); // Stage 1 -> Boot #2 after 8042 0xFE
+        verify_cmos_block(0x880);
+    }
+
+    // Signal host backpressure, then sync to scanline start (hx==0) so 8042 0xFE hits mid-64-beat VRAM burst
+    out8(0x0C00, 0x71);
+    while ((in8(0x03DA) & 0x08U) != 0) {}
+    while ((in8(0x03DA) & 0x01U) == 0) {}
+    while ((in8(0x03DA) & 0x09U) != 0) {}
+    out8(0x0064, 0xFE);
     for (;;) {}
 }
