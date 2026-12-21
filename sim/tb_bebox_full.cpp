@@ -1,0 +1,609 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 bender
+//============================================================================
+//  tb_bebox_full.cpp -- Full-System Verilator Simulation of `bebox_top`
+//
+//  Exercises:
+//    - Real MiSTer `ioctl_download` firmware upload (bootnub.rom + r3.rom/bootmain.rom)
+//    - Dual PowerPC 603e SMP + MPC105 + 128 KB Coherent L2 + DDR3 arbiter
+//    - PCI Bus 0: 82378ZB SIO, NCR 53C810 SCRIPTS SCSI (ID0 HDD, ID3 CD-ROM),
+//                 Cirrus Logic CL-GD5434 SVGA, DECchip 21040 ("Tulip") Ethernet
+//    - ISA Bus:   82091AA SuperIO (FDC, IDE, COM1/2, LPT1), 8042 PS/2,
+//                 bq3285 RTC, CS4231A WSS Audio, TL16C554 (COM3/4, MIDI1/2),
+//                 GeekPort MAX186 ADC/Joysticks, Blinkenlights 0x0C00 + HUD
+//    - Captures actual scanout video frames (vga_r/g/b + HUD) to PPM!
+//============================================================================
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+#include "Vbebox_top.h"
+#include "verilated.h"
+
+// Backing DDR3 slice (avoids MiSTer ascal HDMI framebuffer at byte 0x2000_0000..0x207F_FFFF):
+//   0x0480_0000 .. +4MB/8  : Cirrus SVGA 4 MB VRAM (byte 0x2400_0000)
+//   0x0488_0000 .. +2MB/8  : Main Flash ROM 2 MB (byte 0x2440_0000)
+//   0x0600_0000 .. +64MB/8 : Main DRAM (byte 0x3000_0000)
+static constexpr size_t DRAM_BYTES  = 64 * 1024 * 1024;
+static constexpr size_t VRAM_BYTES  = 4 * 1024 * 1024;
+static constexpr size_t FLASH_BYTES = 2 * 1024 * 1024;
+static constexpr size_t ENET_MB_BYTES = 64 * 1024;
+
+static uint8_t g_dram[DRAM_BYTES];
+static uint8_t g_vram[VRAM_BYTES];
+static uint8_t g_flash[FLASH_BYTES];
+static uint8_t g_enet_mb[ENET_MB_BYTES];
+
+static uint64_t read_le64(const uint8_t *buf, size_t off) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= ((uint64_t)buf[off + i]) << (i * 8);
+    return v;
+}
+
+static void write_le64(uint8_t *buf, size_t off, uint64_t val, uint8_t be) {
+    for (int i = 0; i < 8; i++) {
+        if (be & (1 << i)) buf[off + i] = (val >> (i * 8)) & 0xFF;
+    }
+}
+
+static uint64_t read_be64(const uint8_t *buf, size_t off) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | buf[off + i];
+    return v;
+}
+
+static void write_be64(uint8_t *buf, size_t off, uint64_t val, uint8_t be) {
+    for (int i = 0; i < 8; i++) {
+        int lane = 7 - i;
+        if (be & (1 << lane)) {
+            buf[off + i] = (val >> (lane * 8)) & 0xFF;
+        }
+    }
+}
+
+static void save_ppm(const char *path, const std::vector<uint8_t> &rgb, int w, int h) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return;
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    fwrite(rgb.data(), 1, (size_t)w * h * 3, fp);
+    fclose(fp);
+}
+
+static void upload_rom_via_ioctl(Vbebox_top *top, uint16_t index, const char *path,
+                                 auto &step_sys_fn) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    std::vector<uint8_t> buf;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    buf.resize(sz);
+    if (fread(buf.data(), 1, sz, f) != (size_t)sz) { perror("fread"); exit(1); }
+    fclose(f);
+
+    printf("[tb_bebox_full] Uploading %s (%ld bytes) via ioctl_index=%u...\n", path, sz, index);
+    top->ioctl_download = 1;
+    top->ioctl_index    = index;
+
+    for (size_t a = 0; a < buf.size(); a++) {
+        top->ioctl_addr = (uint32_t)a;
+        top->ioctl_dout = buf[a];
+        top->ioctl_wr   = 1;
+
+        step_sys_fn();
+        top->ioctl_wr = 0;
+
+        // Drain ioctl_wait (4-phase bootnub CDC or DDR3 Flash write)
+        while (top->ioctl_wait) {
+            step_sys_fn();
+        }
+    }
+    top->ioctl_download = 0;
+    for (int drain = 0; drain < 16; drain++) {
+        step_sys_fn();
+    }
+}
+
+int main(int argc, char **argv) {
+    Verilated::commandArgs(argc, argv);
+    if (argc < 3) {
+        fprintf(stderr, "Usage: %s <bootnub.rom> <bootmain_or_r3.rom> [max_cycles] [out.ppm] [scsi_cd.iso]\n", argv[0]);
+        return 1;
+    }
+
+    const char *nub_path  = argv[1];
+    const char *main_path = argv[2];
+    uint64_t max_cycles   = (argc >= 4) ? strtoull(argv[3], nullptr, 0) : 25000000ULL;
+    const char *ppm_path  = (argc >= 5) ? argv[4] : "build/bebox_frame.ppm";
+    const char *cd_path   = (argc >= 6) ? argv[5] : nullptr;
+
+    memset(g_dram, 0, sizeof(g_dram));
+    memset(g_vram, 0, sizeof(g_vram));
+    memset(g_flash, 0xFF, sizeof(g_flash));
+    memset(g_enet_mb, 0, sizeof(g_enet_mb));
+
+    // Seed warm-boot RAM test skip magic so 16MB bootnub starts bootmain in <200k cycles!
+    g_dram[0x3014] = 0xFE; g_dram[0x3015] = 0xED; g_dram[0x3016] = 0xBA; g_dram[0x3017] = 0xBE;
+    g_dram[0x3028] = 0x00; g_dram[0x3029] = 0x00; g_dram[0x302A] = 0x00; g_dram[0x302B] = 0xFF;
+
+    // Optional virtual SCSI CD-ROM image (VD1) + synthetic 8 MB SCSI HDD (VD0)
+    std::vector<uint8_t> vdisk0(8 * 1024 * 1024, 0);
+    std::vector<uint8_t> vcd1;
+    if (cd_path) {
+        FILE *fc = fopen(cd_path, "rb");
+        if (fc) {
+            fseek(fc, 0, SEEK_END);
+            long csz = ftell(fc);
+            fseek(fc, 0, SEEK_SET);
+            vcd1.resize(csz);
+            if (fread(vcd1.data(), 1, csz, fc) != (size_t)csz) vcd1.clear();
+            fclose(fc);
+            printf("[tb_bebox_full] Mounted SCSI CD-ROM ID 3 (%zu bytes): %s\n", vcd1.size(), cd_path);
+        }
+    } else {
+        // Default 2 MB dummy ISO on SCSI ID 3 so NCR 53C810 SCRIPTS bus scan & READ CAPACITY/READ(10) get exercised!
+        vcd1.resize(2 * 1024 * 1024, 0);
+    }
+
+    auto *top = new Vbebox_top;
+    top->clk_sys = 0;
+    top->clk_cpu = 0;
+    top->clk_ddr = 0;
+    top->clk_vid = 0;
+    top->pwr_rst = 1;
+    top->rst = 1;
+    top->cfg_cpu_603e  = 1;
+    top->cfg_cpu_speed = 0; // 92.31 MHz nominal
+    top->cpu_pause_req = 0;
+    top->cfg_mem_sel   = 4; // 16 MB
+    top->cfg_hud_mode  = 0; // Top-Right Blinkenlights HUD enabled
+    top->cfg_uart_sel  = 0;
+    top->cfg_enet_en   = 1;
+    top->cfg_aud_out_mode = 0;
+    top->cfg_cd_direct = 0;
+    top->ext_line_in_l = 0; top->ext_line_in_r = 0;
+    top->ext_mic_in_l  = 0; top->ext_mic_in_r  = 0;
+    top->ioctl_download = 0;
+    top->ioctl_index    = 0;
+    top->ioctl_wr       = 0;
+    top->ioctl_addr     = 0;
+    top->ioctl_dout     = 0;
+    top->img_mounted    = 0;
+    top->img_readonly   = 0;
+    top->img_size       = 0;
+    top->sd_ack         = 0;
+    top->sd_buff_addr   = 0;
+    top->sd_buff_dout   = 0;
+    top->sd_buff_wr     = 0;
+    top->ps2_key        = 0;
+    top->ps2_mouse      = 0;
+    top->ps2_mouse_ext  = 0;
+    top->joystick_0     = 0; top->joystick_1 = 0; top->joystick_2 = 0; top->joystick_3 = 0;
+    top->joy_analog_0   = 0; top->joy_analog_1 = 0; top->joy_analog_2 = 0; top->joy_analog_3 = 0;
+    top->rtc_hps[0] = 0; top->rtc_hps[1] = 0; top->rtc_hps[2] = 0;
+    top->hps_uart_mode  = 0;
+    top->hps_uart_speed = 0;
+    top->uart_rxd       = 1; top->uart_cts = 0; top->uart_dsr = 0;
+    top->ddram_busy     = 0;
+    top->ddram_dout     = 0;
+    top->ddram_dout_ready = 0;
+
+    bool     ddr_burst = false;
+    uint32_t ddr_waddr = 0;
+    int      ddr_rem   = 0;
+    uint8_t  next_ddr_rvalid = 0;
+    uint64_t next_ddr_rdata  = 0;
+
+    auto read_ddr = [&](uint32_t wa) -> uint64_t {
+        if (wa >= 0x06000000U && wa < 0x06000000U + (DRAM_BYTES / 8))
+            return read_be64(g_dram, (wa - 0x06000000U) * 8);
+        if (wa >= 0x04800000U && wa < 0x04800000U + (VRAM_BYTES / 8))
+            return read_be64(g_vram, (wa - 0x04800000U) * 8);
+        if (wa >= 0x04880000U && wa < 0x04880000U + (FLASH_BYTES / 8))
+            return read_be64(g_flash, (wa - 0x04880000U) * 8);
+        if (wa >= 0x03FE0000U && wa < 0x03FE0000U + (ENET_MB_BYTES / 8))
+            return read_le64(g_enet_mb, (wa - 0x03FE0000U) * 8);
+        return 0xFFFFFFFFFFFFFFFFULL;
+    };
+
+    auto step_ddr_pre = [&](bool pre_rd, bool pre_we, uint32_t pre_addr,
+                            uint8_t pre_burst, uint8_t pre_be, uint64_t pre_din) {
+        next_ddr_rvalid = 0;
+        next_ddr_rdata  = 0;
+        if (ddr_burst) {
+            next_ddr_rvalid = 1;
+            next_ddr_rdata  = read_ddr(ddr_waddr);
+            ddr_waddr++;
+            if (--ddr_rem == 0) ddr_burst = false;
+        } else if (pre_rd) {
+            next_ddr_rvalid = 1;
+            next_ddr_rdata  = read_ddr(pre_addr);
+            if (pre_burst > 1) {
+                ddr_burst = true;
+                ddr_waddr = pre_addr + 1;
+                ddr_rem   = pre_burst - 1;
+            }
+        } else if (pre_we) {
+            if (pre_addr >= 0x06000000U && pre_addr < 0x06000000U + (DRAM_BYTES / 8))
+                write_be64(g_dram, (pre_addr - 0x06000000U) * 8, pre_din, pre_be);
+            else if (pre_addr >= 0x04800000U && pre_addr < 0x04800000U + (VRAM_BYTES / 8))
+                write_be64(g_vram, (pre_addr - 0x04800000U) * 8, pre_din, pre_be);
+            else if (pre_addr >= 0x04880000U && pre_addr < 0x04880000U + (FLASH_BYTES / 8))
+                write_be64(g_flash, (pre_addr - 0x04880000U) * 8, pre_din, pre_be);
+            else if (pre_addr >= 0x03FE0000U && pre_addr < 0x03FE0000U + (ENET_MB_BYTES / 8))
+                write_le64(g_enet_mb, (pre_addr - 0x03FE0000U) * 8, pre_din, pre_be);
+        }
+    };
+
+    // 3:1 multi-clock stepper: clk_sys=33.333MHz, clk_cpu=100MHz, clk_ddr=100MHz, clk_vid=50MHz
+    uint64_t g_sub = 0;
+    auto step_sys_basic = [&]() {
+        for (int s = 0; s < 3; s++) {
+            bool sys_rise = (s == 0);
+            bool vid_rise = ((g_sub & 1ULL) == 0);
+
+            bool     pre_rd    = (top->ddram_rd != 0);
+            bool     pre_we    = (top->ddram_we != 0);
+            uint32_t pre_addr  = top->ddram_addr;
+            uint8_t  pre_burst = top->ddram_burstcnt;
+            uint8_t  pre_be    = top->ddram_be;
+            uint64_t pre_din   = top->ddram_din;
+
+            top->clk_cpu = 1;
+            top->clk_ddr = 1;
+            if (sys_rise) top->clk_sys = 1;
+            if (vid_rise) top->clk_vid = 1;
+            top->eval();
+
+            step_ddr_pre(pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
+
+            top->clk_cpu = 0;
+            top->clk_ddr = 0;
+            if (sys_rise) top->clk_sys = 0;
+            if (vid_rise) top->clk_vid = 0;
+            top->ddram_dout_ready = next_ddr_rvalid;
+            top->ddram_dout       = next_ddr_rdata;
+            top->eval();
+            g_sub++;
+        }
+    };
+
+    top->pwr_rst = 1;
+    for (int i = 0; i < 8; i++) step_sys_basic();
+    top->pwr_rst = 0;
+    for (int i = 0; i < 4; i++) step_sys_basic();
+
+    // Upload Boot Nub (index 2) and Boot Main/R3 (index 1) via ioctl_download
+    upload_rom_via_ioctl(top, 2, nub_path,  step_sys_basic);
+    upload_rom_via_ioctl(top, 1, main_path, step_sys_basic);
+
+    top->rst = 0;
+
+    // Pulse img_mounted for VD0 (SCSI ID0 8MB HDD) and VD1 (SCSI ID3 CD-ROM) right after reset release
+    auto mount_vd = [&](int vd, uint64_t bytes, bool ro) {
+        top->img_mounted  = (1U << vd);
+        top->img_readonly = ro ? 1 : 0;
+        top->img_size     = bytes;
+        step_sys_basic();
+        top->img_mounted  = 0;
+        top->eval();
+    };
+    mount_vd(0, vdisk0.size(), false);
+    mount_vd(1, vcd1.size(),   true);
+
+    bool selftest_mode = (getenv("BEBOX_IO_SELFTEST") != nullptr);
+
+    // Build synthetic 2-track MCDA TOC blob (Track 1: Data LBA 0..2047, Track 2: Audio LBA 2048..2199)
+    uint8_t mcda_toc[1024];
+    memset(mcda_toc, 0, sizeof(mcda_toc));
+    if (selftest_mode) {
+        memcpy(mcda_toc, "MCDA", 4);
+        mcda_toc[4]  = 2;
+        mcda_toc[5]  = 1;
+        mcda_toc[6]  = 2;    // 2 tracks
+        mcda_toc[7]  = 1;    // Track 1 is data
+        uint32_t leadout = 2200;
+        memcpy(&mcda_toc[8], &leadout, 4);
+        mcda_toc[12] = 0x03; // has_data | has_audio
+        // Track 1 (offset 16): Data (0x14), start LBA = 0
+        mcda_toc[16 + 0] = 0x14;
+        // Track 2 (offset 24): Audio (0x10), start LBA = 2048
+        mcda_toc[24 + 0] = 0x10;
+        uint32_t t2_start = 2048;
+        memcpy(&mcda_toc[24 + 2], &t2_start, 4);
+    }
+    int  sd_wr_phase   = 0;
+    int  audio_nz_samples = 0;
+
+    // MiSTer SD Virtual Block Responder state
+    int      sd_active_vd = -1;
+    bool     sd_is_wr     = false;
+    uint32_t sd_byte_idx  = 0;
+    uint32_t sd_lba_lat   = 0;
+
+    // Frame Capture State (from live vga_r/g/b + ce_pixel + vga_de/vs)
+    constexpr int MAX_W = 1024, MAX_H = 768;
+    std::vector<uint8_t> frame_buf(MAX_W * MAX_H * 3, 0);
+    int cur_x = 0, cur_y = 0, cap_w = 640, cap_h = 480;
+    bool prev_de = false, prev_vs = false;
+    int frames_captured = 0;
+    int nonblack_pixels = 0;
+
+    uint8_t  prev_blink = 0xFF;
+    bool     saw_c1_rel = false;
+    uint64_t c0_ret = 0, c1_ret = 0;
+    uint64_t scsi_reads = 0;
+
+    bool     saw_vram_draw = false;
+    bool     entered_kernel = false;
+    bool     pressed_f1 = (getenv("BEBOX_PRESS_F1") == nullptr);
+    uint32_t prev_c0_exc = 0, prev_c1_exc = 0;
+    uint64_t exc_0300 = 0, exc_0400 = 0, exc_0500 = 0, exc_0700 = 0, exc_0900 = 0, exc_tlb = 0;
+
+    for (uint64_t cyc = 0; cyc < max_cycles; cyc++) {
+        // Optional BEBOX_PRESS_F1=1: hold F1 once kernel_joe loading begins to enable COM4 kernel serial debug
+        if (!pressed_f1 && scsi_reads >= 1000ULL) {
+            pressed_f1 = true;
+            uint32_t tog = ((top->ps2_key >> 10) ^ 1U) & 1U;
+            top->ps2_key = (tog << 10) | (1U << 9) | 0x05U; // F1 pressed
+        }
+
+        // 3 substeps per clk_sys (33.333 MHz): clk_cpu=100 MHz, clk_ddr=100 MHz, clk_vid=50 MHz
+        for (int s = 0; s < 3; s++) {
+            bool sys_rise = (s == 0);
+            bool vid_rise = ((g_sub & 1ULL) == 0);
+
+            bool     pre_rd    = (top->ddram_rd != 0);
+            bool     pre_we    = (top->ddram_we != 0);
+            uint32_t pre_addr  = top->ddram_addr;
+            uint8_t  pre_burst = top->ddram_burstcnt;
+            uint8_t  pre_be    = top->ddram_be;
+            uint64_t pre_din   = top->ddram_din;
+
+            top->clk_cpu = 1;
+            top->clk_ddr = 1;
+            if (sys_rise) top->clk_sys = 1;
+            if (vid_rise) top->clk_vid = 1;
+            top->eval();
+
+            // Sample pixel output on clk_vid rising edge when ce_pixel == 1
+            if (vid_rise && top->ce_pixel) {
+                if (top->vga_vs && !prev_vs) {
+                    if (cur_y >= 200) {
+                        cap_h = cur_y;
+                        frames_captured++;
+                        if (nonblack_pixels > 1000) {
+                            std::vector<uint8_t> out_rgb((size_t)cap_w * cap_h * 3);
+                            for (int y = 0; y < cap_h; y++) {
+                                memcpy(&out_rgb[(size_t)y * cap_w * 3],
+                                       &frame_buf[(size_t)y * MAX_W * 3],
+                                       (size_t)cap_w * 3);
+                            }
+                            save_ppm(ppm_path, out_rgb, cap_w, cap_h);
+                        }
+                    }
+                    cur_x = 0;
+                    cur_y = 0;
+                    nonblack_pixels = 0;
+                } else if (top->vga_de) {
+                    if (cur_x < MAX_W && cur_y < MAX_H) {
+                        size_t idx = ((size_t)cur_y * MAX_W + cur_x) * 3;
+                        frame_buf[idx + 0] = top->vga_r;
+                        frame_buf[idx + 1] = top->vga_g;
+                        frame_buf[idx + 2] = top->vga_b;
+                        // Count non-HUD screen activity (left 580 columns)
+                        if (cur_x < 580 && (top->vga_r != 0 || top->vga_g != 0 || top->vga_b != 0))
+                            nonblack_pixels++;
+                    }
+                    cur_x++;
+                } else if (prev_de && !top->vga_de) {
+                    if (cur_x >= 320 && cur_x <= MAX_W) cap_w = cur_x;
+                    cur_x = 0;
+                    cur_y++;
+                }
+                prev_de = top->vga_de;
+                prev_vs = top->vga_vs;
+            }
+
+            // Track exception counts & retirements on every clk_cpu posedge
+            {
+                uint32_t live_pc0 = top->dbg_c0_pc;
+                if ((live_pc0 & 0xFFFFE0FFU) == 0x00000000U && live_pc0 >= 0x100U && live_pc0 <= 0x1400U && live_pc0 != prev_c0_exc) {
+                    if (live_pc0 == 0x0300U) exc_0300++;
+                    else if (live_pc0 == 0x0400U) exc_0400++;
+                    else if (live_pc0 == 0x0500U) exc_0500++;
+                    else if (live_pc0 == 0x0700U) exc_0700++;
+                    else if (live_pc0 == 0x0900U) exc_0900++;
+                    else if (live_pc0 >= 0x1000U && live_pc0 <= 0x1300U) exc_tlb++;
+                    prev_c0_exc = live_pc0;
+                } else if (live_pc0 > 0x2000U) {
+                    prev_c0_exc = 0;
+                }
+            }
+
+            if (top->dbg_c0_retire) {
+                c0_ret++;
+                uint32_t pc0 = top->dbg_c0_pc;
+                if (!entered_kernel && cyc > 20000000ULL && pc0 >= 0x00003100U && pc0 < 0x00060000U) {
+                    entered_kernel = true;
+                    printf("\n[tb_bebox_full] [cyc %llu] *** ENTERED BEOS R3 PPC KERNEL (kernel_joe) AT PC=0x%08x! ***\n",
+                           (unsigned long long)cyc, pc0);
+                    fflush(stdout);
+                }
+            }
+            if (top->dbg_c1_retire) {
+                c1_ret++;
+                uint32_t pc1 = top->dbg_c1_pc;
+                if ((pc1 & 0xFFFFF0FFU) == 0x00000000U && pc1 >= 0x100U && pc1 <= 0x1400U && pc1 != prev_c1_exc) {
+                    if (pc1 == 0x0700U && exc_0700 <= 16)
+                        printf("[tb_bebox_full] [cyc %llu] CPU1 EXC 0x0700 (Program)!\n", (unsigned long long)cyc);
+                    prev_c1_exc = pc1;
+                } else if (pc1 > 0x2000U) {
+                    prev_c1_exc = 0;
+                }
+            }
+
+            if (!saw_c1_rel && !top->dbg_cpu1_reset) {
+                saw_c1_rel = true;
+                printf("[tb_bebox_full] [cyc %llu] *** CPU 1 RELEASED FROM HRESET! *** (CPU0 PC=0x%08x)\n",
+                       (unsigned long long)cyc, top->dbg_c0_pc);
+                fflush(stdout);
+            }
+
+            if (sys_rise) {
+                if (top->dbg_com4_tx_valid) {
+                    putchar((char)top->dbg_com4_tx_byte);
+                    fflush(stdout);
+                }
+
+                if ((int16_t)top->audio_l != 0 && (int16_t)top->audio_r != 0) {
+                    audio_nz_samples++;
+                }
+
+                if (top->blinkenlights != prev_blink) {
+                    prev_blink = top->blinkenlights;
+                    printf("[tb_bebox_full] [cyc %llu] Blinkenlights = 0x%02x (L=%u, R=%u)\n",
+                           (unsigned long long)cyc, prev_blink, (prev_blink >> 4) & 0xF, prev_blink & 0xF);
+                    fflush(stdout);
+                    if (selftest_mode && (prev_blink == 0xA5 || prev_blink == 0xEE)) {
+                        bool ok = (prev_blink == 0xA5) && (audio_nz_samples > 0);
+                        printf("[tb_bebox_full] SELFTEST %s (sys_cyc=%llu, cpu_cyc=%llu, audio_nz_samples=%d)\n",
+                               ok ? "PASSED" : "FAILED", (unsigned long long)cyc,
+                               (unsigned long long)(cyc * 3ULL), audio_nz_samples);
+                        delete top;
+                        return ok ? 0 : 1;
+                    }
+                }
+
+                if (cyc > 0 && ((cyc % 5000000ULL) == 0 || (entered_kernel && (cyc % 1000000ULL) == 0))) {
+                    int vnz = 0;
+                    for (size_t vi = 0; vi < 640 * 480; vi += 4) if (g_vram[vi] != 0) vnz++;
+                    if (!saw_vram_draw && vnz > 0) {
+                        saw_vram_draw = true;
+                        printf("[tb_bebox_full] [cyc %llu] *** CIRRUS CL-GD5434 VRAM PIXELS ACTIVE! ***\n",
+                               (unsigned long long)cyc);
+                    }
+                    printf("[tb_bebox_full] [cyc %llu] CPU0=0x%08x(ret=%llu) CPU1=0x%08x(ret=%llu) frames=%d vram_nz4=%d scsi_rd=%llu exc(dsi=%llu,isi=%llu,ext=%llu,prg=%llu,dec=%llu,tlb=%llu)\n",
+                           (unsigned long long)cyc, top->dbg_c0_pc, (unsigned long long)c0_ret,
+                           top->dbg_c1_pc, (unsigned long long)c1_ret, frames_captured, vnz,
+                           (unsigned long long)scsi_reads,
+                           (unsigned long long)exc_0300, (unsigned long long)exc_0400,
+                           (unsigned long long)exc_0500, (unsigned long long)exc_0700,
+                           (unsigned long long)exc_0900, (unsigned long long)exc_tlb);
+                    fflush(stdout);
+                }
+
+                // Service MiSTer SD Virtual Block Transfers (512 bytes per sector, clk_sys domain)
+                top->sd_buff_wr = 0;
+                if (sd_active_vd < 0) {
+                    for (int vd = 0; vd < 4; vd++) {
+                        if ((top->sd_rd & (1U << vd)) || (top->sd_wr & (1U << vd))) {
+                            sd_active_vd = vd;
+                            sd_is_wr     = ((top->sd_wr & (1U << vd)) != 0);
+                            sd_lba_lat   = top->sd_lba[vd];
+                            sd_byte_idx  = 0;
+                            sd_wr_phase  = 0;
+                            top->sd_buff_addr = 0;
+                            top->sd_ack  = (1U << vd);
+                            if (vd == 0 || vd == 1) scsi_reads++;
+                            if (scsi_reads <= 8 || (scsi_reads % 256ULL) == 0) {
+                                printf("[tb_bebox_full] [cyc %llu] *** BLOCK %s VD%d LBA=%u (total=%llu) ***\n",
+                                       (unsigned long long)cyc, sd_is_wr ? "WRITE" : "READ", vd, sd_lba_lat,
+                                       (unsigned long long)scsi_reads);
+                                fflush(stdout);
+                            }
+                            break;
+                        }
+                    }
+                } else {
+                    std::vector<uint8_t> *img = (sd_active_vd == 0) ? &vdisk0 :
+                                                (sd_active_vd == 1) ? &vcd1   : nullptr;
+                    size_t byte_off = (size_t)sd_lba_lat * 512 + sd_byte_idx;
+                    if (!sd_is_wr) {
+                        uint8_t out_b = 0;
+                        if (sd_active_vd == 1 && selftest_mode && sd_lba_lat >= 0x7FFF0000U && sd_lba_lat < 0x7FFF0002U) {
+                            out_b = mcda_toc[(sd_lba_lat - 0x7FFF0000U) * 512U + sd_byte_idx];
+                        } else if (sd_active_vd == 1 && selftest_mode && sd_lba_lat >= 0x40000000U && sd_lba_lat < 0x7C000000U) {
+                            uint32_t rel      = sd_lba_lat - 0x40000000U;
+                            uint32_t disc_lba = rel / 5U;
+                            uint32_t f_off    = (rel % 5U) * 512U + sd_byte_idx;
+                            if (disc_lba >= 2048U && disc_lba < 2200U && f_off < 2352U) {
+                                uint32_t s_idx = f_off >> 2;
+                                int16_t  s_l   = (int16_t)(12000 + (int)((s_idx & 15U) * 128U));
+                                int16_t  s_r   = (int16_t)(-10000 - (int)((s_idx & 15U) * 128U));
+                                uint16_t ul    = (uint16_t)s_l;
+                                uint16_t ur    = (uint16_t)s_r;
+                                switch (f_off & 3U) {
+                                    case 0: out_b = (uint8_t)(ul & 0xFFU); break;
+                                    case 1: out_b = (uint8_t)(ul >> 8);    break;
+                                    case 2: out_b = (uint8_t)(ur & 0xFFU); break;
+                                    case 3: out_b = (uint8_t)(ur >> 8);    break;
+                                }
+                            }
+                        } else if (img && byte_off < img->size()) {
+                            out_b = (*img)[byte_off];
+                        }
+                        top->sd_buff_addr = sd_byte_idx;
+                        top->sd_buff_dout = out_b;
+                        top->sd_buff_wr   = 1;
+                        sd_byte_idx++;
+                        if (sd_byte_idx >= 512) {
+                            top->sd_ack  = 0;
+                            sd_active_vd = -1;
+                        }
+                    } else {
+                        // Match sys/hps_io.sv synchronous M10K read timing (sd_buff_addr settles 1+ clk before sampling sd_buff_din)
+                        if (sd_wr_phase == 0) {
+                            top->sd_buff_addr = sd_byte_idx;
+                            sd_wr_phase = 1;
+                        } else {
+                            if (img && byte_off < img->size()) {
+                                (*img)[byte_off] = top->sd_buff_din[sd_active_vd];
+                            }
+                            sd_wr_phase = 0;
+                            sd_byte_idx++;
+                            if (sd_byte_idx >= 512) {
+                                top->sd_ack  = 0;
+                                sd_active_vd = -1;
+                            } else {
+                                top->sd_buff_addr = sd_byte_idx;
+                            }
+                        }
+                    }
+                }
+            }
+
+            step_ddr_pre(pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
+
+            top->clk_cpu = 0;
+            top->clk_ddr = 0;
+            if (sys_rise) top->clk_sys = 0;
+            if (vid_rise) top->clk_vid = 0;
+            top->ddram_dout_ready = next_ddr_rvalid;
+            top->ddram_dout       = next_ddr_rdata;
+            top->eval();
+            g_sub++;
+        }
+    }
+
+    // Also dump raw VRAM at offset 0 (640x480) summary stats
+    int vram_nonzero = 0;
+    for (size_t i = 0; i < 640 * 480; i++) {
+        if (g_vram[i] != 0) vram_nonzero++;
+    }
+
+    printf("\n[tb_bebox_full] Finished %llu cycles: CPU0 PC=0x%08x (ret=%llu), CPU1 PC=0x%08x (ret=%llu), frames=%d, vram_nonzero_px=%d, scsi_blocks_read=%llu\n",
+           (unsigned long long)max_cycles,
+           top->dbg_c0_pc, (unsigned long long)c0_ret,
+           top->dbg_c1_pc, (unsigned long long)c1_ret,
+           frames_captured, vram_nonzero, (unsigned long long)scsi_reads);
+
+    delete top;
+    if (selftest_mode) {
+        fprintf(stderr, "[tb_bebox_full] SELFTEST TIMED OUT!\n");
+        return 1;
+    }
+    return (saw_c1_rel && vram_nonzero > 1000) ? 0 : 1;
+}

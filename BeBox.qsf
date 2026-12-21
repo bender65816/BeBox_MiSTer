@@ -1,0 +1,135 @@
+# --------------------------------------------------------------------------
+#
+# MiSTer BeBox Dual603-66 / Dual603-133 Project
+#
+# WARNING: Do not add files to project in Quartus IDE!
+# Add RTL files manually to files.qip.
+#
+# --------------------------------------------------------------------------
+
+set_global_assignment -name TOP_LEVEL_ENTITY sys_top
+set_global_assignment -name PARTITION_NETLIST_TYPE SOURCE -section_id Top
+set_global_assignment -name PARTITION_FITTER_PRESERVATION_LEVEL PLACEMENT_AND_ROUTING -section_id Top
+set_global_assignment -name PARTITION_COLOR 16764057 -section_id Top
+
+set_global_assignment -name LAST_QUARTUS_VERSION "17.0.2 Lite Edition"
+
+set_global_assignment -name GENERATE_RBF_FILE ON
+set_global_assignment -name PROJECT_OUTPUT_DIRECTORY output_files
+set_global_assignment -name NUM_PARALLEL_PROCESSORS ALL
+set_global_assignment -name SAVE_DISK_SPACE OFF
+set_global_assignment -name SMART_RECOMPILE ON
+set_global_assignment -name MIN_CORE_JUNCTION_TEMP "-40"
+set_global_assignment -name MAX_CORE_JUNCTION_TEMP 100
+set_global_assignment -name POWER_PRESET_COOLING_SOLUTION "23 MM HEAT SINK WITH 200 LFPM AIRFLOW"
+set_global_assignment -name POWER_BOARD_THERMAL_MODEL "NONE (CONSERVATIVE)"
+set_global_assignment -name TIMEQUEST_MULTICORNER_ANALYSIS ON
+set_global_assignment -name OPTIMIZE_POWER_DURING_FITTING OFF
+set_global_assignment -name FINAL_PLACEMENT_OPTIMIZATION ALWAYS
+set_global_assignment -name FITTER_EFFORT "STANDARD FIT"
+set_global_assignment -name OPTIMIZATION_MODE BALANCED
+set_global_assignment -name ALLOW_POWER_UP_DONT_CARE ON
+set_global_assignment -name QII_AUTO_PACKED_REGISTERS AUTO
+set_global_assignment -name ROUTER_LCELL_INSERTION_AND_LOGIC_DUPLICATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION OFF
+set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING OFF
+set_global_assignment -name OPTIMIZATION_TECHNIQUE AREA
+set_global_assignment -name MUX_RESTRUCTURE ON
+set_global_assignment -name REMOVE_REDUNDANT_LOGIC_CELLS ON
+set_global_assignment -name AUTO_DELAY_CHAINS_FOR_HIGH_FANOUT_INPUT_PINS ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON
+set_global_assignment -name ADV_NETLIST_OPT_SYNTH_WYSIWYG_REMAP ON
+set_global_assignment -name SYNTH_GATED_CLOCK_CONVERSION ON
+set_global_assignment -name PRE_MAPPING_RESYNTHESIS OFF
+set_global_assignment -name ROUTER_CLOCKING_TOPOLOGY_ANALYSIS ON
+set_global_assignment -name ECO_OPTIMIZE_TIMING ON
+set_global_assignment -name PERIPHERY_TO_CORE_PLACEMENT_AND_ROUTING_OPTIMIZATION ON
+set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
+set_global_assignment -name ALM_REGISTER_PACKING_EFFORT HIGH
+set_global_assignment -name FITTER_AGGRESSIVE_ROUTABILITY_OPTIMIZATION ALWAYS
+set_global_assignment -name ROUTER_TIMING_OPTIMIZATION_LEVEL MAXIMUM
+set_global_assignment -name PLACEMENT_EFFORT_MULTIPLIER 2.5
+set_global_assignment -name ALLOW_ANY_RAM_SIZE_FOR_RECOGNITION OFF
+set_global_assignment -name AUTO_RESOURCE_SHARING ON
+set_global_assignment -name SEED 5
+
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ADAPTIVE=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_ALSA=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_YC=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DISABLE_VGA_OSD=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_DOWNSCALE_NN=1"
+set_global_assignment -name VERILOG_MACRO "MISTER_SMALL_VBUF=1"
+
+source sys/sys.tcl
+source sys/sys_analog.tcl
+source files.qip
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|bebox_top:u_bebox"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu0"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu0"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu1"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu1"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu0|ppc603e_alu:u_alu"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE BALANCED -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu1|ppc603e_alu:u_alu"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu0|ppc603e_alu:u_alu"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|ppc603e_core:u_cpu1|ppc603e_alu:u_alu"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|bebox_audio_resampler:u_aud_resampler"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "emu:emu|hps_io:hps_io"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "audio_out:audio_out"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "i2c:i2c"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "pll_hdmi_adj:pll_hdmi_adj"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "pll_cfg_hdmi:pll_cfg_hdmi"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE AREA -to "video_calc:video_calc"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "ascal:ascal"
+set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "ascal:ascal"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "ascal:ascal"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "SPARSE AUTO" -to "ascal:ascal"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "ascal:ascal"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name AUTO_SHIFT_REGISTER_RECOGNITION OFF -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS OFF -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "shadowmask:HDMI_shadowmask"
+set_instance_assignment -name OPTIMIZATION_TECHNIQUE SPEED -to "osd:hdmi_osd"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "osd:hdmi_osd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS OFF -to "osd:hdmi_osd"
+set_instance_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC ON -to "osd:hdmi_osd"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|shared_fpu_arb:g_shared_fpu.u_fpu_arb"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|mpc105_eagle:u_mpc105"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|coherent_l2_cache:u_l2"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|bebox_glue:u_glue"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_cluster:u_cluster|flash_29f016:u_flash"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cpu_to_pci_cdc:u_cpu_to_pci_cdc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_dma_to_cpu_cdc:u_dma_to_cpu_cdc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cluster_ddr_cdc:u_cpu_ddr_cdc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|clgd5434_pci_svga:u_svga"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|blinkenlights_hud:u_hud"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|pci_fabric:u_pci"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|pll_cpu_ctrl:u_pll_cpu"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|ltc2308:u_adc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_cluster_ddr_cdc:u_sys_ddr_cdc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_spkr_filter:u_spkr_flt"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "i2c:i2c"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "f2sdram_safe_terminator:f2sdram_safe_terminator_ram1"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "f2sdram_safe_terminator:f2sdram_safe_terminator_vbuf"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "pll_hdmi_adj:pll_hdmi_adj"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "pll_cfg_hdmi:pll_cfg_hdmi"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|ncr53c810_scsi:u_scsi"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|ncr53c810_scsi:u_scsi|scsi_cdda_engine:u_cdda"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "video_calc:video_calc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|cs4231a_wss:u_wss"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|dec21040_tulip:u_enet"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|i82091aa_superio:u_superio"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|i82378zb_sio:u_sio"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|tl16c554_quad_uart:u_quad_uart"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_enet_bridge:u_enet_bridge"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|kbdc_8042:u_8042"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|rtc_bq3285:u_rtc"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_top:u_bebox|bebox_geekport:u_geekport"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|bebox_audio_resampler:u_aud_resampler"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "emu:emu|hps_io:hps_io"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "audio_out:audio_out"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "vga_out:vga_out"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "vga_out:vga_scaler_out"
+set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "sysmem_lite:sysmem"
+set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

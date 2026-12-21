@@ -1,0 +1,43 @@
+set_global_assignment -name SDC_FILE BeBox.sdc
+set_global_assignment -name SYSTEMVERILOG_FILE BeBox.sv
+
+# PowerPC 603/603e CPU Core
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_pkg.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_alu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_mmu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_fpu.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_caches.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/cpu/ppc603e_core.sv
+
+# Chipset, Dual-CPU Cluster, MPC105, Coherent L2, Flash, Glue & HUD
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/shared_fpu_arb.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/bebox_glue.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/flash_29f016.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/coherent_l2_cache.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/mpc105_eagle.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/bebox_cpu_cluster.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/bebox_cdc_bridges.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/blinkenlights_hud.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chipset/bebox_enet_bridge.sv
+
+# PCI Bus 0 & PCI Devices
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/pci_fabric.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/i82378zb_sio.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/scsi_cdda_engine.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/ncr53c810_scsi.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/clgd5434_pci_svga.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/pci/dec21040_tulip.sv
+
+# ISA Peripherals & BeBox I/O Board
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/uart_16550.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/i82091aa_superio.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/kbdc_8042.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/rtc_bq3285.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/cs4231a_tables.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/cs4231a_wss.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/bebox_audio_io.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/tl16c554_quad_uart.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/isa/bebox_geekport.sv
+
+# Top-Level BeBox Workstation
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/bebox_top.sv

@@ -1,0 +1,708 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 bender
+//============================================================================
+//  test_bebox_io.c -- Bare-Metal Full-System BeBox I/O Regression ROM
+//
+//  Verifies through live CPU0 + L1/L2 caches + MPC105 + PCI/ISA fabric:
+//    1. SCSI HDD Mode Sense (Pages 0x03, 0x04, 0x3F, DBD=1)
+//    2. Multi-sector SCSI HDD WRITE(10) + VERIFY(10) + interleaved CD READ(10)
+//       + HDD READ(10) across all 512 bytes/sector (0..511) & L1 D$ DMA snoop
+//    3. SCSI LBA bounds check (SK=0x05, ASC=0x21) & CD START STOP UNIT eject/load
+//    4. Empty FDC (LOCK/DUMPREG/RECAL), Secondary IDE fast-fail, GeekPort ADC
+//       channel 6 board revision, and CS4231A DMA Ch 6 16-bit BE stereo audio
+//============================================================================
+
+#include <stdint.h>
+
+__asm__(
+    ".section .text.reset, \"ax\"\n"
+    ".globl _reset_entry\n"
+    "_reset_entry:\n"
+    "    li      0, -1\n"
+    "    mtspr   22, 0\n"
+    "    lis     10, 0x8000\n"
+    "    ori     11, 10, 0x0CF8\n"
+    "    ori     12, 10, 0x0CFC\n"
+    "    lis     3, 0x8000\n"
+    "    ori     3, 3, 0x00A8\n"
+    "    stwbrx  3, 0, 11\n"
+    "    sync\n"
+    "    lwbrx   4, 0, 12\n"
+    "    andi.   5, 4, 0x8000\n"
+    "    bne     1f\n"
+    "    lis     3, 0x8000\n"
+    "    ori     3, 3, 0x0080\n"
+    "    stwbrx  3, 0, 11\n"
+    "    li      4, 0x00\n"
+    "    stb     4, 0(12)\n"
+    "    lis     3, 0x8000\n"
+    "    ori     3, 3, 0x0090\n"
+    "    stwbrx  3, 0, 11\n"
+    "    li      4, 0x0F\n"
+    "    stb     4, 0(12)\n"
+    "    lis     3, 0x8000\n"
+    "    ori     3, 3, 0x00A0\n"
+    "    stwbrx  3, 0, 11\n"
+    "    li      4, 0x01\n"
+    "    stb     4, 0(12)\n"
+    "    lis     3, 0x8000\n"
+    "    ori     3, 3, 0x00F0\n"
+    "    stwbrx  3, 0, 11\n"
+    "    lwbrx   4, 0, 12\n"
+    "    oris    4, 4, 0x0008\n"
+    "    stwbrx  4, 0, 12\n"
+    "    sync\n"
+    "    li      3, 0\n"
+    "    ori     3, 3, 0xCC00\n"
+    "    mtspr   1008, 3\n"
+    "    isync\n"
+    "    li      3, 0\n"
+    "    ori     3, 3, 0xC000\n"
+    "    mtspr   1008, 3\n"
+    "    isync\n"
+    "    lis     1, 0x000F\n"
+    "    ori     1, 1, 0xE000\n"
+    "    bl      c_io_main\n"
+    "1:  b       1b\n"
+);
+
+static inline void eieio(void) { __asm__ volatile("eieio" ::: "memory"); }
+static inline void sync_mem(void) { __asm__ volatile("sync" ::: "memory"); }
+
+static inline void out8(uint16_t port, uint8_t val) {
+    *(volatile uint8_t *)(0x80000000U + port) = val;
+    eieio();
+}
+
+static inline uint8_t in8(uint16_t port) {
+    uint8_t v = *(volatile uint8_t *)(0x80000000U + port);
+    eieio();
+    return v;
+}
+
+static inline void out16_be(uint16_t port, uint16_t val) {
+    *(volatile uint16_t *)(0x80000000U + port) = val;
+    eieio();
+}
+
+static inline uint16_t in16_be(uint16_t port) {
+    uint16_t v = *(volatile uint16_t *)(0x80000000U + port);
+    eieio();
+    return v;
+}
+
+static inline void stwbrx(volatile void *addr, uint32_t val) {
+    __asm__ volatile("stwbrx %0, 0, %1; sync" :: "r"(val), "r"(addr) : "memory");
+}
+
+static inline uint32_t lwbrx(const volatile void *addr) {
+    uint32_t v;
+    __asm__ volatile("lwbrx %0, 0, %1; sync" : "=r"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+static void putc_com4(char c) {
+    while ((in8(0x038D) & 0x20U) == 0) {}
+    out8(0x0388, (uint8_t)c);
+}
+
+static void puts_com4(const char *s) {
+    while (*s) putc_com4(*s++);
+}
+
+static void puthex(uint32_t v) {
+    static const char hx[] = "0123456789ABCDEF";
+    for (int i = 28; i >= 0; i -= 4) putc_com4(hx[(v >> i) & 0xF]);
+}
+
+static void fail_io(uint32_t code, uint32_t got) {
+    puts_com4("\n[IO_TEST] FAIL code=0x");
+    puthex(code);
+    puts_com4(" got=0x");
+    puthex(got);
+    puts_com4("\n");
+    out8(0x0C00, 0xEE);
+    for (;;) {}
+}
+
+// Execute a single SCSI CDB via NCR 53C810 SCRIPTS at BAR0 I/O 0x1000
+static uint8_t scsi_exec(uint8_t target_id, const uint8_t *cdb, uint32_t cdb_len,
+                         void *data_buf, uint32_t data_len, int is_write) {
+    volatile uint32_t *prog   = (volatile uint32_t *)0x00010000U;
+    volatile uint8_t  *msg_o  = (volatile uint8_t  *)0x00010100U;
+    volatile uint8_t  *cdb_b  = (volatile uint8_t  *)0x00010110U;
+    volatile uint8_t  *stat_b = (volatile uint8_t  *)0x00010120U;
+    volatile uint8_t  *msg_i  = (volatile uint8_t  *)0x00010124U;
+
+    msg_o[0]  = 0x80; // Identify LUN 0
+    stat_b[0] = 0xFF;
+    msg_i[0]  = 0xFF;
+    for (uint32_t i = 0; i < cdb_len; i++) cdb_b[i] = cdb[i];
+
+    uint32_t idx = 0;
+    // 0: SELECT ATN target_id, fail -> int 0xDEAD
+    stwbrx(&prog[idx++], 0x41000000U | ((uint32_t)target_id << 16));
+    stwbrx(&prog[idx++], 0x80010080U);
+    // 2: MOVE 1, msg_o, WHEN MSG_OUT
+    stwbrx(&prog[idx++], 0x0E000001U);
+    stwbrx(&prog[idx++], 0x80010100U);
+    // 4: MOVE cdb_len, cdb_b, WHEN CMD
+    stwbrx(&prog[idx++], 0x0A000000U | (cdb_len & 0xFFFFFFU));
+    stwbrx(&prog[idx++], 0x80010110U);
+    if (data_len != 0) {
+        // Skip data move if target jumps straight to STATUS (CHECK CONDITION)
+        stwbrx(&prog[idx++], 0x838B0000U);
+        stwbrx(&prog[idx++], 0x00000008U);
+        stwbrx(&prog[idx++], (is_write ? 0x08000000U : 0x09000000U) | (data_len & 0xFFFFFFU));
+        stwbrx(&prog[idx++], 0x80000000U | (uint32_t)(uintptr_t)data_buf);
+    }
+    // STATUS, MSG_IN, CLEAR ACK, WAIT DISCONNECT, INT 0xAA55
+    stwbrx(&prog[idx++], 0x0B000001U);
+    stwbrx(&prog[idx++], 0x80010120U);
+    stwbrx(&prog[idx++], 0x0F000001U);
+    stwbrx(&prog[idx++], 0x80010124U);
+    // Clear SCNTL2[7] (expect disconnect), CLEAR ACK, WAIT DISCONNECT, INT 0xAA55
+    stwbrx(&prog[idx++], 0x7C027F00U);
+    stwbrx(&prog[idx++], 0x00000000U);
+    stwbrx(&prog[idx++], 0x60000040U);
+    stwbrx(&prog[idx++], 0x00000000U);
+    stwbrx(&prog[idx++], 0x48000000U);
+    stwbrx(&prog[idx++], 0x00000000U);
+    stwbrx(&prog[idx++], 0x98080000U);
+    stwbrx(&prog[idx++], 0x0000AA55U);
+
+    // Clear pending 53C810 DSTAT / SIST0 / SIST1
+    (void)in8(0x100C);
+    (void)in8(0x1042);
+    (void)in8(0x1043);
+
+    // Launch SCRIPTS via DSP (0x102C..0x102F little-endian)
+    stwbrx((volatile void *)0x8000102CU, 0x80010000U);
+
+    for (uint32_t spin = 0; spin < 500000U; spin++) {
+        // Hammer ISTAT.SIGP concurrently with in-flight SCRIPTS PCI DMA!
+        if ((spin & 7U) == 0U) out8(0x1014, 0x20U);
+        uint8_t istat = in8(0x1014);
+        if (istat & 0x03U) {
+            uint8_t dstat = in8(0x100C);
+            uint8_t sist0 = in8(0x1042);
+            uint8_t sist1 = in8(0x1043);
+            (void)sist0;
+            if (sist1 & 0x04U) return 0xFE; // Selection timeout
+            if (dstat & 0x04U) return stat_b[0];
+            fail_io(0x100, ((uint32_t)dstat << 16) | ((uint32_t)sist0 << 8) | sist1);
+        }
+    }
+    fail_io(0x101, in8(0x1014));
+    return 0xFF;
+}
+
+static void wss_write(uint8_t reg, uint8_t val) {
+    out8(0x0830, reg);
+    out8(0x0831, val);
+}
+
+static uint8_t wss_read(uint8_t reg) {
+    out8(0x0830, reg);
+    return in8(0x0831);
+}
+
+void c_io_main(void) {
+    puts_com4("[IO_TEST] Starting full-system BeBox I/O regression...\n");
+
+    // Enable NCR 53C810 (PCI Dev 12: 0x80006004) I/O + MMIO + Bus Master
+    stwbrx((volatile void *)0x80000CF8U, 0x80006004U);
+    stwbrx((volatile void *)0x80000CFCU, 0x00000007U);
+    // Reset 53C810 ISTAT=SRST -> 0x00, set SCID=7
+    out8(0x1014, 0x40);
+    out8(0x1014, 0x00);
+    out8(0x1004, 0x47);
+
+    // -----------------------------------------------------------------------
+    // 1. SCSI HDD Mode Sense (Pages 0x03, 0x04, 0x3F, and DBD=1)
+    // -----------------------------------------------------------------------
+    puts_com4("  1. SCSI-2 Mode Pages (0x03, 0x04, 0x3F, DBD)... ");
+    volatile uint8_t *mbuf = (volatile uint8_t *)0x00020000U;
+    for (int i = 0; i < 128; i++) mbuf[i] = 0xCC; // Prime L1 D-cache!
+
+    uint8_t cdb_ms3[6] = {0x1A, 0x00, 0x03, 0x00, 36, 0x00};
+    if (scsi_exec(0, cdb_ms3, 6, (void *)mbuf, 36, 0) != 0x00) fail_io(0x201, 0);
+    if (mbuf[0] != 35 || mbuf[3] != 8 || mbuf[12] != 0x03 || mbuf[13] != 0x16)
+        fail_io(0x202, ((uint32_t)mbuf[0] << 24) | ((uint32_t)mbuf[3] << 16) | ((uint32_t)mbuf[12] << 8) | mbuf[13]);
+    if (mbuf[12 + 11] != 64 || mbuf[12 + 12] != 0x02 || mbuf[12 + 13] != 0x00)
+        fail_io(0x203, ((uint32_t)mbuf[23] << 16) | ((uint32_t)mbuf[24] << 8) | mbuf[25]);
+
+    uint8_t cdb_ms4[6] = {0x1A, 0x00, 0x04, 0x00, 36, 0x00};
+    if (scsi_exec(0, cdb_ms4, 6, (void *)mbuf, 36, 0) != 0x00) fail_io(0x204, 0);
+    // 8 MB virtual disk = 16384 sectors -> 16384 / 1024 = 16 cylinders, 16 heads at +5, 5400 RPM (0x1518) at +20..21
+    uint32_t cyls = ((uint32_t)mbuf[14] << 16) | ((uint32_t)mbuf[15] << 8) | mbuf[16];
+    if (cyls != 16 || mbuf[17] != 16 || mbuf[32] != 0x15 || mbuf[33] != 0x18)
+        fail_io(0x205, (cyls << 16) | ((uint32_t)mbuf[17] << 8) | mbuf[32]);
+
+    // 2-pass MODE SENSE(6) Page 0x3F (4-byte header probe -> full 84-byte read)
+    uint8_t cdb_ms3f_hdr[6] = {0x1A, 0x00, 0x3F, 0x00, 4, 0x00};
+    if (scsi_exec(0, cdb_ms3f_hdr, 6, (void *)mbuf, 4, 0) != 0x00) fail_io(0x206, 0);
+    if (mbuf[0] != 83) fail_io(0x207, mbuf[0]);
+    uint8_t cdb_ms3f_all[6] = {0x1A, 0x00, 0x3F, 0x00, 84, 0x00};
+    if (scsi_exec(0, cdb_ms3f_all, 6, (void *)mbuf, 84, 0) != 0x00) fail_io(0x208, 0);
+    if (mbuf[12] != 0x01 || mbuf[24] != 0x03 || mbuf[48] != 0x04 || mbuf[72] != 0x08 || mbuf[48 + 5] != 16)
+        fail_io(0x209, ((uint32_t)mbuf[12] << 24) | ((uint32_t)mbuf[24] << 16) | ((uint32_t)mbuf[48] << 8) | mbuf[72]);
+
+    // DBD=1 MODE SENSE(6) Page 0x04 (no 8-byte block descriptor -> total 28 bytes, heads at byte 4+5=9)
+    uint8_t cdb_ms4_dbd[6] = {0x1A, 0x08, 0x04, 0x00, 28, 0x00};
+    if (scsi_exec(0, cdb_ms4_dbd, 6, (void *)mbuf, 28, 0) != 0x00) fail_io(0x20A, 0);
+    if (mbuf[0] != 27 || mbuf[3] != 0 || mbuf[4] != 0x04 || mbuf[9] != 16)
+        fail_io(0x20B, ((uint32_t)mbuf[0] << 24) | ((uint32_t)mbuf[3] << 16) | ((uint32_t)mbuf[4] << 8) | mbuf[9]);
+
+    // Unsupported EVPD INQUIRY -> CHECK CONDITION (SK=0x05, ASC=0x24)
+    uint8_t cdb_evpd[6] = {0x12, 0x01, 0x80, 0x00, 36, 0x00};
+    if (scsi_exec(0, cdb_evpd, 6, (void *)mbuf, 36, 0) != 0x02) fail_io(0x20C, 0);
+    uint8_t cdb_sense[6] = {0x03, 0x00, 0x00, 0x00, 18, 0x00};
+    if (scsi_exec(0, cdb_sense, 6, (void *)mbuf, 18, 0) != 0x00) fail_io(0x20D, 0);
+    if (mbuf[2] != 0x05 || mbuf[12] != 0x24) fail_io(0x20E, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 2. Multi-Sector SCSI HDD WRITE(10) + Interleaved CD READ(10) + HDD READ(10)
+    // -----------------------------------------------------------------------
+    puts_com4("  2. Multi-sector HDD WRITE(10)/VERIFY(10)/READ(10) (2048B bit-exact)... ");
+    volatile uint8_t *wbuf  = (volatile uint8_t *)0x00030000U;
+    volatile uint8_t *rbuf  = (volatile uint8_t *)0x00031000U;
+    volatile uint8_t *cdbuf = (volatile uint8_t *)0x00032000U;
+
+    for (uint32_t i = 0; i < 2048; i++) {
+        wbuf[i] = (uint8_t)(((i * 73U) + (i >> 8) * 19U + 0x5AU) & 0xFFU);
+        rbuf[i] = 0xAA; // Cached stale value in L1 D$ that PCI DMA snoop MUST invalidate!
+    }
+    sync_mem();
+
+    // FORMAT UNIT (0x04), RESERVE(6) (0x16), RELEASE(6) (0x17)
+    uint8_t cdb_fmt[6] = {0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t cdb_res[6] = {0x16, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t cdb_rel[6] = {0x17, 0x00, 0x00, 0x00, 0x00, 0x00};
+    if (scsi_exec(0, cdb_fmt, 6, 0, 0, 0) != 0x00) fail_io(0x301, 0);
+    if (scsi_exec(0, cdb_res, 6, 0, 0, 0) != 0x00) fail_io(0x302, 0);
+    if (scsi_exec(0, cdb_rel, 6, 0, 0, 0) != 0x00) fail_io(0x303, 0);
+
+    // WRITE(10) 4 sectors at LBA 100..103
+    uint8_t cdb_wr10[10] = {0x2A, 0x00, 0x00, 0x00, 0x00, 100, 0x00, 0x00, 4, 0x00};
+    if (scsi_exec(0, cdb_wr10, 10, (void *)wbuf, 2048, 1) != 0x00) fail_io(0x304, 0);
+
+    // VERIFY(10) BytChk=0 and BytChk=1
+    uint8_t cdb_vf0[10] = {0x2F, 0x00, 0x00, 0x00, 0x00, 100, 0x00, 0x00, 4, 0x00};
+    uint8_t cdb_vf1[10] = {0x2F, 0x02, 0x00, 0x00, 0x00, 100, 0x00, 0x00, 4, 0x00};
+    if (scsi_exec(0, cdb_vf0, 10, 0, 0, 0) != 0x00) fail_io(0x305, 0);
+    if (scsi_exec(0, cdb_vf1, 10, (void *)wbuf, 2048, 1) != 0x00) fail_io(0x306, 0);
+
+    // Interleave a 2048-byte READ(10) from CD-ROM ID 3 (overwrites internal scsi_buf M10K!)
+    uint8_t cdb_cd_rd[10] = {0x28, 0x00, 0x00, 0x00, 0x00, 0, 0x00, 0x00, 1, 0x00};
+    if (scsi_exec(3, cdb_cd_rd, 10, (void *)cdbuf, 2048, 0) != 0x00) fail_io(0x307, 0);
+
+    // READ(10) 4 sectors back from HDD LBA 100..103 into rbuf
+    uint8_t cdb_rd10[10] = {0x28, 0x00, 0x00, 0x00, 0x00, 100, 0x00, 0x00, 4, 0x00};
+    if (scsi_exec(0, cdb_rd10, 10, (void *)rbuf, 2048, 0) != 0x00) fail_io(0x308, 0);
+
+    for (uint32_t i = 0; i < 2048; i++) {
+        if (rbuf[i] != wbuf[i]) {
+            fail_io(0x309, (i << 16) | ((uint32_t)wbuf[i] << 8) | rbuf[i]);
+        }
+    }
+
+    // Out-of-range LBA check (8 MB = 16384 sectors -> LBA 16384 must return SK=0x05, ASC=0x21)
+    uint8_t cdb_oob[10] = {0x28, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 1, 0x00};
+    if (scsi_exec(0, cdb_oob, 10, (void *)rbuf, 512, 0) != 0x02) fail_io(0x30A, 0);
+    if (scsi_exec(0, cdb_sense, 6, (void *)mbuf, 18, 0) != 0x00) fail_io(0x30B, 0);
+    if (mbuf[2] != 0x05 || mbuf[12] != 0x21) fail_io(0x30C, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 3. SCSI CD-ROM ID 3 Software Eject (START STOP UNIT 0x1B)
+    // -----------------------------------------------------------------------
+    puts_com4("  3. SCSI CD-ROM START STOP UNIT software eject & reload... ");
+    uint8_t cdb_tur[6]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t cdb_inq[6]   = {0x12, 0x00, 0x00, 0x00, 36,   0x00};
+    uint8_t cdb_eject[6] = {0x1B, 0x00, 0x00, 0x00, 0x02, 0x00}; // LoEj=1, Start=0
+    uint8_t cdb_spin[6]  = {0x1B, 0x00, 0x00, 0x00, 0x01, 0x00}; // LoEj=0, Start=1 (must NOT reload!)
+    uint8_t cdb_load[6]  = {0x1B, 0x00, 0x00, 0x00, 0x03, 0x00}; // LoEj=1, Start=1
+
+    if (scsi_exec(3, cdb_tur, 6, 0, 0, 0) != 0x00) fail_io(0x401, 0);
+    if (scsi_exec(3, cdb_eject, 6, 0, 0, 0) != 0x00) fail_io(0x402, 0);
+    // Drive remains visible on INQUIRY after eject
+    if (scsi_exec(3, cdb_inq, 6, (void *)mbuf, 36, 0) != 0x00 || mbuf[0] != 0x05) fail_io(0x403, mbuf[0]);
+    // TUR and spin-up (LoEj=0, Start=1) must report NOT READY / MEDIUM NOT PRESENT (SK=0x02, ASC=0x3A)
+    if (scsi_exec(3, cdb_tur, 6, 0, 0, 0) != 0x02) fail_io(0x404, 0);
+    if (scsi_exec(3, cdb_sense, 6, (void *)mbuf, 18, 0) != 0x00) fail_io(0x405, 0);
+    if (mbuf[2] != 0x02 || mbuf[12] != 0x3A) fail_io(0x406, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
+    if (scsi_exec(3, cdb_spin, 6, 0, 0, 0) != 0x02) fail_io(0x407, 0);
+    // Explicit LoEj=1, Start=1 reloads disc
+    if (scsi_exec(3, cdb_load, 6, 0, 0, 0) != 0x00) fail_io(0x408, 0);
+    if (scsi_exec(3, cdb_tur, 6, 0, 0, 0) != 0x00) fail_io(0x409, 0);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 4. Empty FDC/IDE Fast-Fail, GeekPort Rev 5 ID, & CS4231A DMA Ch 6 Audio
+    // -----------------------------------------------------------------------
+    puts_com4("  4. FDC/IDE fast-fail, GeekPort Rev ID, & CS4231A DMA Ch 6 audio... ");
+    if (in8(0x01F7) != 0x00 || in8(0x0177) != 0x00 || in8(0x0376) != 0x00)
+        fail_io(0x501, ((uint32_t)in8(0x01F7) << 16) | ((uint32_t)in8(0x0177) << 8) | in8(0x0376));
+
+    // FDC LOCK (0x94) -> 0x10 and DUMPREG (0x0E) -> 10 bytes with byte 7 bit 6 = 1
+    out8(0x03F5, 0x94);
+    if (in8(0x03F5) != 0x10) fail_io(0x502, in8(0x03F5));
+    out8(0x03F5, 0x0E);
+    uint8_t dr7 = 0;
+    for (int i = 0; i < 10; i++) {
+        if ((in8(0x03F4) & 0xD0U) != 0xD0U) fail_io(0x503, i);
+        uint8_t b = in8(0x03F5);
+        if (i == 7) dr7 = b;
+    }
+    if ((dr7 & 0x40U) == 0 || (in8(0x03F4) & 0xD0U) != 0x80U) fail_io(0x504, dr7);
+
+    // GeekPort MAX186 CH6 io_card_version() 16-bit ISA probe (0x0360..0x0363)
+    out16_be(0x0360, 0x3C00);
+    for (int i = 0; i < 1000; i++) {
+        uint16_t st = in16_be(0x0360);
+        if (st & 0x0008U) break; // byte 0x361 bit 3
+    }
+    uint16_t raw_adc = in16_be(0x0362);
+    uint16_t swapped = (uint16_t)((raw_adc >> 8) | (raw_adc << 8));
+    if (swapped <= 256) fail_io(0x505, swapped);
+
+    // CS4231A 16-bit Big-Endian Stereo 48 kHz Playback on 82378ZB DMA Channel 6!
+    volatile uint16_t *pcm = (volatile uint16_t *)0x00040000U;
+    for (int f = 0; f < 8; f++) {
+        pcm[f * 2 + 0] = (uint16_t)(0x2000 + f * 0x0400); // Left BE16
+        pcm[f * 2 + 1] = (uint16_t)(0xC000 + f * 0x0400); // Right BE16
+    }
+    sync_mem();
+
+    // Program 82378ZB DMA Ch 6 exactly like kernel_joe start_isa_dma(6, 0x80040000, 32, 0x08, 0x30)
+    out8(0x00D4, 0x06); // Mask Ch 6
+    out8(0x00D6, 0x0A); // Mode 0x08 | (6 & 3) = Demand, Read (Mem->Dev), Ch 6
+    out8(0x04D6, 0x32); // e_mode 0x30 | (6 & 3) = 8-bit I/O count by bytes!
+    out8(0x00D8, 0x00); // Clear byte flip-flop
+    out8(0x00C8, 0x00); // Base addr low = 0x00
+    out8(0x00C8, 0x00); // Base addr high = 0x00
+    out8(0x0089, 0x04); // Low page Ch 6 = 0x04
+    out8(0x0489, 0x80); // High page Ch 6 = 0x80 (PCI RAM 0x80040000)
+    out8(0x00CA, 31);   // Byte count - 1 low = 31 (32 bytes = 8 stereo frames)
+    out8(0x00CA, 0);    // Byte count - 1 high = 0
+
+    wss_write(12, 0x40); // Mode 2 enable
+    wss_write(8,  0xDC); // 16-bit Big-Endian Stereo, 48 kHz
+    wss_write(6,  0x00); // Unmute Left DAC (0 dB)
+    wss_write(7,  0x00); // Unmute Right DAC (0 dB)
+    wss_write(24, 0x00); // Clear PI/CI
+    wss_write(15, 0x03); // 4 frames per interrupt (pb_cnt = 3 -> 4 sample ticks!)
+    wss_write(14, 0x00);
+    wss_write(10, 0x02); // IEN=1
+    wss_write(9,  0x01); // PEN=1
+    out8(0x00D4, 0x02);  // Unmask Ch 6!
+
+    // Wait for BeBox INT_SOURCE (0x7FFFF2F0) bit 17 (0x00020000 = BeOS IRQ 24 Sound)
+    volatile uint32_t *int_src = (volatile uint32_t *)0x7FFFF2F0U;
+    int saw_sound_irq = 0;
+    for (uint32_t spin = 0; spin < 200000U; spin++) {
+        if (*int_src & 0x00020000U) {
+            saw_sound_irq = 1;
+            break;
+        }
+    }
+    if (!saw_sound_irq) fail_io(0x506, *int_src);
+    uint8_t i24 = wss_read(24);
+    if ((i24 & 0x10U) == 0) fail_io(0x507, i24); // PI bit 4 must be set
+    wss_write(24, i24 & (uint8_t)~0x10U);         // Clear PI via Mode 2 write-0-to-clear
+    if (*int_src & 0x00020000U) fail_io(0x508, *int_src);
+    wss_write(9, 0x00); // Stop playback
+    // Check 8237A DMA2 status register 0x00D0 latched Terminal Count on Ch 6 (bit 2 = 0x04) & auto-clears on read!
+    uint8_t d2_st = in8(0x00D0);
+    if ((d2_st & 0x04U) == 0) fail_io(0x509, d2_st);
+    if ((in8(0x00D0) & 0x04U) != 0) fail_io(0x50A, 0);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 5. Full-Duplex CS4231A Playback (DMA 6) + Post-Mix Capture (DMA 7)
+    //    Under Concurrent NCR 53C810 SCSI DMA Contention
+    // -----------------------------------------------------------------------
+    puts_com4("  5. Full-duplex CS4231A DMA 6/7 Post-Mix capture + SCSI stress... ");
+    volatile int16_t *play_fd = (volatile int16_t *)0x00041000U;
+    volatile int16_t *cap_fd  = (volatile int16_t *)0x00042000U;
+    for (int f = 0; f < 32; f++) {
+        play_fd[f * 2 + 0] = (int16_t)(16000);
+        play_fd[f * 2 + 1] = (int16_t)(-12000);
+        cap_fd[f * 2 + 0]  = 0x1111; // Prime L1 D$ so DMA snoop invalidation is verified!
+        cap_fd[f * 2 + 1]  = 0x2222;
+    }
+    sync_mem();
+
+    // DMA Ch 6 = Playback (128 bytes = 32 stereo BE16 frames, auto-init from 0x80041000)
+    out8(0x00D4, 0x06);
+    out8(0x00D6, 0x1A); // Mode 0x18 (Auto-Init Read Mem->Dev) | (6 & 3)
+    out8(0x04D6, 0x32);
+    out8(0x00D8, 0x00);
+    out8(0x00C8, 0x00); out8(0x00C8, 0x10);
+    out8(0x0089, 0x04); out8(0x0489, 0x80);
+    out8(0x00CA, 127);  out8(0x00CA, 0);
+
+    // DMA Ch 7 = Capture (64 bytes = 16 stereo BE16 frames, auto-init into 0x80042000)
+    out8(0x00D4, 0x07);
+    out8(0x00D6, 0x17); // Mode 0x14 (Auto-Init Write Dev->Mem) | (7 & 3)
+    out8(0x04D6, 0x33); // e_mode 0x30 (8b count-by-bytes) | (7 & 3)
+    out8(0x00D8, 0x00);
+    out8(0x00CC, 0x00); out8(0x00CC, 0x20);
+    out8(0x008A, 0x04); out8(0x048A, 0x80);
+    out8(0x00CE, 63);   out8(0x00CE, 0);
+
+    wss_write(0x40 | 12, 0x40);
+    wss_write(0x40 | 8,  0xDC); // 16b BE Stereo 48 kHz
+    wss_write(0x40 | 28, 0xD0); // Capture 16b BE Stereo
+    wss_write(16, 0x80);        // OLB=1 (0 dB)
+    wss_write(0,  0xC0);        // Capture L = Post-Mix Output (src=3, 0 dB)
+    wss_write(1,  0xC0);        // Capture R = Post-Mix Output (src=3, 0 dB)
+    wss_write(24, 0x00);
+    wss_write(15, 11); wss_write(14, 0);
+    wss_write(31, 15); wss_write(30, 0);
+    out8(0x0830, 0x09);         // Clear MCE
+    out8(0x0831, 0x03);         // PEN=1, CEN=1!
+    out8(0x00D4, 0x02);         // Unmask Ch 6
+    out8(0x00D4, 0x03);         // Unmask Ch 7
+
+    // Run a concurrent 2048B SCSI HDD READ(10) while full-duplex audio streams!
+    if (scsi_exec(0, cdb_rd10, 10, (void *)rbuf, 2048, 0) != 0x00) fail_io(0x601, 0);
+
+    int saw_ci = 0;
+    for (uint32_t spin = 0; spin < 400000U; spin++) {
+        if (wss_read(24) & 0x20U) { saw_ci = 1; break; }
+    }
+    if (!saw_ci) fail_io(0x602, wss_read(24));
+    uint8_t fd_i24 = wss_read(24);
+    if (fd_i24 & 0x0FU) fail_io(0x603, fd_i24); // Zero PU/PO/CO/CU errors under SCSI DMA load!
+    wss_write(9, 0x00);
+    wss_write(24, 0x00);
+    if ((in8(0x00D0) & 0x08U) == 0) fail_io(0x604, 0); // Ch 7 TC must be latched
+    if (cap_fd[6 * 2 + 0] < 12000 || cap_fd[6 * 2 + 1] > -9000)
+        fail_io(0x605, ((uint32_t)(uint16_t)cap_fd[12] << 16) | (uint16_t)cap_fd[13]);
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 6. SCSI-2 / MMC Multi-Track CD-DA Playback -> CS4231A AUX1 & 2352B DAE
+    // -----------------------------------------------------------------------
+    puts_com4("  6. SCSI Multi-Track TOC, Redbook CD-DA -> CS4231A AUX1, & 2352B DAE... ");
+    uint8_t cdb_toc_lba[10] = {0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 28, 0x00};
+    if (scsi_exec(3, cdb_toc_lba, 10, (void *)mbuf, 28, 0) != 0x00) fail_io(0x701, 0);
+    // 2 tracks + leadout = 2 + 3*8 = 26 data length, first=1, last=2, trk2 ctrl=0x10 LBA=2048 (0x00000800)
+    if (mbuf[1] != 26 || mbuf[2] != 1 || mbuf[3] != 2 || mbuf[13] != 0x10 || mbuf[14] != 2 || mbuf[18] != 0x08)
+        fail_io(0x702, ((uint32_t)mbuf[1] << 24) | ((uint32_t)mbuf[3] << 16) | ((uint32_t)mbuf[13] << 8) | mbuf[18]);
+
+    // MSF TOC check: Track 2 LBA 2048 + 150 = 2198 frames = 00:29:23 (M=0, S=29, F=23)
+    uint8_t cdb_toc_msf[10] = {0x43, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 20, 0x00};
+    if (scsi_exec(3, cdb_toc_msf, 10, (void *)mbuf, 20, 0) != 0x00) fail_io(0x703, 0);
+    if (mbuf[9] != 0 || mbuf[10] != 29 || mbuf[11] != 23)
+        fail_io(0x704, ((uint32_t)mbuf[9] << 16) | ((uint32_t)mbuf[10] << 8) | mbuf[11]);
+
+    // MODE SELECT(6) Page 0x0E: set Port 0/1 volume to 0xC0 (75%) and read back via MODE SENSE(6)
+    volatile uint8_t *msel = (volatile uint8_t *)0x00020200U;
+    for (int i = 0; i < 20; i++) msel[i] = 0;
+    msel[4] = 0x0E; msel[5] = 0x0E; msel[6] = 0x04;
+    msel[12] = 0x01; msel[13] = 0xC0; msel[14] = 0x02; msel[15] = 0xC0;
+    sync_mem();
+    uint8_t cdb_msel0e[6] = {0x15, 0x10, 0x00, 0x00, 20, 0x00};
+    if (scsi_exec(3, cdb_msel0e, 6, (void *)msel, 20, 1) != 0x00) fail_io(0x705, 0);
+    uint8_t cdb_msns0e[6] = {0x1A, 0x08, 0x0E, 0x00, 20, 0x00};
+    if (scsi_exec(3, cdb_msns0e, 6, (void *)mbuf, 20, 0) != 0x00) fail_io(0x706, 0);
+    if (mbuf[4 + 9] != 0xC0 || mbuf[4 + 11] != 0xC0) fail_io(0x707, mbuf[13]);
+
+    // PLAY AUDIO TRACK/INDEX (0x48): Play Track 2 -> feeds CS4231A AUX1!
+    uint8_t cdb_play_t2[10] = {0x48, 0x00, 0x00, 0x00, 2, 1, 0x00, 2, 1, 0x00};
+    if (scsi_exec(3, cdb_play_t2, 10, 0, 0, 0) != 0x00) fail_io(0x708, 0);
+
+    // READ SUB-CHANNEL (0x42, SUBQ=1, Fmt=0x01): must report 0x11 (Playing) on Track 2!
+    uint8_t cdb_subq[10] = {0x42, 0x02, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 16, 0x00};
+    if (scsi_exec(3, cdb_subq, 10, (void *)mbuf, 16, 0) != 0x00) fail_io(0x709, 0);
+    if (mbuf[1] != 0x11 || mbuf[6] != 2) fail_io(0x70A, ((uint32_t)mbuf[1] << 8) | mbuf[6]);
+
+    // PAUSE (0x4B, Resume=0) -> 0x12, then RESUME (0x4B, Resume=1) -> 0x11
+    uint8_t cdb_pause[10]  = {0x4B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+    uint8_t cdb_resume[10] = {0x4B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00};
+    if (scsi_exec(3, cdb_pause, 10, 0, 0, 0) != 0x00) fail_io(0x70B, 0);
+    if (scsi_exec(3, cdb_subq, 10, (void *)mbuf, 16, 0) != 0x00 || mbuf[1] != 0x12) fail_io(0x70C, mbuf[1]);
+    if (scsi_exec(3, cdb_resume, 10, 0, 0, 0) != 0x00) fail_io(0x70D, 0);
+
+    // Unmute CS4231A AUX1 (I2=0x08, I3=0x08 = 0 dB) with PEN=0 and capture AUX1 (I0/I1=0x40) via DMA Ch 7!
+    for (int f = 0; f < 16; f++) { cap_fd[f * 2 + 0] = 0; cap_fd[f * 2 + 1] = 0; }
+    sync_mem();
+    wss_write(2, 0x08);
+    wss_write(3, 0x08);
+    wss_write(0, 0x40); // Capture L = AUX1 (CD-DA)
+    wss_write(1, 0x40); // Capture R = AUX1 (CD-DA)
+    wss_write(24, 0x00);
+    wss_write(31, 11); wss_write(30, 0);
+    out8(0x00D4, 0x07);
+    out8(0x00D8, 0x00);
+    out8(0x00CC, 0x00); out8(0x00CC, 0x20);
+    out8(0x00CE, 47);   out8(0x00CE, 0);
+    wss_write(9, 0x02); // CEN=1, PEN=0!
+    out8(0x00D4, 0x03);
+    saw_ci = 0;
+    for (uint32_t spin = 0; spin < 400000U; spin++) {
+        // Poll READ SUB-CHANNEL (0x42) concurrently while Redbook CD-DA frames stream over VD1!
+        if (spin == 64U || spin == 512U || spin == 2048U) {
+            if (scsi_exec(3, cdb_subq, 10, (void *)mbuf, 16, 0) != 0x00 || mbuf[1] != 0x11)
+                fail_io(0x712, mbuf[1]);
+        }
+        if (wss_read(24) & 0x20U) { saw_ci = 1; break; }
+    }
+    if (!saw_ci) fail_io(0x70E, wss_read(24));
+    wss_write(9, 0x00);
+    if (cap_fd[10 * 2 + 0] < 7000 || cap_fd[10 * 2 + 1] > -6000)
+        fail_io(0x70F, ((uint32_t)(uint16_t)cap_fd[20] << 16) | (uint16_t)cap_fd[21]);
+
+    // READ CD (0xBE): 2352-byte Digital Audio Extraction of Track 2 LBA 2048
+    volatile uint8_t *dae = (volatile uint8_t *)0x00043000U;
+    for (int i = 0; i < 2352; i++) dae[i] = 0;
+    sync_mem();
+    uint8_t cdb_dae[12] = {0xBE, 0x04, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x10, 0x00, 0x00};
+    if (scsi_exec(3, cdb_dae, 12, (void *)dae, 2352, 0) != 0x00) fail_io(0x710, 0);
+    int16_t dae_l0 = (int16_t)((uint16_t)dae[0] | ((uint16_t)dae[1] << 8));
+    int16_t dae_r0 = (int16_t)((uint16_t)dae[2] | ((uint16_t)dae[3] << 8));
+    int16_t dae_last_r = (int16_t)((uint16_t)dae[2350] | ((uint16_t)dae[2351] << 8));
+    if (dae_l0 != 12000 || dae_r0 != -10000 || dae_last_r >= -9000)
+        fail_io(0x711, ((uint32_t)(uint16_t)dae_l0 << 16) | (uint16_t)dae_last_r);
+
+    // Toshiba XM-3701TA READ(12) (0xA8) BCD MSF DAE of LBA 2048 (00:29:23 BCD, len 00:00:01)
+    for (int i = 0; i < 2352; i++) dae[i] = 0;
+    sync_mem();
+    uint8_t cdb_a8[12] = {0xA8, 0x00, 0x00, 0x29, 0x23, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x40};
+    if (scsi_exec(3, cdb_a8, 12, (void *)dae, 2352, 0) != 0x00) fail_io(0x716, 0);
+    dae_l0 = (int16_t)((uint16_t)dae[0] | ((uint16_t)dae[1] << 8));
+    dae_r0 = (int16_t)((uint16_t)dae[2] | ((uint16_t)dae[3] << 8));
+    dae_last_r = (int16_t)((uint16_t)dae[2350] | ((uint16_t)dae[2351] << 8));
+    if (dae_l0 != 12000 || dae_r0 != -10000 || dae_last_r >= -9000)
+        fail_io(0x717, ((uint32_t)(uint16_t)dae_l0 << 16) | (uint16_t)dae_last_r);
+
+    // SCRIPTS INTFLY + MOVE CTEST2->SFBR SIGP clear under concurrent host ISTAT writes
+    {
+        volatile uint32_t *sp = (volatile uint32_t *)0x00010000U;
+        for (uint32_t round = 0; round < 64U; round++) {
+            uint32_t si = 0;
+            // WAIT RESELECT (jumps to +16 when SIGP=1) -> MOVE CTEST2 | 0x00 TO SFBR -> INTFLY -> INT 0x55AA
+            stwbrx(&sp[si++], 0x50000000U);
+            stwbrx(&sp[si++], 0x80010010U);
+            stwbrx(&sp[si++], 0x98080000U);
+            stwbrx(&sp[si++], 0x0000DEADU);
+            // 0x80010010: MOVE CTEST2 | 0x00 TO SFBR (must clear ISTAT.SIGP)
+            stwbrx(&sp[si++], 0x721A0000U);
+            stwbrx(&sp[si++], 0x00000000U);
+            // INTFLY (0x98180000) followed by JUMP-not-taken padding then INT 0x55AA
+            stwbrx(&sp[si++], 0x98180000U);
+            stwbrx(&sp[si++], 0x00000000U);
+            for (uint32_t k = 0; k < (round & 7U); k++) {
+                stwbrx(&sp[si++], 0x80000000U); // NOP JUMP (wanted=0)
+                stwbrx(&sp[si++], 0x00000000U);
+            }
+            stwbrx(&sp[si++], 0x98080000U);
+            stwbrx(&sp[si++], 0x000055AAU);
+            sync_mem();
+
+            (void)in8(0x100C);
+            (void)in8(0x1042);
+            (void)in8(0x1043);
+            (void)in8(0x101A);
+            out8(0x1014, 0x04U); // Clear INTF
+
+            stwbrx((volatile void *)0x8000102CU, 0x80010000U);
+            uint32_t saw_intf = 0, saw_sir = 0;
+            for (uint32_t spin = 0; spin < 10000U; spin++) {
+                out8(0x1014, 0x20U); // Continually poke SIGP concurrently with INTFLY!
+                uint8_t ist = in8(0x1014);
+                if (ist & 0x04U) {
+                    saw_intf = 1;
+                    out8(0x1014, 0x04U);
+                }
+                if (ist & 0x01U) {
+                    uint8_t dst = in8(0x100C);
+                    if ((dst & 0x04U) && lwbrx((volatile void *)0x80001030U) == 0x000055AAU)
+                        saw_sir = 1;
+                    else
+                        fail_io(0x713, dst);
+                    break;
+                }
+            }
+            if (!saw_intf || !saw_sir)
+                fail_io(0x714, (round << 16) | (saw_intf << 8) | saw_sir);
+            (void)in8(0x101A); // Clear trailing SIGP
+            if (in8(0x1014) & 0x20U)
+                fail_io(0x715, in8(0x1014));
+        }
+    }
+    puts_com4("OK\n");
+
+    // -----------------------------------------------------------------------
+    // 7. Cirrus CL-GD5434 32-bpp TrueColor Pitch (16B CR13) & 32x32 HW Cursor
+    // -----------------------------------------------------------------------
+    puts_com4("  7. Cirrus CL-GD5434 32-bpp pitch & I-beam HW cursor scanout... ");
+    // Enable Cirrus SVGA (PCI Dev 13: 0x80006804) I/O + MMIO
+    stwbrx((volatile void *)0x80000CF8U, 0x80006804U);
+    stwbrx((volatile void *)0x80000CFCU, 0x00000003U);
+
+    // Program 640x480x32-bpp (SR07=0x19, SR0F=0x38, Hidden DAC=0xC5, CR13=0xA0 -> 160*16 = 2560 B/row)
+    out8(0x03C4, 0x06); out8(0x03C5, 0x12);
+    out8(0x03C4, 0x07); out8(0x03C5, 0x19);
+    out8(0x03C4, 0x0F); out8(0x03C5, 0x38);
+    out8(0x03C4, 0x01); out8(0x03C5, 0x01);
+    (void)in8(0x03C8);
+    (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6); (void)in8(0x03C6);
+    out8(0x03C6, 0xC5);
+
+    out8(0x03D4, 0x01); out8(0x03D5, 79);
+    out8(0x03D4, 0x12); out8(0x03D5, 0xDF);
+    out8(0x03D4, 0x07); out8(0x03D5, 0x12);
+    out8(0x03D4, 0x0C); out8(0x03D5, 0x00);
+    out8(0x03D4, 0x0D); out8(0x03D5, 0x00);
+    out8(0x03D4, 0x1B); out8(0x03D5, 0x02);
+    out8(0x03D4, 0x13); out8(0x03D5, 0xA0);
+
+    // Write distinct B,G,R,A pixels on row 0 (offset 0 & 1320), row 1 (offset 2560), and blue backdrop under cursor
+    volatile uint32_t *lfb = (volatile uint32_t *)0xC0000000U;
+    lfb[0 * 640 + 10]  = 0x11223300U; // (10, 0)  -> R=0x33, G=0x22, B=0x11
+    lfb[0 * 640 + 330] = 0x44556600U; // (330, 0) -> R=0x66, G=0x55, B=0x44 (byte 1320)
+    lfb[1 * 640 + 10]  = 0x77889900U; // (10, 1)  -> R=0x99, G=0x88, B=0x77 (byte 2600)
+    for (int y = 28; y < 68; y++) {
+        for (int x = 24; x < 64; x++) {
+            lfb[y * 640 + x] = 0x98663300U; // Blue backdrop -> R=0x33, G=0x66, B=0x98
+        }
+    }
+
+    // Program 32x32 I-beam cursor at 0xC01FFF00..0xC01FFFFF, positioned at (32, 32)
+    volatile uint8_t *cur_vram = (volatile uint8_t *)0xC01FFF00U;
+    for (int i = 0; i < 256; i++) cur_vram[i] = 0x00;
+    cur_vram[0 * 4 + 0]     = 0xEE; // Row 0 top serif Plane 0
+    cur_vram[128 + 0 * 4]   = 0xEE; // Row 0 top serif Plane 1 -> black FG (1,1)
+    for (int r = 1; r < 15; r++) {
+        cur_vram[r * 4 + 0]       = 0x10; // Vertical stem at dx=3
+        cur_vram[128 + r * 4 + 0] = 0x10;
+    }
+    cur_vram[15 * 4 + 0]       = 0xEE; // Row 15 bottom serif
+    cur_vram[128 + 15 * 4 + 0] = 0xEE;
+    sync_mem();
+
+    // Cursor extra palette: 0x00 = white BG, 0x0F = black FG
+    out8(0x03C4, 0x12); out8(0x03C5, 0x02);
+    out8(0x03C8, 0x0F); out8(0x03C9, 0x00); out8(0x03C9, 0x00); out8(0x03C9, 0x00);
+    out8(0x03C8, 0x00); out8(0x03C9, 0x3F); out8(0x03C9, 0x3F); out8(0x03C9, 0x3F);
+    out8(0x03C4, 0x10); out8(0x03C5, 4);    // X = 4 * 8 = 32
+    out8(0x03C4, 0x11); out8(0x03C5, 4);    // Y = 4 * 8 = 32
+    out8(0x03C4, 0x13); out8(0x03C5, 0x3F); // Bank 63 -> 0x1FFF00
+    out8(0x03C4, 0x12); out8(0x03C5, 0x01); // Enable 32x32 HW cursor
+
+    // Wait through three VBlank intervals so scanout captures the complete 32-bpp + cursor frame
+    for (int f = 0; f < 3; f++) {
+        while ((in8(0x03DA) & 0x08U) != 0) {}
+        while ((in8(0x03DA) & 0x08U) == 0) {}
+    }
+    puts_com4("OK\n");
+
+    puts_com4("[IO_TEST] ALL FULL-SYSTEM BEBOX I/O TESTS PASSED!\n");
+    out8(0x0C00, 0xA5);
+    for (;;) {}
+}

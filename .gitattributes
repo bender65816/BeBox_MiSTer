@@ -1,0 +1,45 @@
+# Line-ending & binary policy for BeBox_MiSTer (cross-platform Linux/macOS/Windows/MiSTer).
+
+*.sv          text eol=lf
+*.v           text eol=lf
+*.qsf         text eol=lf
+*.qpf         text eol=lf
+*.sdc         text eol=lf
+*.qip         text eol=lf
+*.sh          text eol=lf
+*.py          text eol=lf
+*.tcl         text eol=lf
+Makefile      text eol=lf
+*.mk          text eol=lf
+*.md          text eol=lf
+*.cpp         text eol=lf
+*.c           text eol=lf
+*.h           text eol=lf
+*.S           text eol=lf
+*.ld          text eol=lf
+
+# Binaries: never convert, never diff as text.
+*.rbf         binary
+*.rom         binary
+*.ROM         binary
+*.bin         binary
+*.BIN         binary
+*.iso         binary
+*.ISO         binary
+*.chd         binary
+*.vhd         binary
+*.img         binary
+*.ima         binary
+*.flp         binary
+*.hda         binary
+*.dsk         binary
+*.nvr         binary
+*.tgz         binary
+*.gz          binary
+*.zip         binary
+*.pdf         binary
+*.png         binary
+*.jpg         binary
+
+# Keep vendored MiSTer Template_MiSTer framework files byte-exact.
+sys/**        -text
