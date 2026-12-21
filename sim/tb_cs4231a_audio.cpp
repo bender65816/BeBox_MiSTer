@@ -595,6 +595,61 @@ int main(int argc, char **argv) {
     printf("OK (0dB=[%d,%d] jump=%d, -22.5dB=[%d,%d] jump=%d)\n",
            w0_min_l, w0_max_l, w0_jump, w22_min_l, w22_max_l, w22_jump);
 
+    // -----------------------------------------------------------------------
+    // 7. Back-to-back double rst_sys warm-reset pulses (3 clk_sys gap) @ 44.1 kHz
+    // -----------------------------------------------------------------------
+    printf("  7. Back-to-back double rst_sys warm-reset (3-cycle gap) mid-playback... ");
+    {
+        int pmin_l, pmax_l, pmin_r, pmax_r, pjump, pframes, ptrans;
+        run_44k1_playback(0x00, 70000, pmin_l, pmax_l, pmin_r, pmax_r, pjump, pframes, ptrans);
+        check(pmax_l > 15000 && pmin_l < -15000, "Pre-double-reset playback must be active");
+
+        int s_idx = 300;
+        bool hit_tog1 = false;
+        for (int guard = 0; guard < 10000; guard++) {
+            if (dut->play_dreq) {
+                int16_t sl = (int16_t)std::lrint(20000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                int16_t sr = (int16_t)std::lrint(20000.0 * std::cos(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                s_idx++;
+                sim.push_dma_byte((sl >> 8) & 0xFF);
+                sim.push_dma_byte(sl & 0xFF);
+                sim.push_dma_byte((sr >> 8) & 0xFF);
+                sim.push_dma_byte(sr & 0xFF);
+            } else {
+                sim.step_sys(1);
+            }
+            if (dut->wss_sample_tog_out == 1) {
+                sim.step_sys(10);
+                if (dut->wss_sample_tog_out == 1) {
+                    hit_tog1 = true;
+                    break;
+                }
+            }
+        }
+        check(hit_tog1, "Must catch wss_sample_tog == 1 before double warm reset");
+
+        // Back-to-back rst_sys pulses separated by only 3 clk_sys cycles while rst_audio == 0
+        dut->rst_audio = 0;
+        dut->rst_sys   = 1;
+        sim.step_sys(4);
+        dut->rst_sys   = 0;
+        sim.step_sys(3);
+        dut->rst_sys   = 1;
+        sim.step_sys(4);
+        dut->rst_sys   = 0;
+        sim.step_sys(16);
+        check(dut->wss_sample_tog_out == 0, "wss_sample_tog must reset to 0 after double warm rst_sys");
+
+        int d_min_l, d_max_l, d_min_r, d_max_r, d_jump, d_frames, d_trans;
+        run_44k1_playback(0x00, 160000, d_min_l, d_max_l, d_min_r, d_max_r, d_jump, d_frames, d_trans);
+        check(d_frames >= 200 && d_max_l > 18000 && d_min_l < -18000 &&
+              d_max_r > 18000 && d_min_r < -18000 && d_jump > 2000 && d_jump < 3100 && d_trans > 150,
+              "Post-double-reset 44.1 kHz playback must recover with zero stuck CDC toggles");
+        sim.ireg_wr(9, 0x00);
+        printf("OK (L=[%d,%d] R=[%d,%d] jump=%d trans=%d)\n",
+               d_min_l, d_max_l, d_min_r, d_max_r, d_jump, d_trans);
+    }
+
     printf("[tb_cs4231a_audio] ALL AUDIO HARDWARE ACCURACY UNIT TESTS PASSED!\n");
     delete dut;
     return 0;

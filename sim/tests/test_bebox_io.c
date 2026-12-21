@@ -380,6 +380,15 @@ static __attribute__((noinline)) void run_r3_kbd_pic_test(void) {
     out8(0x0060, 0x05); // cmd_byte = 0x05 (SYS=1, XLAT=0 raw Set-2, EN_IRQ1=1)
     while (in8(0x0064) & 0x02U) {}
 
+    // Boundary check: ~180 us (1480 TB ticks @ 8.25 MHz) inside ~245 us timeout
+    out8(0x0064, 0x60);
+    delay_tb(1480U);
+    uint8_t st3 = in8(0x0064);
+    uint8_t st4 = in8(0x0064);
+    int ibf_180_ok = ((st3 & 0x02U) != 0) && ((st4 & 0x02U) == 0);
+    out8(0x0060, 0x05);
+    while (in8(0x0064) & 0x02U) {}
+
     out8(0x0C00, 0x61); // Trigger host PS/2 Set-2 Down Arrow (make+break) + Return (make)
 
     static const uint8_t exp_set2[6] = {0xE0, 0x72, 0xE0, 0xF0, 0x72, 0x5A};
@@ -410,6 +419,7 @@ static __attribute__((noinline)) void run_r3_kbd_pic_test(void) {
     }
     if (*int_src & (1U << 5)) fail_io(0x945, *int_src);
     if (!ibf_ok) fail_io(0x940, ((uint32_t)st1 << 8) | st2);
+    if (!ibf_180_ok) fail_io(0x946, ((uint32_t)st3 << 8) | st4);
 }
 
 void c_io_main(void) {

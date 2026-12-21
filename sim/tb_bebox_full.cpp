@@ -736,8 +736,318 @@ int main(int argc, char **argv) {
                                    (unsigned long long)ddr_rd_beats_ret,
                                    (unsigned long long)ddr_rd_beats_acc,
                                    warm_rst_transitions, (int)saw_pre_aud_ok, (int)saw_post_aud_ok);
+                            if (!ok) {
+                                delete top;
+                                return 1;
+                            }
+
+                            // Post-selftest adversarial reset & live-download torture phase
+                            int consec_busy = 0;
+                            int max_consec_busy = 0;
+                            bool adv_prev_mach_rst = (top->mach_rst_out != 0);
+                            bool adv_check_release_drain = true;
+                            bool adv_saw_burst = false;
+                            bool adv_saw_ddr_activity = false;
+
+                            auto step_adv_sys = [&]() {
+                                cur_sys_cyc++;
+                                for (int s2 = 0; s2 < 3; s2++) {
+                                    bool s2_sys = (s2 == 0);
+                                    bool s2_vid = ((g_sub & 1ULL) == 0);
+
+                                    bool     b2   = (top->ddram_busy != 0);
+                                    bool     rv2  = (top->ddram_dout_ready != 0);
+                                    bool     rd2  = (top->ddram_rd != 0);
+                                    bool     we2  = (top->ddram_we != 0);
+                                    uint32_t a2   = top->ddram_addr;
+                                    uint8_t  bc2  = top->ddram_burstcnt;
+                                    uint8_t  be2  = top->ddram_be;
+                                    uint64_t din2 = top->ddram_din;
+                                    check_ddr_pre(b2, rd2, we2, a2, bc2, be2, din2);
+
+                                    if (b2) {
+                                        consec_busy++;
+                                        if (consec_busy > max_consec_busy) max_consec_busy = consec_busy;
+                                    } else {
+                                        consec_busy = 0;
+                                    }
+                                    if (rd2 || ddr_inflight_beats() > 0) adv_saw_burst = true;
+                                    if (rd2 || we2 || ddr_inflight_beats() > 0) adv_saw_ddr_activity = true;
+
+                                    top->clk_cpu = 1;
+                                    top->clk_ddr = 1;
+                                    if (s2_sys) top->clk_sys = 1;
+                                    if (s2_vid) top->clk_vid = 1;
+                                    top->eval();
+
+                                    if (top->dbg_c0_retire) c0_ret++;
+                                    if (top->dbg_c1_retire) c1_ret++;
+
+                                    if (s2_sys) {
+                                        bool cur_mr = (top->mach_rst_out != 0);
+                                        if (adv_check_release_drain && adv_prev_mach_rst && !cur_mr && !top->rst) {
+                                            if (ddr_inflight_beats() != 0) {
+                                                fprintf(stderr,
+                                                        "\n[tb_bebox_full] ADV DRAIN FAIL (sys_cyc=%llu): "
+                                                        "mach_rst_out released with %llu DDR3 beats in flight!\n",
+                                                        (unsigned long long)cur_sys_cyc,
+                                                        (unsigned long long)ddr_inflight_beats());
+                                                delete top;
+                                                exit(1);
+                                            }
+                                        }
+                                        adv_prev_mach_rst = cur_mr;
+                                    }
+
+                                    step_ddr_pre(b2, rv2, rd2, we2, a2, bc2, be2, din2);
+
+                                    top->clk_cpu = 0;
+                                    top->clk_ddr = 0;
+                                    if (s2_sys) top->clk_sys = 0;
+                                    if (s2_vid) top->clk_vid = 0;
+                                    top->ddram_busy       = next_ddr_busy;
+                                    top->ddram_dout_ready = next_ddr_rvalid;
+                                    top->ddram_dout       = next_ddr_rdata;
+                                    top->eval();
+                                    g_sub++;
+                                }
+                            };
+
+                            // ---------------------------------------------------------------
+                            // ADV1: 12-cycle ddram_busy stall + 180-cycle sd_ack[0] + warm_rst
+                            // ---------------------------------------------------------------
+                            // Kick CPU0 out of post-0xA5 spin loop into active Boot #3 fetches
+                            top->warm_rst = 1;
+                            for (int i = 0; i < 4; i++) step_adv_sys();
+                            top->warm_rst = 0;
+                            for (int i = 0; i < 2000 && !top->mach_rst_out; i++) step_adv_sys();
+                            for (int i = 0; i < 2000 && top->mach_rst_out; i++) step_adv_sys();
+                            if (top->mach_rst_out) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: setup warm_rst did not release!\n");
+                                delete top;
+                                return 1;
+                            }
+
+                            ddr_force_bp = true;
+                            adv_saw_burst = false;
+                            for (int i = 0; i < 50000 && !adv_saw_burst; i++) step_adv_sys();
+                            if (!adv_saw_burst) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: no active DDR3 read burst observed!\n");
+                                delete top;
+                                return 1;
+                            }
+
+                            // Arm 12 consecutive clk_ddr ddram_busy cycles, 4-cycle warm_rst, 180-cycle sd_ack[0]
+                            ddr_stall_rem   = 12;
+                            consec_busy     = 0;
+                            max_consec_busy = 0;
+                            top->warm_rst   = 1;
+                            top->sd_ack     = 0x1;
+                            bool adv1_saw_mr_high = false;
+                            for (int i = 0; i < 180; i++) {
+                                if (i == 4) top->warm_rst = 0;
+                                step_adv_sys();
+                                if (top->mach_rst_out) adv1_saw_mr_high = true;
+                                if (adv1_saw_mr_high && !top->mach_rst_out) {
+                                    fprintf(stderr,
+                                            "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out released early at sd_ack cycle %d!\n",
+                                            i);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+                            if (!adv1_saw_mr_high) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out never asserted during warm_rst!\n");
+                                delete top;
+                                return 1;
+                            }
+
+                            // Drop sd_ack[0] and verify mach_rst_out stays asserted across 2-cycle sd_ack_eff tail
+                            top->sd_ack = 0;
+                            for (int tail = 0; tail < 2; tail++) {
+                                step_adv_sys();
+                                if (!top->mach_rst_out) {
+                                    fprintf(stderr,
+                                            "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out released during sd_ack_eff tail cycle %d!\n",
+                                            tail);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+
+                            int rel_wait = 0;
+                            while (top->mach_rst_out && rel_wait < 1000) {
+                                step_adv_sys();
+                                rel_wait++;
+                            }
+                            if (top->mach_rst_out || ddr_inflight_beats() != 0) {
+                                fprintf(stderr,
+                                        "\n[tb_bebox_full] ADV1 FAIL: release timeout or beats left (mr=%u, inflight=%llu)\n",
+                                        (unsigned)top->mach_rst_out, (unsigned long long)ddr_inflight_beats());
+                                delete top;
+                                return 1;
+                            }
+                            if (max_consec_busy < 12) {
+                                fprintf(stderr,
+                                        "\n[tb_bebox_full] ADV1 FAIL: expected >=12 consecutive ddram_busy cycles, got %d!\n",
+                                        max_consec_busy);
+                                delete top;
+                                return 1;
+                            }
+                            ddr_force_bp = false;
+                            uint64_t adv1_c0_start = c0_ret;
+                            for (int i = 0; i < 50000 && (c0_ret - adv1_c0_start) < 1000ULL; i++) step_adv_sys();
+                            if ((c0_ret - adv1_c0_start) < 1000ULL) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: CPU0 stalled after release (ret_delta=%llu)\n",
+                                        (unsigned long long)(c0_ret - adv1_c0_start));
+                                delete top;
+                                return 1;
+                            }
+                            printf("[tb_bebox_full] ADV1 PASSED (max_consec_busy=%d, sd_ack_hold=180, tail_hold=2, rel_wait=%d, c0_ret_delta=%llu)\n",
+                                   max_consec_busy, rel_wait, (unsigned long long)(c0_ret - adv1_c0_start));
+                            fflush(stdout);
+
+                            // ---------------------------------------------------------------
+                            // ADV2a: Live ioctl_download (index=1, addr=0..63) with rst==0
+                            // ---------------------------------------------------------------
+                            adv_saw_ddr_activity = false;
+                            for (int i = 0; i < 50000 && !adv_saw_ddr_activity; i++) step_adv_sys();
+                            if (!adv_saw_ddr_activity || top->rst || top->mach_rst_out) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV2a FAIL: expected active DDR3 traffic with rst=0, mr=0!\n");
+                                delete top;
+                                return 1;
+                            }
+
+                            uint8_t pat1[64];
+                            for (int i = 0; i < 64; i++) {
+                                pat1[i] = (uint8_t)(0x5AU ^ (uint8_t)(i * 13U + 7U));
+                            }
+                            if (pat1[0] == 0xFFU || pat1[0] == g_flash[0]) pat1[0] ^= 0x01U;
+
+                            bool adv2a_saw_mr = false;
+                            top->ioctl_download = 1;
+                            top->ioctl_index    = 1;
+                            for (uint32_t a = 0; a < 64; a++) {
+                                top->ioctl_addr = a;
+                                top->ioctl_dout = pat1[a];
+                                top->ioctl_wr   = 1;
+                                step_adv_sys();
+                                top->ioctl_wr   = 0;
+                                adv2a_saw_mr   |= (top->mach_rst_out != 0);
+                                int wcnt = 0;
+                                while (top->ioctl_wait && wcnt < 20000) {
+                                    step_adv_sys();
+                                    adv2a_saw_mr |= (top->mach_rst_out != 0);
+                                    wcnt++;
+                                }
+                                if (top->ioctl_wait) {
+                                    fprintf(stderr, "\n[tb_bebox_full] ADV2a FAIL: ioctl_wait timeout at byte %u!\n", a);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+                            top->ioctl_download = 0;
+                            for (int i = 0; i < 20000 && (top->ioctl_wait || top->mach_rst_out || ddr_inflight_beats() != 0); i++) {
+                                step_adv_sys();
+                            }
+                            for (int i = 0; i < 32; i++) step_adv_sys();
+                            if (!adv2a_saw_mr || top->mach_rst_out) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV2a FAIL: bad mach_rst_out behavior (saw=%d, now=%u)\n",
+                                        (int)adv2a_saw_mr, (unsigned)top->mach_rst_out);
+                                delete top;
+                                return 1;
+                            }
+                            for (int i = 0; i < 64; i++) {
+                                if (g_flash[i] != pat1[i]) {
+                                    fprintf(stderr,
+                                            "\n[tb_bebox_full] ADV2a FAIL: Flash mismatch at offset %d (29'h0488_0000+%d): exp=0x%02x got=0x%02x\n",
+                                            i, i >> 3, pat1[i], g_flash[i]);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+                            printf("[tb_bebox_full] ADV2a PASSED (64B live Flash DL @ 29'h0488_0000+, byte0=0x%02x)\n", g_flash[0]);
+                            fflush(stdout);
+
+                            // ---------------------------------------------------------------
+                            // ADV2b: Second live ioctl_download + mid-download warm_rst glitch
+                            // ---------------------------------------------------------------
+                            adv_saw_ddr_activity = false;
+                            for (int i = 0; i < 50000 && !adv_saw_ddr_activity; i++) step_adv_sys();
+                            if (!adv_saw_ddr_activity || top->rst || top->mach_rst_out) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV2b FAIL: expected active DDR3 traffic with rst=0, mr=0!\n");
+                                delete top;
+                                return 1;
+                            }
+
+                            uint8_t pat2[64];
+                            for (int i = 0; i < 64; i++) {
+                                pat2[i] = (uint8_t)(0xA3U ^ (uint8_t)(i * 29U + 3U));
+                            }
+                            if (pat2[0] == 0xFFU || pat2[0] == pat1[0]) pat2[0] ^= 0x01U;
+
+                            top->ioctl_download = 1;
+                            top->ioctl_index    = 1;
+                            for (uint32_t a = 0; a < 64; a++) {
+                                top->ioctl_addr = a;
+                                top->ioctl_dout = pat2[a];
+                                top->ioctl_wr   = 1;
+                                step_adv_sys();
+                                top->ioctl_wr   = 0;
+                                if (a == 24) {
+                                    top->warm_rst = 1;
+                                    for (int w = 0; w < 4; w++) step_adv_sys();
+                                    top->warm_rst = 0;
+                                }
+                                int wcnt = 0;
+                                while (top->ioctl_wait && wcnt < 20000) {
+                                    step_adv_sys();
+                                    wcnt++;
+                                }
+                                if (top->ioctl_wait) {
+                                    fprintf(stderr, "\n[tb_bebox_full] ADV2b FAIL: ioctl_wait timeout at byte %u!\n", a);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+                            top->ioctl_download = 0;
+                            uint64_t hold_after_dl = 0;
+                            while (top->mach_rst_out && hold_after_dl < 20000ULL) {
+                                step_adv_sys();
+                                hold_after_dl++;
+                            }
+                            if (top->mach_rst_out || hold_after_dl < 128ULL || ddr_inflight_beats() != 0) {
+                                fprintf(stderr,
+                                        "\n[tb_bebox_full] ADV2b FAIL: post-DL warm_rst hold=%llu (min 128), mr=%u, inflight=%llu\n",
+                                        (unsigned long long)hold_after_dl, (unsigned)top->mach_rst_out,
+                                        (unsigned long long)ddr_inflight_beats());
+                                delete top;
+                                return 1;
+                            }
+                            for (int i = 0; i < 32; i++) step_adv_sys();
+                            for (int i = 0; i < 64; i++) {
+                                if (g_flash[i] != pat2[i]) {
+                                    fprintf(stderr,
+                                            "\n[tb_bebox_full] ADV2b FAIL: Flash mismatch at offset %d: exp=0x%02x got=0x%02x\n",
+                                            i, pat2[i], g_flash[i]);
+                                    delete top;
+                                    return 1;
+                                }
+                            }
+                            uint64_t adv2b_c0_start = c0_ret;
+                            for (int i = 0; i < 50000 && (c0_ret - adv2b_c0_start) < 1000ULL; i++) step_adv_sys();
+                            if ((c0_ret - adv2b_c0_start) < 1000ULL) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV2b FAIL: CPU0 stalled after recovery (ret_delta=%llu)\n",
+                                        (unsigned long long)(c0_ret - adv2b_c0_start));
+                                delete top;
+                                return 1;
+                            }
+                            printf("[tb_bebox_full] ADV2b PASSED (hold_after_dl=%llu>=128, 64B intact, byte0=0x%02x, c0_ret_delta=%llu)\n",
+                                   (unsigned long long)hold_after_dl, g_flash[0], (unsigned long long)(c0_ret - adv2b_c0_start));
+                            fflush(stdout);
+
                             delete top;
-                            return ok ? 0 : 1;
+                            return 0;
                         }
                     }
                 }
