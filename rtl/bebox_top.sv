@@ -215,6 +215,47 @@ module bebox_top #(
         end
     end
 
+    // Extend sd_ack by 2 cycles so final byte 511 sd_buff_wr (after ~io_enable clears sd_ack) is captured
+    logic [VDNUM-1:0] sd_ack_d1, sd_ack_d2;
+    always_ff @(posedge clk_sys) begin
+        if (pwr_rst) begin
+            sd_ack_d1 <= '0;
+            sd_ack_d2 <= '0;
+        end else begin
+            sd_ack_d1 <= sd_ack;
+            sd_ack_d2 <= sd_ack_d1;
+        end
+    end
+    wire [VDNUM-1:0] sd_ack_eff = sd_ack | sd_ack_d1 | sd_ack_d2;
+
+    // 3-phase warm-reset and live-download DDR3 drain sequencer
+    typedef enum logic [1:0] {
+        WR_IDLE    = 2'd0,
+        WR_DRAIN   = 2'd1,
+        WR_HOLD    = 2'd2,
+        WR_RELEASE = 2'd3
+    } wr_state_t;
+
+    wr_state_t  wr_st;
+    logic       wr_is_dl;
+    logic       wr_warm_req;
+    logic       wr_keep_mach_rst;
+    logic [7:0] wr_cnt;
+    logic       ddr_freeze_req;
+    logic       ddr_fifo_rst;
+    logic       dl_hold_rst;
+    logic       kbd_sys_reset;
+    logic       darb_quiesced;
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic       darb_quiesced_meta;
+    logic       darb_quiesced_sys;
+
+    wire cold_ddr_rst    = rst && !ioctl_download && !dl_draining;
+    wire sys_ddr_rst     = cold_ddr_rst | ddr_fifo_rst;
+    wire cpu_ddr_rst_src = rst | ddr_fifo_rst;
+    wire fl_dl_can_issue = (wr_st == WR_IDLE) && (rst || dl_hold_rst) && !sys_ddr_rst;
+
     always_ff @(posedge clk_sys) begin
         if (pwr_rst) begin
             bootnub_req_tog   <= 1'b0;
@@ -234,7 +275,7 @@ module bebox_top #(
             end
         end
 
-        if (rst && !ioctl_download && !dl_draining) begin
+        if ((rst || ddr_fifo_rst) && !ioctl_download && !dl_draining) begin
             rom_starts_with_nub <= 1'b0;
             fl_dl_pend          <= 1'b0;
             fl_dl_off           <= 21'd0;
@@ -259,38 +300,176 @@ module bebox_top #(
                     fl_dl_off  <= is_nub_file ? (ioctl_addr[20:0] - 21'h00_4000) : ioctl_addr[20:0];
                     fl_dl_byte <= ioctl_dout;
                 end
-            end else if (fl_dl_pend && sddr_owner == SDDR_IDLE) begin
+            end else if (fl_dl_pend && (sddr_owner == SDDR_IDLE) && fl_dl_can_issue) begin
                 fl_dl_pend <= 1'b0;
             end
         end
     end
 
-    assign ioctl_wait = bootnub_cdc_busy || fl_dl_pend || (ioctl_download && sddr_owner != SDDR_IDLE);
+    assign ioctl_wait = bootnub_cdc_busy || fl_dl_pend ||
+                        (ioctl_download && ((sddr_owner != SDDR_IDLE) || (wr_st != WR_IDLE) || (!rst && !dl_hold_rst)));
 
-    // Hold machine in reset during active ROM download/drain or software 8042 reset
-    logic       kbd_sys_reset;
-    logic [1:0] soft_sys_rst_cnt;
-    wire        mach_rst    = rst | warm_rst | ioctl_download | dl_draining | (soft_sys_rst_cnt != 2'd0);
-    wire        sys_ddr_rst = rst && !ioctl_download && !dl_draining;
-    assign      mach_rst_out = mach_rst;
+    wire warm_trig = warm_rst | kbd_sys_reset;
+    wire mach_rst  = rst | dl_hold_rst |
+                     (wr_st == WR_HOLD) | (wr_st == WR_RELEASE) |
+                     ((wr_st == WR_DRAIN) && wr_keep_mach_rst) |
+                     (wr_keep_mach_rst && wr_warm_req);
+    assign mach_rst_out = mach_rst;
 
     always_ff @(posedge clk_sys) begin
-        if (rst)
-            soft_sys_rst_cnt <= 2'd0;
-        else if (kbd_sys_reset)
-            soft_sys_rst_cnt <= 2'd3;
-        else if (soft_sys_rst_cnt != 2'd0)
-            soft_sys_rst_cnt <= soft_sys_rst_cnt - 2'd1;
+        if (pwr_rst) begin
+            darb_quiesced_meta <= 1'b0;
+            darb_quiesced_sys  <= 1'b0;
+        end else begin
+            darb_quiesced_meta <= darb_quiesced;
+            darb_quiesced_sys  <= darb_quiesced_meta;
+        end
+    end
+
+    always_ff @(posedge clk_sys) begin
+        if (rst) begin
+            wr_st            <= WR_IDLE;
+            wr_is_dl         <= 1'b0;
+            wr_warm_req      <= 1'b0;
+            wr_keep_mach_rst <= 1'b0;
+            wr_cnt           <= 8'd0;
+            ddr_freeze_req   <= 1'b0;
+            ddr_fifo_rst     <= 1'b0;
+            if (pwr_rst)
+                dl_hold_rst  <= 1'b0;
+            else if (ioctl_download || dl_draining)
+                dl_hold_rst  <= 1'b1;
+            else
+                dl_hold_rst  <= 1'b0;
+        end else begin
+            unique case (wr_st)
+                WR_IDLE: begin
+                    ddr_freeze_req <= 1'b0;
+                    ddr_fifo_rst   <= 1'b0;
+                    wr_cnt         <= 8'd0;
+
+                    if (dl_hold_rst) begin
+                        if (warm_trig)
+                            wr_warm_req <= 1'b1;
+                        if (!ioctl_download && !dl_draining) begin
+                            dl_hold_rst <= 1'b0;
+                            if (wr_warm_req || warm_trig) begin
+                                wr_st            <= WR_DRAIN;
+                                wr_is_dl         <= 1'b0;
+                                wr_warm_req      <= 1'b1;
+                                wr_keep_mach_rst <= 1'b1;
+                                ddr_freeze_req   <= 1'b1;
+                            end else begin
+                                wr_keep_mach_rst <= 1'b0;
+                            end
+                        end
+                    end else if (ioctl_download) begin
+                        wr_st            <= WR_DRAIN;
+                        wr_is_dl         <= 1'b1;
+                        wr_keep_mach_rst <= mach_rst;
+                        ddr_freeze_req   <= 1'b1;
+                        if (warm_trig)
+                            wr_warm_req <= 1'b1;
+                    end else if (wr_warm_req || warm_trig) begin
+                        wr_st            <= WR_DRAIN;
+                        wr_is_dl         <= 1'b0;
+                        wr_warm_req      <= 1'b1;
+                        wr_keep_mach_rst <= mach_rst;
+                        ddr_freeze_req   <= 1'b1;
+                    end else begin
+                        wr_keep_mach_rst <= 1'b0;
+                    end
+                end
+
+                WR_DRAIN: begin
+                    if (warm_trig)
+                        wr_warm_req <= 1'b1;
+                    if (!wr_is_dl && ioctl_download) begin
+                        wr_is_dl    <= 1'b1;
+                        wr_warm_req <= 1'b1;
+                    end
+                    if (darb_quiesced_sys) begin
+                        wr_st        <= WR_HOLD;
+                        wr_cnt       <= 8'd0;
+                        ddr_fifo_rst <= 1'b1;
+                        if (wr_is_dl || ioctl_download)
+                            dl_hold_rst <= 1'b1;
+                    end
+                end
+
+                WR_HOLD: begin
+                    if (warm_trig)
+                        wr_warm_req <= 1'b1;
+
+                    if (!wr_is_dl && ioctl_download) begin
+                        dl_hold_rst <= 1'b1;
+                        wr_is_dl    <= 1'b1;
+                        wr_warm_req <= 1'b1;
+                    end else if (wr_is_dl && !ioctl_download && !dl_draining) begin
+                        wr_is_dl    <= 1'b0;
+                        wr_warm_req <= 1'b1;
+                    end
+
+                    if (wr_is_dl && (ioctl_download || dl_draining)) begin
+                        if (wr_cnt < 8'd7) begin
+                            wr_cnt <= wr_cnt + 8'd1;
+                        end else begin
+                            wr_st          <= WR_RELEASE;
+                            wr_cnt         <= 8'd0;
+                            ddr_fifo_rst   <= 1'b0;
+                            ddr_freeze_req <= 1'b0;
+                        end
+                    end else begin
+                        if (wr_cnt < 8'd128)
+                            wr_cnt <= wr_cnt + 8'd1;
+                        if ((wr_cnt == 8'd128) && !warm_rst && !warm_trig &&
+                            (|sd_ack_eff == 1'b0) && !ioctl_download) begin
+                            wr_st          <= WR_RELEASE;
+                            wr_warm_req    <= 1'b0;
+                            wr_cnt         <= 8'd0;
+                            ddr_fifo_rst   <= 1'b0;
+                            ddr_freeze_req <= 1'b0;
+                        end
+                    end
+                end
+
+                WR_RELEASE: begin
+                    if (warm_trig)
+                        wr_warm_req <= 1'b1;
+                    if (ioctl_download)
+                        dl_hold_rst <= 1'b1;
+
+                    if (darb_quiesced_sys) begin
+                        wr_cnt <= 8'd0;
+                    end else if (wr_cnt < 8'd6) begin
+                        wr_cnt <= wr_cnt + 8'd1;
+                    end else begin
+                        wr_st    <= WR_IDLE;
+                        wr_is_dl <= 1'b0;
+                        wr_cnt   <= 8'd0;
+                        if (!wr_warm_req && !warm_trig)
+                            wr_keep_mach_rst <= 1'b0;
+                        else
+                            wr_keep_mach_rst <= 1'b1;
+                    end
+                end
+            endcase
+        end
     end
 
     // Synchronize DDR resets into clk_ddr (100 MHz)
+    logic cold_ddr_rst_r;
     logic sys_ddr_rst_r;
-    logic mach_rst_r;
+    logic cpu_ddr_rst_r;
     always_ff @(posedge clk_sys) begin
-        sys_ddr_rst_r <= sys_ddr_rst;
-        mach_rst_r    <= mach_rst;
+        cold_ddr_rst_r <= cold_ddr_rst;
+        sys_ddr_rst_r  <= sys_ddr_rst;
+        cpu_ddr_rst_r  <= cpu_ddr_rst_src;
     end
 
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic cold_ddr_rst_meta;
+    logic cold_ddr_rst_sync;
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic rst_ddr_meta;
     logic rst_ddr_sync;
@@ -298,10 +477,12 @@ module bebox_top #(
     logic rst_cpu_ddr_meta;
     logic rst_cpu_ddr_sync;
     always_ff @(posedge clk_ddr) begin
-        rst_ddr_meta     <= sys_ddr_rst_r;
-        rst_ddr_sync     <= rst_ddr_meta;
-        rst_cpu_ddr_meta <= mach_rst_r;
-        rst_cpu_ddr_sync <= rst_cpu_ddr_meta;
+        cold_ddr_rst_meta <= cold_ddr_rst_r;
+        cold_ddr_rst_sync <= cold_ddr_rst_meta;
+        rst_ddr_meta      <= sys_ddr_rst_r;
+        rst_ddr_sync      <= rst_ddr_meta;
+        rst_cpu_ddr_meta  <= cpu_ddr_rst_r;
+        rst_cpu_ddr_sync  <= rst_cpu_ddr_meta;
     end
     wire rst_ddr     = rst_ddr_sync;
     wire rst_cpu_ddr = rst_cpu_ddr_sync;
@@ -868,19 +1049,6 @@ module bebox_top #(
     assign sd_blk_cnt[3] = 6'd0;
     assign sd_wr[1]      = 1'b0; // CD-ROM is read-only
     assign sd_buff_din[1]= 8'h00;
-
-    // Extend sd_ack by 2 cycles so final byte 511 sd_buff_wr (after ~io_enable clears sd_ack) is captured
-    logic [VDNUM-1:0] sd_ack_d1, sd_ack_d2;
-    always_ff @(posedge clk_sys) begin
-        if (mach_rst) begin
-            sd_ack_d1 <= '0;
-            sd_ack_d2 <= '0;
-        end else begin
-            sd_ack_d1 <= sd_ack;
-            sd_ack_d2 <= sd_ack_d1;
-        end
-    end
-    wire [VDNUM-1:0] sd_ack_eff = sd_ack | sd_ack_d1 | sd_ack_d2;
 
     logic scsi_disk_act, superio_disk_act;
     assign disk_activity = scsi_disk_act | superio_disk_act;
@@ -1454,7 +1622,7 @@ module bebox_top #(
     // 7a. clk_sys Arbiter (Flash Download > SVGA VRAM > Ethernet Bridge) -> u_sys_ddr_cdc
     wire vga_req_any = vga_ddr_rd | vga_ddr_we;
 
-    assign vga_ddr_busy   = (sddr_owner != SDDR_IDLE) || fl_dl_pend;
+    assign vga_ddr_busy   = (sddr_owner != SDDR_IDLE) || fl_dl_pend || (wr_st != WR_IDLE);
     assign vga_ddr_rvalid = (sddr_owner == SDDR_VGA_RD) && sys_ddr_rvalid;
     assign vga_ddr_rdata  = sys_ddr_rdata;
     assign enet_ddr_ack   = ((sddr_owner == SDDR_ENET_WR) && !sys_ddr_busy) ||
@@ -1473,7 +1641,7 @@ module bebox_top #(
         end else begin
             unique case (sddr_owner)
                 SDDR_IDLE: begin
-                    if (fl_dl_pend) begin
+                    if (fl_dl_pend && fl_dl_can_issue) begin
                         sys_ddr_we       <= 1'b1;
                         sys_ddr_rd       <= 1'b0;
                         sys_ddr_burstcnt <= 8'd1;
@@ -1481,7 +1649,7 @@ module bebox_top #(
                         sys_ddr_be       <= (8'h80 >> fl_dl_off[2:0]);
                         sys_ddr_wdata    <= {8{fl_dl_byte}};
                         sddr_owner       <= SDDR_WRITE;
-                    end else if (vga_req_any) begin
+                    end else if (!fl_dl_pend && (wr_st == WR_IDLE) && vga_req_any) begin
                         sys_ddr_rd       <= vga_ddr_rd;
                         sys_ddr_we       <= vga_ddr_we;
                         sys_ddr_burstcnt <= vga_ddr_burstcnt;
@@ -1490,7 +1658,7 @@ module bebox_top #(
                         sys_ddr_wdata    <= vga_ddr_wdata;
                         sddr_beats_rem   <= vga_ddr_burstcnt;
                         sddr_owner       <= vga_ddr_we ? SDDR_WRITE : SDDR_VGA_RD;
-                    end else if (enet_ddr_req) begin
+                    end else if (!fl_dl_pend && (wr_st == WR_IDLE) && enet_ddr_req) begin
                         sys_ddr_rd       <= !enet_ddr_we;
                         sys_ddr_we       <= enet_ddr_we;
                         sys_ddr_burstcnt <= 8'd1;
@@ -1597,6 +1765,15 @@ module bebox_top #(
     );
 
     // 7c. Registered 2-Port 100 MHz clk_ddr Arbiter (Port 0 = sys_ddr_cdc > Port 1 = cpu_ddr_cdc)
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic ddr_freeze_meta;
+    logic ddr_freeze_sync;
+
+    always_ff @(posedge clk_ddr) begin
+        ddr_freeze_meta <= ddr_freeze_req;
+        ddr_freeze_sync <= ddr_freeze_meta;
+    end
+
     typedef enum logic [1:0] {
         DARB_IDLE = 2'd0,
         DARB_WR   = 2'd1,
@@ -1610,15 +1787,15 @@ module bebox_top #(
     wire ddr_p0_req = ddr_p0_rd | ddr_p0_we;
     wire ddr_p1_req = ddr_p1_rd | ddr_p1_we;
 
-    assign ddr_p0_busy   = (darb_st != DARB_IDLE);
-    assign ddr_p1_busy   = (darb_st != DARB_IDLE) || ddr_p0_req;
+    assign ddr_p0_busy   = (darb_st != DARB_IDLE) || ddr_freeze_sync;
+    assign ddr_p1_busy   = (darb_st != DARB_IDLE) || ddr_p0_req || ddr_freeze_sync;
     assign ddr_p0_rvalid = (darb_st == DARB_P0RD) && ddram_dout_ready;
     assign ddr_p1_rvalid = (darb_st == DARB_P1RD) && ddram_dout_ready;
     assign ddr_p0_rdata  = ddram_dout;
     assign ddr_p1_rdata  = ddram_dout;
 
     always_ff @(posedge clk_ddr) begin
-        if (rst_ddr) begin
+        if (cold_ddr_rst_sync) begin
             darb_st        <= DARB_IDLE;
             darb_beats_rem <= 8'd0;
             ddram_rd       <= 1'b0;
@@ -1627,27 +1804,32 @@ module bebox_top #(
             ddram_addr     <= 29'd0;
             ddram_be       <= 8'hFF;
             ddram_din      <= 64'd0;
+            darb_quiesced  <= 1'b0;
         end else begin
+            darb_quiesced <= ddr_freeze_sync && (darb_st == DARB_IDLE) && !ddram_rd && !ddram_we;
+
             unique case (darb_st)
                 DARB_IDLE: begin
-                    if (ddr_p0_req) begin
-                        ddram_rd       <= ddr_p0_rd;
-                        ddram_we       <= ddr_p0_we;
-                        ddram_burstcnt <= ddr_p0_burstcnt;
-                        ddram_addr     <= ddr_p0_addr;
-                        ddram_be       <= ddr_p0_be;
-                        ddram_din      <= ddr_p0_wdata;
-                        darb_beats_rem <= ddr_p0_burstcnt;
-                        darb_st        <= ddr_p0_we ? DARB_WR : DARB_P0RD;
-                    end else if (ddr_p1_req) begin
-                        ddram_rd       <= ddr_p1_rd;
-                        ddram_we       <= ddr_p1_we;
-                        ddram_burstcnt <= ddr_p1_burstcnt;
-                        ddram_addr     <= ddr_p1_addr;
-                        ddram_be       <= ddr_p1_be;
-                        ddram_din      <= ddr_p1_wdata;
-                        darb_beats_rem <= ddr_p1_burstcnt;
-                        darb_st        <= ddr_p1_we ? DARB_WR : DARB_P1RD;
+                    if (!ddr_freeze_sync) begin
+                        if (ddr_p0_req) begin
+                            ddram_rd       <= ddr_p0_rd;
+                            ddram_we       <= ddr_p0_we;
+                            ddram_burstcnt <= ddr_p0_burstcnt;
+                            ddram_addr     <= ddr_p0_addr;
+                            ddram_be       <= ddr_p0_be;
+                            ddram_din      <= ddr_p0_wdata;
+                            darb_beats_rem <= ddr_p0_burstcnt;
+                            darb_st        <= ddr_p0_we ? DARB_WR : DARB_P0RD;
+                        end else if (ddr_p1_req) begin
+                            ddram_rd       <= ddr_p1_rd;
+                            ddram_we       <= ddr_p1_we;
+                            ddram_burstcnt <= ddr_p1_burstcnt;
+                            ddram_addr     <= ddr_p1_addr;
+                            ddram_be       <= ddr_p1_be;
+                            ddram_din      <= ddr_p1_wdata;
+                            darb_beats_rem <= ddr_p1_burstcnt;
+                            darb_st        <= ddr_p1_we ? DARB_WR : DARB_P1RD;
+                        end
                     end
                 end
 
