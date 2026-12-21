@@ -223,8 +223,10 @@ always @(posedge clk_sys) begin
     end
 end
 
-wire pwr_rst = RESET | ~pll_sys_locked;
-wire sys_rst = pwr_rst | ~cpu_pll_ever_locked | status[0] | buttons[1];
+wire pwr_rst  = RESET | ~pll_sys_locked;
+wire cold_rst = pwr_rst | ~cpu_pll_ever_locked;
+wire warm_rst = status[0] | buttons[1];
+wire bebox_mach_rst;
 
 wire [1:0] ar = status[9:8];
 assign VIDEO_ARX = (!ar) ? 13'd4 : (ar - 13'd1);
@@ -270,7 +272,9 @@ bebox_top #(.CLK_SYS_HZ(33_333_333)) u_bebox
     .clk_ddr          (clk_ddr),
     .clk_vid          (clk_vid),
     .pwr_rst          (pwr_rst),
-    .rst              (sys_rst),
+    .rst              (cold_rst),
+    .warm_rst         (warm_rst),
+    .mach_rst_out     (bebox_mach_rst),
 
     .cfg_cpu_603e     (status[2:1] == 2'd0),
     .cfg_cpu_speed    (active_speed_sel),
@@ -376,7 +380,7 @@ bebox_top #(.CLK_SYS_HZ(33_333_333)) u_bebox
 bebox_audio_resampler #(.CLK_AUD_HZ(24_576_000)) u_aud_resampler
 (
     .clk_sys        (clk_sys),
-    .rst_sys        (sys_rst),
+    .rst_sys        (bebox_mach_rst),
     .cfg_out_mode   (status[15:14]),
     .cfg_in_mode    (status[17:16]),
     .cfg_cd_direct  (status[18]),

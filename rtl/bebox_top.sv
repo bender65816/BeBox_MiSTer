@@ -25,6 +25,8 @@ module bebox_top #(
     input  logic        clk_vid,
     input  logic        pwr_rst,
     input  logic        rst,
+    input  logic        warm_rst,
+    output logic        mach_rst_out,
 
     // Configuration & Live CPU Clock Reconfiguration Handshake
     input  logic        cfg_cpu_603e,
@@ -268,8 +270,9 @@ module bebox_top #(
     // Hold machine in reset during active ROM download/drain or software 8042 reset
     logic       kbd_sys_reset;
     logic [1:0] soft_sys_rst_cnt;
-    wire        mach_rst    = rst | ioctl_download | dl_draining | (soft_sys_rst_cnt != 2'd0);
+    wire        mach_rst    = rst | warm_rst | ioctl_download | dl_draining | (soft_sys_rst_cnt != 2'd0);
     wire        sys_ddr_rst = rst && !ioctl_download && !dl_draining;
+    assign      mach_rst_out = mach_rst;
 
     always_ff @(posedge clk_sys) begin
         if (rst)
