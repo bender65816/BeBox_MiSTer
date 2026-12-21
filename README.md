@@ -107,8 +107,8 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 36,517 | 41,910 | 87% |
-| Total Registers | 37,576 | — | — |
+| Logic Utilization (ALMs) | 36,390 | 41,910 | 87% |
+| Total Registers | 37,521 | — | — |
 | Block Memory (M10K Blocks) | 507 | 553 | 92% |
 | Block Memory Bits | 2,753,700 | 5,662,720 | 49% |
 | DSP Blocks | 35 | 112 | 31% |
@@ -118,15 +118,15 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.263 ns (Slow -40C) | +0.121 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | 1080p60 HDMI scaler (ascal) | +0.215 ns (Slow -40C) | +0.103 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +1.157 ns (Slow -40C) | +0.164 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +3.032 ns (Slow -40C) | +0.153 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +6.423 ns (Slow -40C) | +0.119 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +8.973 ns (Slow 100C) | +0.119 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.515 ns (Slow -40C) | +0.123 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.438 ns (Slow 100C) | +0.110 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | 1080p60 HDMI scaler (ascal) | +0.003 ns (Slow -40C) | +0.094 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.767 ns (Slow -40C) | +0.134 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +3.689 ns (Slow 100C) | +0.166 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +7.361 ns (Slow 100C) | +0.121 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +7.835 ns (Slow 100C) | +0.094 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +11.485 ns (Slow -40C) | +0.108 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +3.632 ns, Removal slack is +0.364 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +4.108 ns, Removal slack is +0.386 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 
