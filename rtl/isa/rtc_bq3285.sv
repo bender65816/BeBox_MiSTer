@@ -61,9 +61,9 @@ module rtc_bq3285 #(
     wire idx_in_cmos   = (idx >= 7'd14) || idx_is_alrm;
     wire [1:0] alrm_slot = (idx == 7'd1) ? 2'd0 : (idx == 7'd3) ? 2'd1 : (idx == 7'd5) ? 2'd2 : 2'd3;
 
-    wire       cmos_wr    = rst || (cs && we && !is_index_port && idx_in_cmos);
-    wire [6:0] cmos_waddr = rst ? 7'd50 : idx;
-    wire [7:0] cmos_wdata = rst ? 8'h19 : wdata;
+    wire       cmos_wr    = !rst && cs && we && !is_index_port && idx_in_cmos;
+    wire [6:0] cmos_waddr = idx;
+    wire [7:0] cmos_wdata = wdata;
     wire [6:0] cmos_raddr = (cs && we && is_index_port) ? wdata[6:0] : idx;
 
     always_ff @(posedge clk) begin

@@ -1163,8 +1163,22 @@ module clgd5434_pci_svga (
     wire [23:0] final_rgb   = cur_ovl_s2[0] ? (cur_ovl_s2[1] ? cur_fg24 : cur_bg24) :
                               cur_ovl_s2[1] ? (~base_rgb_s2) : base_rgb_s2;
 
+    // Synchronize clk_sys reset into clk_vid
+    logic rst_sys_r;
+    always_ff @(posedge clk_sys) begin
+        rst_sys_r <= rst;
+    end
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic rst_vid_meta;
+    logic rst_vid_sync;
     always_ff @(posedge clk_vid) begin
-        if (rst) begin
+        rst_vid_meta <= rst_sys_r;
+        rst_vid_sync <= rst_vid_meta;
+    end
+
+    always_ff @(posedge clk_vid) begin
+        if (rst_vid_sync) begin
             pdiv        <= 2'd0;
             hx          <= 12'd0;
             vy          <= 12'd0;

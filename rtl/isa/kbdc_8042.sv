@@ -173,7 +173,7 @@ module kbdc_8042 (
     end
 
     logic        ibf_busy;
-    logic [10:0] ibf_cnt;
+    logic [12:0] ibf_cnt;
     logic [11:0] byte_gap_cnt;
     logic [18:0] irq_retrig_cnt;
     wire         irq_pulse_mute = (irq_retrig_cnt[18:4] == 15'd18750);
@@ -240,6 +240,7 @@ module kbdc_8042 (
             aux_byp_v      <= 1'b0;
             aux_stg_cnt    <= 3'd0;
             ibf_busy       <= 1'b0;
+            ibf_cnt        <= 13'd0;
             byte_gap_cnt   <= 12'd0;
             irq_retrig_cnt <= 19'd0;
             prev_key_tog   <= ps2_key_d[10];
@@ -270,13 +271,13 @@ module kbdc_8042 (
                 end
             end
 
-            // Clear IBF after one status poll of 0x64 or 50 us microcontroller service time
+            // Clear IBF after one status poll of 0x64 or ~245 us service timeout
             if (ibf_busy) begin
-                if ((cs && !we && addr_64) || ibf_cnt == 11'd0) begin
+                if ((cs && !we && addr_64) || ibf_cnt == 13'd0) begin
                     ibf_busy <= 1'b0;
-                    ibf_cnt  <= 11'd0;
+                    ibf_cnt  <= 13'd0;
                 end else begin
-                    ibf_cnt <= ibf_cnt - 11'd1;
+                    ibf_cnt <= ibf_cnt - 13'd1;
                 end
             end
 
@@ -303,7 +304,7 @@ module kbdc_8042 (
             // 2. CPU write to port 0x64 (Controller Command) or port 0x60 (Data/Device)
             if (cs && we) begin
                 ibf_busy <= 1'b1;
-                ibf_cnt  <= 11'd1500;
+                ibf_cnt  <= 13'd8191;
                 if (addr_64) begin
                     pend_ctrl_cmd <= 8'h00;
                     unique case (wdata)
