@@ -140,7 +140,7 @@ int main(int argc, char **argv) {
 
     auto *top = new Vbebox_top;
     top->clk_sys = 0; top->clk_cpu = 0; top->clk_ddr = 0; top->clk_vid = 0;
-    top->pwr_rst = 1; top->rst = 1;
+    top->pwr_rst = 1; top->rst = 1; top->warm_rst = 0;
     top->cfg_cpu_603e   = 1;
     top->cfg_cpu_speed  = 0;
     top->cpu_pause_req  = 0;
@@ -165,11 +165,25 @@ int main(int argc, char **argv) {
     top->uart_rxd       = 1; top->uart_cts = 0; top->uart_dsr = 0;
     top->ddram_busy     = 0; top->ddram_dout = 0; top->ddram_dout_ready = 0;
 
-    bool     ddr_burst = false;
-    uint32_t ddr_waddr = 0;
-    int      ddr_rem   = 0;
-    uint8_t  next_ddr_rvalid = 0;
-    uint64_t next_ddr_rdata  = 0;
+    struct DdrReadBurst {
+        uint32_t waddr;
+        int      rem;
+    };
+    std::deque<DdrReadBurst> ddr_rd_q;
+    bool     prev_ddr_valid   = false;
+    bool     prev_ddram_busy  = false;
+    bool     prev_ddram_rd    = false;
+    bool     prev_ddram_we    = false;
+    uint32_t prev_ddram_addr  = 0;
+    uint8_t  prev_ddram_burst = 0;
+    uint8_t  prev_ddram_be    = 0;
+    uint64_t prev_ddram_din   = 0;
+    uint8_t  next_ddr_rvalid  = 0;
+    uint64_t next_ddr_rdata   = 0;
+    uint8_t  next_ddr_busy    = 0;
+    uint64_t ddr_cyc          = 0;
+    int      ddr_stall_rem    = 0;
+    uint64_t ddr_busy_stalls  = 0;
 
     auto read_ddr = [&](uint32_t wa) -> uint64_t {
         if (wa >= 0x06000000U && wa < 0x06000000U + (DRAM_BYTES / 8))
@@ -183,23 +197,41 @@ int main(int argc, char **argv) {
         return 0xFFFFFFFFFFFFFFFFULL;
     };
 
-    auto step_ddr_pre = [&](bool pre_rd, bool pre_we, uint32_t pre_addr,
-                            uint8_t pre_burst, uint8_t pre_be, uint64_t pre_din) {
-        next_ddr_rvalid = 0;
-        next_ddr_rdata  = 0;
-        if (ddr_burst) {
-            next_ddr_rvalid = 1;
-            next_ddr_rdata  = read_ddr(ddr_waddr++);
-            if (--ddr_rem == 0) ddr_burst = false;
-        } else if (pre_rd) {
-            next_ddr_rvalid = 1;
-            next_ddr_rdata  = read_ddr(pre_addr);
-            if (pre_burst > 1) {
-                ddr_burst = true;
-                ddr_waddr = pre_addr + 1;
-                ddr_rem   = pre_burst - 1;
+    auto check_ddr_pre = [&](bool pre_busy, bool pre_rd, bool pre_we, uint32_t pre_addr,
+                             uint8_t pre_burst, uint8_t pre_be, uint64_t pre_din) {
+        if (top->rst) {
+            prev_ddr_valid = false;
+            return;
+        }
+        if (pre_rd && pre_we) {
+            fprintf(stderr, "\n[tb_bebox_net] AVALON-MM FAIL: ddram_rd & ddram_we simultaneous!\n");
+            exit(1);
+        }
+        if (prev_ddr_valid && prev_ddram_busy && (prev_ddram_rd || prev_ddram_we)) {
+            if (pre_rd != prev_ddram_rd || pre_we != prev_ddram_we ||
+                pre_addr != prev_ddram_addr || pre_burst != prev_ddram_burst ||
+                pre_be != prev_ddram_be || (prev_ddram_we && pre_din != prev_ddram_din)) {
+                fprintf(stderr, "\n[tb_bebox_net] AVALON-MM WAITREQUEST VIOLATION at ddr_cyc=%llu!\n",
+                        (unsigned long long)ddr_cyc);
+                exit(1);
             }
-        } else if (pre_we) {
+            ddr_busy_stalls++;
+        }
+        prev_ddr_valid   = true;
+        prev_ddram_busy  = pre_busy;
+        prev_ddram_rd    = pre_rd;
+        prev_ddram_we    = pre_we;
+        prev_ddram_addr  = pre_addr;
+        prev_ddram_burst = pre_burst;
+        prev_ddram_be    = pre_be;
+        prev_ddram_din   = pre_din;
+    };
+
+    auto step_ddr_pre = [&](bool pre_busy, bool pre_rd, bool pre_we, uint32_t pre_addr,
+                            uint8_t pre_burst, uint8_t pre_be, uint64_t pre_din) {
+        if (!pre_busy && pre_rd) {
+            ddr_rd_q.push_back({pre_addr, (pre_burst == 0) ? 1 : (int)pre_burst});
+        } else if (!pre_busy && pre_we) {
             if (pre_addr >= 0x06000000U && pre_addr < 0x06000000U + (DRAM_BYTES / 8))
                 write_be64(g_dram, (pre_addr - 0x06000000U) * 8, pre_din, pre_be);
             else if (pre_addr >= 0x04800000U && pre_addr < 0x04800000U + (VRAM_BYTES / 8))
@@ -209,6 +241,31 @@ int main(int argc, char **argv) {
             else if (pre_addr >= 0x03FE0000U && pre_addr < 0x03FE0000U + (ENET_MB_BYTES / 8))
                 write_le64(g_enet_mb, (pre_addr - 0x03FE0000U) * 8, pre_din, pre_be);
         }
+
+        next_ddr_rvalid = 0;
+        next_ddr_rdata  = 0;
+        if (!ddr_rd_q.empty()) {
+            DdrReadBurst &front = ddr_rd_q.front();
+            next_ddr_rvalid = 1;
+            next_ddr_rdata  = read_ddr(front.waddr++);
+            if (--front.rem == 0) ddr_rd_q.pop_front();
+        }
+
+        if (top->rst) {
+            ddr_stall_rem = 0;
+            next_ddr_busy = 0;
+        } else {
+            if (ddr_stall_rem == 0 && (ddr_cyc % 31ULL) == 0ULL) {
+                ddr_stall_rem = 1 + (int)((ddr_cyc / 31ULL) & 3ULL);
+            }
+            if (ddr_stall_rem > 0) {
+                ddr_stall_rem--;
+                next_ddr_busy = 1;
+            } else {
+                next_ddr_busy = (ddr_rd_q.size() >= 2) ? 1 : 0;
+            }
+        }
+        ddr_cyc++;
     };
 
     // 3:1 multi-clock stepper: clk_sys=33.333MHz, clk_cpu=100MHz, clk_ddr=100MHz, clk_vid=50MHz
@@ -218,12 +275,14 @@ int main(int argc, char **argv) {
             bool sys_rise = (s == 0);
             bool vid_rise = ((g_sub & 1ULL) == 0);
 
+            bool     pre_busy  = (top->ddram_busy != 0);
             bool     pre_rd    = (top->ddram_rd != 0);
             bool     pre_we    = (top->ddram_we != 0);
             uint32_t pre_addr  = top->ddram_addr;
             uint8_t  pre_burst = top->ddram_burstcnt;
             uint8_t  pre_be    = top->ddram_be;
             uint64_t pre_din   = top->ddram_din;
+            check_ddr_pre(pre_busy, pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
 
             top->clk_cpu = 1;
             top->clk_ddr = 1;
@@ -231,12 +290,13 @@ int main(int argc, char **argv) {
             if (vid_rise) top->clk_vid = 1;
             top->eval();
 
-            step_ddr_pre(pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
+            step_ddr_pre(pre_busy, pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
 
             top->clk_cpu = 0;
             top->clk_ddr = 0;
             if (sys_rise) top->clk_sys = 0;
             if (vid_rise) top->clk_vid = 0;
+            top->ddram_busy       = next_ddr_busy;
             top->ddram_dout_ready = next_ddr_rvalid;
             top->ddram_dout       = next_ddr_rdata;
             top->eval();
@@ -280,12 +340,14 @@ int main(int argc, char **argv) {
             bool sys_rise = (s == 0);
             bool vid_rise = ((g_sub & 1ULL) == 0);
 
+            bool     pre_busy  = (top->ddram_busy != 0);
             bool     pre_rd    = (top->ddram_rd != 0);
             bool     pre_we    = (top->ddram_we != 0);
             uint32_t pre_addr  = top->ddram_addr;
             uint8_t  pre_burst = top->ddram_burstcnt;
             uint8_t  pre_be    = top->ddram_be;
             uint64_t pre_din   = top->ddram_din;
+            check_ddr_pre(pre_busy, pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
 
             top->clk_cpu = 1;
             top->clk_ddr = 1;
@@ -293,7 +355,7 @@ int main(int argc, char **argv) {
             if (vid_rise) top->clk_vid = 1;
             top->eval();
 
-            step_ddr_pre(pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
+            step_ddr_pre(pre_busy, pre_rd, pre_we, pre_addr, pre_burst, pre_be, pre_din);
 
             if (sys_rise) {
                 if (top->dbg_com4_tx_valid) {
@@ -381,8 +443,9 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "\n[tb_bebox_net] Guest reported test failure (0xEE)!\n");
                         return 1;
                     } else if (prev_blink == 0xA5) {
-                        printf("[tb_bebox_net] PASS in %llu sys cycles (%llu cpu cycles, DDR3 TX frames=%d, saw_rts_backpressure=%d)\n",
-                               (unsigned long long)cyc, (unsigned long long)(cyc * 3ULL), tx_frames_seen, (int)saw_rts_backp);
+                        printf("[tb_bebox_net] PASS in %llu sys cycles (%llu cpu cycles, DDR3 TX frames=%d, saw_rts_backpressure=%d, ddr_waitreq_stalls=%llu)\n",
+                               (unsigned long long)cyc, (unsigned long long)(cyc * 3ULL), tx_frames_seen, (int)saw_rts_backp,
+                               (unsigned long long)ddr_busy_stalls);
                         delete top;
                         return 0;
                     } else if (prev_blink == 0x33 && !hash_wave_sent) {
@@ -489,6 +552,7 @@ int main(int argc, char **argv) {
             top->clk_ddr = 0;
             if (sys_rise) top->clk_sys = 0;
             if (vid_rise) top->clk_vid = 0;
+            top->ddram_busy       = next_ddr_busy;
             top->ddram_dout_ready = next_ddr_rvalid;
             top->ddram_dout       = next_ddr_rdata;
             top->eval();

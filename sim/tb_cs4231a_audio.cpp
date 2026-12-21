@@ -17,12 +17,14 @@
 
 struct DualClkSim {
     Vtb_audio_harness *dut;
-    // Exact integer clock periods in femtoseconds / picoseconds:
-    //   clk_sys   = 36.000 MHz -> half-period = 13,889 ps
+    // Exact integer clock periods in picoseconds:
+    //   clk_sys   = 33.333 MHz -> half-period = 15,000 ps
     //   clk_audio = 24.576 MHz -> half-period = 20,345 ps
+    static constexpr uint64_t SYS_HALF_PS = 15000;
+    static constexpr uint64_t AUD_HALF_PS = 20345;
     uint64_t t_ps      = 0;
-    uint64_t next_sys  = 13889;
-    uint64_t next_aud  = 20345;
+    uint64_t next_sys  = SYS_HALF_PS;
+    uint64_t next_aud  = AUD_HALF_PS;
     uint64_t sys_edges = 0;
 
     explicit DualClkSim(Vtb_audio_harness *d) : dut(d) {
@@ -60,12 +62,12 @@ struct DualClkSim {
                     t_ps = next_aud;
                     dut->clk_audio ^= 1;
                     dut->eval();
-                    next_aud += 20345;
+                    next_aud += AUD_HALF_PS;
                 }
                 t_ps = next_sys;
                 dut->clk_sys ^= 1;
                 dut->eval();
-                next_sys += 13889;
+                next_sys += SYS_HALF_PS;
                 if (dut->clk_sys) sys_edges++;
             }
         }
@@ -77,6 +79,15 @@ struct DualClkSim {
         step_sys(16);
         dut->rst_sys   = 0;
         dut->rst_audio = 0;
+        step_sys(16);
+    }
+
+    // Pulse clk_sys reset while keeping clk_audio running out of reset (BeBox warm reset)
+    void warm_reset_sys(int hold_cycles = 16) {
+        dut->rst_sys   = 1;
+        dut->rst_audio = 0;
+        step_sys(hold_cycles);
+        dut->rst_sys   = 0;
         step_sys(16);
     }
 
@@ -182,14 +193,14 @@ int main(int argc, char **argv) {
     check(sim.ireg_rd(12) == 0xCA, "Mode 2 I12 readback must be 0xCA");
     check(sim.ireg_rd(25) == 0xA0, "Mode 2 I25 Version/ID must be 0xA0");
 
-    // MCE 1 -> 0 with CAL=10 (40 sample periods @ 48 kHz = 40 * 750 = 30,000 clk_sys)
+    // MCE 1 -> 0 with CAL=10 (40 sample periods @ 48 kHz = 40 * 694.4 = 27,778 clk_sys)
     sim.ireg_wr(0x40 | 8, 0x0C); // 48 kHz
     sim.ireg_wr(0x40 | 9, 0x10); // CAL=10 (DAC cal, 40 samples)
     sim.io_wr(0x0830, 11);       // Clear MCE (1 -> 0), point R0 at I11
     check((sim.io_rd(0x0831) & 0x20) != 0, "ACI (I11[5]) must assert 1 immediately after MCE 1->0");
-    sim.step_sys(20 * 750);
+    sim.step_sys(20 * 694);
     check((sim.io_rd(0x0831) & 0x20) != 0, "ACI must still be 1 at 20/40 sample periods");
-    sim.step_sys(22 * 750);
+    sim.step_sys(22 * 694);
     check((sim.io_rd(0x0831) & 0x20) == 0, "ACI must clear to 0 after 40 sample periods");
     printf("OK\n");
 
@@ -199,13 +210,13 @@ int main(int argc, char **argv) {
     printf("  2. 16-bit high-resolution timer (I20/I21, TE, TI)... ");
     sim.ireg_wr(10, 0x02); // IEN=1
     sim.ireg_wr(21, 0x00); // TU=0
-    sim.ireg_wr(20, 0x09); // TL=9 -> 10 timer ticks (~99.69 us = ~3589 clk_sys cycles)
+    sim.ireg_wr(20, 0x09); // TL=9 -> 10 timer ticks (~99.69 us = ~3323 clk_sys cycles)
     uint64_t t0 = sim.sys_edges;
     sim.ireg_wr(16, 0xC0); // OLB=1, TE=1
     while (!dut->irq && (sim.sys_edges - t0) < 10000) sim.step_sys(1);
     uint64_t dt = sim.sys_edges - t0;
     check(dut->irq, "Timer IRQ must assert");
-    check(dt >= 3400 && dt <= 3800, "Timer period must match 10 * 9.969 us @ 36 MHz");
+    check(dt >= 3150 && dt <= 3500, "Timer period must match 10 * 9.969 us @ 33.333 MHz");
     check((sim.ireg_rd(24) & 0x40) != 0, "I24[6] TI must be set");
     sim.ireg_wr(16, 0x80); // TE=0, OLB=1
     sim.ireg_wr(24, 0xBF); // Clear TI
@@ -295,7 +306,7 @@ int main(int argc, char **argv) {
         dut->cdda_in_r = 0;
         sim.ireg_wr(9, 0x01); // PEN=1
         for (uint8_t b : enc) sim.push_dma_byte(b);
-        sim.step_sys(((fi == 3) ? 13 : 6) * 750);
+        sim.step_sys(((fi == 3) ? 13 : 6) * 695);
         check((int16_t)dut->wss_l > 6000 && (int16_t)dut->wss_r < -4500,
               "Decoded PCM/u-Law/A-Law/IMA-ADPCM stereo output must match +12000/-9000");
         sim.ireg_wr(9, 0x00);
@@ -322,7 +333,7 @@ int main(int argc, char **argv) {
         sim.io_wr(0x0833, 0x40); sim.io_wr(0x0833, 0x00); // L = +16384
         sim.io_wr(0x0833, 0xC0); sim.io_wr(0x0833, 0x00); // R = -16384
     }
-    sim.step_sys(3 * 750);
+    sim.step_sys(3 * 695);
     check((int16_t)dut->wss_l > 16000 && (int16_t)dut->wss_r < -16000, "R3 PIO playback must drive full stereo DAC output");
     sim.ireg_wr(0x40 | 9, 0x00);
     printf("OK\n");
@@ -422,7 +433,7 @@ int main(int argc, char **argv) {
         int a_r = 2048 + 300 - (int)std::lrint(600.0 * std::sin(2.0 * pi * 1000.0 * s / 48000.0));
         dut->adc_raw_in  = ((uint32_t)(a_r & 0xFFF) << 12) | (uint32_t)(a_l & 0xFFF);
         dut->adc_sync_in ^= 1;
-        sim.step_sys(750);
+        sim.step_sys(694);
     }
     // Check AC swing around 0 after DC blocker converges
     int min_l = 32767, max_l = -32768;
@@ -431,7 +442,7 @@ int main(int argc, char **argv) {
         int a_r = 2048 + 300 - (int)std::lrint(600.0 * std::sin(2.0 * pi * 1000.0 * (3000 + s) / 48000.0));
         dut->adc_raw_in  = ((uint32_t)(a_r & 0xFFF) << 12) | (uint32_t)(a_l & 0xFFF);
         dut->adc_sync_in ^= 1;
-        sim.step_sys(750);
+        sim.step_sys(694);
         int16_t cur_wl = (int16_t)dut->wss_l;
         if (cur_wl < min_l) min_l = cur_wl;
         if (cur_wl > max_l) max_l = cur_wl;
@@ -439,7 +450,150 @@ int main(int argc, char **argv) {
     int dc_mid = (min_l + max_l) / 2;
     check(max_l > 7000 && min_l < -7000 && std::abs(dc_mid) < 1200,
           "LTC2308 ADC DC blocker must remove DC bias and pass clean AC stereo Line-In");
+    dut->cfg_in_mode = 0;
+    sim.ireg_wr(18, 0x88);
+    sim.ireg_wr(19, 0x88);
     printf("OK (max_jump=%d, adc_min=%d, adc_max=%d, dc_mid=%d)\n", max_step_jump, min_l, max_l, dc_mid);
+
+    // -----------------------------------------------------------------------
+    // 6. Warm-Reset (rst_sys pulsed while rst_audio == 0) Toggle Re-Sync @ 33.333 MHz
+    // -----------------------------------------------------------------------
+    printf("  6. Warm-reset toggle re-sync (0 dB & -22.5 dB BeOS default @ 44.1 kHz)... ");
+    auto run_44k1_playback = [&](uint8_t dac_att, int cycles, int &out_min_l, int &out_max_l,
+                                 int &out_min_r, int &out_max_r, int &out_max_jump, int &out_frames,
+                                 int &out_nz_trans) {
+        sim.ireg_wr(12, 0x40);       // Mode 2
+        sim.ireg_wr(0x40 | 8, 0xDB); // 16-bit BE Stereo, 44.1 kHz
+        sim.ireg_wr(0x40 | 9, 0x00); // CAL=00
+        sim.io_wr(0x0830, 0);        // Clear MCE
+        while (sim.ireg_rd(11) & 0x20) sim.step_sys(200);
+        sim.ireg_wr(16, 0x80);       // OLB=1 (0 dB output level)
+        sim.ireg_wr(6, dac_att);     // DAC Left attenuation
+        sim.ireg_wr(7, dac_att);     // DAC Right attenuation
+        sim.ireg_wr(9, 0x01);        // PEN=1
+
+        int s_idx = 0;
+        uint64_t nxt_48k = sim.t_ps + 20833333ULL;
+        out_min_l = 32767; out_max_l = -32768;
+        out_min_r = 32767; out_max_r = -32768;
+        out_max_jump = 0;
+        out_frames   = 0;
+        out_nz_trans = 0;
+        int16_t prev_l = 0, prev_r = 0;
+
+        for (int cyc = 0; cyc < cycles; cyc++) {
+            if (dut->play_dreq) {
+                int16_t sl = (int16_t)std::lrint(20000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                int16_t sr = (int16_t)std::lrint(20000.0 * std::cos(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                s_idx++;
+                sim.push_dma_byte((sl >> 8) & 0xFF);
+                sim.push_dma_byte(sl & 0xFF);
+                sim.push_dma_byte((sr >> 8) & 0xFF);
+                sim.push_dma_byte(sr & 0xFF);
+            } else {
+                sim.step_sys(1);
+            }
+            if (sim.t_ps >= nxt_48k) {
+                nxt_48k += 20833333ULL;
+                int16_t ol = (int16_t)dut->resampled_l;
+                int16_t or_s = (int16_t)dut->resampled_r;
+                if (out_frames >= 20) {
+                    if (ol < out_min_l) out_min_l = ol;
+                    if (ol > out_max_l) out_max_l = ol;
+                    if (or_s < out_min_r) out_min_r = or_s;
+                    if (or_s > out_max_r) out_max_r = or_s;
+                    int dl = std::abs((int)ol - (int)prev_l);
+                    if (dl > out_max_jump) out_max_jump = dl;
+                    if (ol != prev_l && or_s != prev_r) out_nz_trans++;
+                }
+                prev_l = ol;
+                prev_r = or_s;
+                out_frames++;
+            }
+        }
+    };
+
+    // Prime live playback and stop specifically when wss_sample_tog == 1 and synced into clk_audio
+    {
+        int pmin_l, pmax_l, pmin_r, pmax_r, pjump, pframes, ptrans;
+        run_44k1_playback(0x00, 70000, pmin_l, pmax_l, pmin_r, pmax_r, pjump, pframes, ptrans);
+        check(pmax_l > 15000 && pmin_l < -15000, "Pre-warm-reset playback must be active");
+        int s_idx = 100;
+        bool hit_tog1 = false;
+        for (int guard = 0; guard < 10000; guard++) {
+            if (dut->play_dreq) {
+                int16_t sl = (int16_t)std::lrint(20000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                int16_t sr = (int16_t)std::lrint(20000.0 * std::cos(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                s_idx++;
+                sim.push_dma_byte((sl >> 8) & 0xFF);
+                sim.push_dma_byte(sl & 0xFF);
+                sim.push_dma_byte((sr >> 8) & 0xFF);
+                sim.push_dma_byte(sr & 0xFF);
+            } else {
+                sim.step_sys(1);
+            }
+            if (dut->wss_sample_tog_out == 1) {
+                sim.step_sys(10); // Ensure hold_tog == 1 crosses into clk_audio
+                if (dut->wss_sample_tog_out == 1) {
+                    hit_tog1 = true;
+                    break;
+                }
+            }
+        }
+        check(hit_tog1, "Must catch wss_sample_tog == 1 mid-playback before warm reset");
+    }
+
+    // Pulse rst_sys = 1 for 16 clk_sys cycles while rst_audio stays 0
+    sim.warm_reset_sys(16);
+    check(dut->wss_sample_tog_out == 0, "wss_sample_tog must reset to 0 on warm rst_sys");
+
+    // 6a. Post-warm-reset 44.1 kHz playback at I6/I7 = 0x00 (0 dB)
+    int w0_min_l, w0_max_l, w0_min_r, w0_max_r, w0_jump, w0_frames, w0_trans;
+    run_44k1_playback(0x00, 160000, w0_min_l, w0_max_l, w0_min_r, w0_max_r, w0_jump, w0_frames, w0_trans);
+    check(w0_frames >= 200 && w0_max_l > 18000 && w0_min_l < -18000 &&
+          w0_max_r > 18000 && w0_min_r < -18000 && w0_jump > 2000 && w0_jump < 3100 && w0_trans > 150,
+          "Post-warm-reset 44.1 kHz 0 dB playback must resume smoothly without stuck toggle");
+
+    // Wait again until wss_sample_tog == 1 and apply a short 4-cycle warm rst_sys pulse
+    {
+        int s_idx = 200;
+        bool hit_tog1 = false;
+        for (int guard = 0; guard < 10000; guard++) {
+            if (dut->play_dreq) {
+                int16_t sl = (int16_t)std::lrint(20000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                int16_t sr = (int16_t)std::lrint(20000.0 * std::cos(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                s_idx++;
+                sim.push_dma_byte((sl >> 8) & 0xFF);
+                sim.push_dma_byte(sl & 0xFF);
+                sim.push_dma_byte((sr >> 8) & 0xFF);
+                sim.push_dma_byte(sr & 0xFF);
+            } else {
+                sim.step_sys(1);
+            }
+            if (dut->wss_sample_tog_out == 1) {
+                sim.step_sys(10);
+                if (dut->wss_sample_tog_out == 1) {
+                    hit_tog1 = true;
+                    break;
+                }
+            }
+        }
+        check(hit_tog1, "Must catch wss_sample_tog == 1 before second warm reset");
+    }
+    sim.warm_reset_sys(4);
+    check(dut->wss_sample_tog_out == 0, "wss_sample_tog must reset to 0 on short warm rst_sys");
+
+    // 6b. Post-warm-reset 44.1 kHz playback at I6/I7 = 0x0F (-22.5 dB BeOS default; peak ~1489)
+    int w22_min_l, w22_max_l, w22_min_r, w22_max_r, w22_jump, w22_frames, w22_trans;
+    run_44k1_playback(0x0F, 160000, w22_min_l, w22_max_l, w22_min_r, w22_max_r, w22_jump, w22_frames, w22_trans);
+    check(w22_frames >= 200 &&
+          w22_max_l > 1300 && w22_max_l < 1700 && w22_min_l < -1300 && w22_min_l > -1700 &&
+          w22_max_r > 1300 && w22_max_r < 1700 && w22_min_r < -1300 && w22_min_r > -1700 &&
+          w22_jump > 120 && w22_jump < 260 && w22_trans > 150,
+          "Post-warm-reset 44.1 kHz -22.5 dB playback must produce clean scaled stereo output");
+    sim.ireg_wr(9, 0x00);
+    printf("OK (0dB=[%d,%d] jump=%d, -22.5dB=[%d,%d] jump=%d)\n",
+           w0_min_l, w0_max_l, w0_jump, w22_min_l, w22_max_l, w22_jump);
 
     printf("[tb_cs4231a_audio] ALL AUDIO HARDWARE ACCURACY UNIT TESTS PASSED!\n");
     delete dut;

@@ -5,7 +5,9 @@
 //                         CLK_AUDIO (24.576 MHz) Resampler & LTC2308 CDC
 //============================================================================
 
-module tb_audio_harness (
+module tb_audio_harness #(
+    parameter int CLK_HZ = 33_333_333
+) (
     input  logic        clk_sys,
     input  logic        rst_sys,
     input  logic        clk_audio,
@@ -48,6 +50,7 @@ module tb_audio_harness (
     output logic signed [15:0] wss_l,
     output logic signed [15:0] wss_r,
     output logic signed [15:0] wss_spkr_mono,
+    output logic               wss_sample_tog_out,
 
     // Resampled CLK_AUDIO (24.576 MHz) Outputs
     output logic signed [15:0] resampled_l,
@@ -66,7 +69,7 @@ module tb_audio_harness (
         .pcm_out   (spkr_filt_pcm)
     );
 
-    cs4231a_wss #(.CLK_HZ(36_000_000)) u_wss (
+    cs4231a_wss #(.CLK_HZ(CLK_HZ)) u_wss (
         .clk            (clk_sys),
         .rst            (rst_sys),
         .cs             (cs),
@@ -100,6 +103,8 @@ module tb_audio_harness (
         .mono_in_muted  (wss_mim_muted),
         .spkr_mono_out  (wss_spkr_mono)
     );
+
+    assign wss_sample_tog_out = wss_sample_tog;
 
     wire [15:0] pit_ext = wss_mim_muted ? spkr_filt_pcm : 16'sd0;
 
