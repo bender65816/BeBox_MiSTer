@@ -132,4 +132,8 @@ set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAI
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "vga_out:vga_out"
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "vga_out:vga_scaler_out"
 set_instance_assignment -name QII_AUTO_PACKED_REGISTERS "MINIMIZE AREA WITH CHAINS" -to "sysmem_lite:sysmem"
+set_instance_assignment -name AUTO_RESOURCE_SHARING OFF -to "audio_out:audio_out"
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to HDMI_I2S
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to HDMI_LRCLK
+set_instance_assignment -name FAST_OUTPUT_REGISTER ON -to HDMI_SCLK
 set_instance_assignment -name PARTITION_HIERARCHY root_partition -to | -section_id Top

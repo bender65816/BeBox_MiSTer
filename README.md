@@ -55,7 +55,7 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 ## BeOS R3 Operating Notes
 
-- **Post-install reboot and boot menu**: After installing BeOS to a hard disk, the installer stores the chosen boot volume in CMOS NVRAM so subsequent warm reboots start directly from the hard disk even while the install CD remains mounted. Hold Spacebar during boot to bring up the Be Boot Loader volume picker.
+- **Post-install reboot and boot menu**: After completing an installation, the BeOS Installer stores the target volume in CMOS NVRAM and software-ejects the install CD so subsequent warm reboots start directly from the hard disk, whereas if a bootable CD is left actively mounted (unejected), `r3.rom` attempts bootable removable media before fixed disks unless Spacebar is held during boot for the Be Boot Loader volume picker.
 - **Boot chime**: Original BeBox firmware and BeOS R3 PowerPC have no hardware POST chime or OS startup sound, and booting from the install CD into the Installer does not launch `audio_server`.
 - **Audio playback (PlaySound and Sound preferences)**: BeOS R3's bundled PlaySound utility has no file-open window; launching it directly from Deskbar -> Applications without a file plays a short system beep and exits immediately. Open audio files by double-clicking .wav or .aiff files, dragging them onto PlaySound, or passing a file path in Terminal. BeOS R3 also defaults the DAC volume slider in Deskbar -> Preferences -> Sound to 75% (-22.5 dB on the CS4231A); raise the DAC slider to the top for 0 dB full-scale output. The optional third-party SoundPlay 2.3 beta demo on the BeOS R3 CD checks the RTC date against a January 1, 1999 expiration date.
 

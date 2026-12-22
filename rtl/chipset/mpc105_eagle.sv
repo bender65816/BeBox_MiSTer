@@ -123,7 +123,7 @@ module mpc105_eagle (
     // -----------------------------------------------------------------------
     // MPC105 PCI Configuration Registers (Bus 0, Dev 0, Func 0)
     // 64-dword readback image stored in 4 x 64x8 M10Ks; only live hardware
-    // decode fields (SIMM banks 0..1 bounds, MEMGO, XIO_MODE) use FFs.
+    // decode fields (SIMM banks 0..3 bounds, MEMGO, XIO_MODE) use FFs.
     // -----------------------------------------------------------------------
     (* ramstyle = "M10K" *) logic [7:0] cfg_b0 [0:63];
     (* ramstyle = "M10K" *) logic [7:0] cfg_b1 [0:63];
@@ -137,11 +137,11 @@ module mpc105_eagle (
     logic  [5:0] cfg_ram_wa;
     logic [31:0] cfg_ram_wd;
 
-    logic  [7:0] mem_start_0,     mem_start_1;     // 0x80..0x81: bits [27:20]
-    logic  [1:0] mem_ext_start_0, mem_ext_start_1; // 0x88..0x89: bits [29:28]
-    logic  [7:0] mem_end_0,       mem_end_1;       // 0x90..0x91: bits [27:20]
-    logic  [1:0] mem_ext_end_0,   mem_ext_end_1;   // 0x98..0x99: bits [29:28]
-    logic  [1:0] mem_bank_en_01;                   // 0xA0[1:0]
+    logic  [7:0] mem_start_0,     mem_start_1,     mem_start_2,     mem_start_3;     // 0x80..0x83: bits [27:20]
+    logic  [1:0] mem_ext_start_0, mem_ext_start_1, mem_ext_start_2, mem_ext_start_3; // 0x88..0x8B: bits [29:28]
+    logic  [7:0] mem_end_0,       mem_end_1,       mem_end_2,       mem_end_3;       // 0x90..0x93: bits [27:20]
+    logic  [1:0] mem_ext_end_0,   mem_ext_end_1,   mem_ext_end_2,   mem_ext_end_3;   // 0x98..0x9B: bits [29:28]
+    logic  [3:0] mem_bank_en_03;                                                     // 0xA0[3:0]
     logic        xio_mode_r;                       // 0xA8[19]
     logic        memgo_r;                          // 0xF0[19]
     logic [31:0] config_address;                   // Latched at 0x8000_0CF8 (little-endian PCI bit order)
@@ -172,49 +172,64 @@ module mpc105_eagle (
                    cfg_b1[config_address[7:2]], cfg_b0[config_address[7:2]]};
     end
 
-    // Physical SIMM Socket Pair Capacities (derived from cfg_mem_sel):
+    // Physical SIMM Socket Pair Capacities (BeBox 4 x 64-bit banks, MPC105UM/AD Table 3-3):
     //   0 = 64MB  -> Bank 0 = 64MB,  Banks 1..7 = empty
     //   1 = 32MB  -> Bank 0 = 32MB,  Banks 1..7 = empty
     //   2 = 128MB -> Bank 0 = 128MB, Banks 1..7 = empty
-    //   3 = 256MB -> Bank 0 = 128MB, Bank 1 = 128MB, Banks 2..7 = empty
+    //   3 = 256MB -> Banks 0..3 = 4 x 64MB, Banks 4..7 = empty
     //   4 = 16MB  -> Bank 0 = 16MB,  Banks 1..7 = empty
     logic [7:0] bank0_mask_mb;
-    logic       bank1_present;
+    logic       banks123_present;
     always_comb begin
-        bank1_present = 1'b0;
+        banks123_present = 1'b0;
         unique case (cfg_mem_sel)
             3'd1:    bank0_mask_mb = 8'h1F; // 32 MB
             3'd2:    bank0_mask_mb = 8'h7F; // 128 MB
             3'd3: begin
-                     bank0_mask_mb = 8'h7F; // 128 MB in Bank 0
-                     bank1_present = 1'b1;  // + 128 MB in Bank 1 = 256 MB
+                     bank0_mask_mb    = 8'h3F; // 64 MB in Bank 0
+                     banks123_present = 1'b1;  // + 3 x 64 MB in Banks 1..3 = 256 MB
             end
             3'd4:    bank0_mask_mb = 8'h0F; // 16 MB
             default: bank0_mask_mb = 8'h3F; // 64 MB
         endcase
     end
 
-    // 10-bit 1 MB bank bounds for populated SIMM sockets 0..1 (Motorola MPC105UM/AD Sec. 3.2, 4.4.2).
-    // Unpopulated banks 2..7 follow 0..1 in priority order; paddr[19:0] never borrows into [27:20].
+    // 10-bit 1 MB bank bounds for populated SIMM sockets 0..3 (Motorola MPC105UM/AD Sec. 3.2, 4.4.2).
+    // Unpopulated banks 4..7 follow 0..3 in priority order; paddr[19:0] never borrows into [27:20].
     wire [9:0] b0_start_mb = {mem_ext_start_0, mem_start_0};
     wire [9:0] b0_end_mb   = {mem_ext_end_0,   mem_end_0};
     wire [9:0] b1_start_mb = {mem_ext_start_1, mem_start_1};
     wire [9:0] b1_end_mb   = {mem_ext_end_1,   mem_end_1};
-    wire       b0_en       = memgo & mem_bank_en_01[0];
-    wire       b1_en       = memgo & mem_bank_en_01[1] & bank1_present;
+    wire [9:0] b2_start_mb = {mem_ext_start_2, mem_start_2};
+    wire [9:0] b2_end_mb   = {mem_ext_end_2,   mem_end_2};
+    wire [9:0] b3_start_mb = {mem_ext_start_3, mem_start_3};
+    wire [9:0] b3_end_mb   = {mem_ext_end_3,   mem_end_3};
+    wire       b0_en       = memgo & mem_bank_en_03[0];
+    wire       b1_en       = memgo & mem_bank_en_03[1] & banks123_present;
+    wire       b2_en       = memgo & mem_bank_en_03[2] & banks123_present;
+    wire       b3_en       = memgo & mem_bank_en_03[3] & banks123_present;
 
     // Returns {hit_populated_simm, translated_dram_addr[27:20]} from paddr[29:20]
     function automatic logic [8:0] decode_dram_mb(input logic [9:0] addr_mb);
-        logic       b0_hit, b1_hit;
-        logic [7:0] rel0_mb, rel1_mb;
+        logic       b0_hit, b1_hit, b2_hit, b3_hit;
+        logic [7:0] rel0_mb;
+        logic [5:0] rel1_mb, rel2_mb, rel3_mb;
         b0_hit  = b0_en && (addr_mb >= b0_start_mb) && (addr_mb <= b0_end_mb);
         b1_hit  = b1_en && (addr_mb >= b1_start_mb) && (addr_mb <= b1_end_mb);
+        b2_hit  = b2_en && (addr_mb >= b2_start_mb) && (addr_mb <= b2_end_mb);
+        b3_hit  = b3_en && (addr_mb >= b3_start_mb) && (addr_mb <= b3_end_mb);
         rel0_mb = addr_mb[7:0] - mem_start_0;
-        rel1_mb = addr_mb[7:0] - mem_start_1;
+        rel1_mb = addr_mb[5:0] - mem_start_1[5:0];
+        rel2_mb = addr_mb[5:0] - mem_start_2[5:0];
+        rel3_mb = addr_mb[5:0] - mem_start_3[5:0];
         if (b0_hit)
             return {1'b1, (rel0_mb & bank0_mask_mb)};
         else if (b1_hit)
-            return {1'b1, 1'b1, rel1_mb[6:0]};
+            return {1'b1, 2'd1, rel1_mb};
+        else if (b2_hit)
+            return {1'b1, 2'd2, rel2_mb};
+        else if (b3_hit)
+            return {1'b1, 2'd3, rel3_mb};
         else
             return 9'd0;
     endfunction
@@ -434,13 +449,21 @@ module mpc105_eagle (
             cfg_clr_idx     <= 6'd0;
             mem_start_0     <= 8'h00;
             mem_start_1     <= 8'h00;
+            mem_start_2     <= 8'h00;
+            mem_start_3     <= 8'h00;
             mem_ext_start_0 <= 2'b00;
             mem_ext_start_1 <= 2'b00;
+            mem_ext_start_2 <= 2'b00;
+            mem_ext_start_3 <= 2'b00;
             mem_end_0       <= 8'h00;
             mem_end_1       <= 8'h00;
+            mem_end_2       <= 8'h00;
+            mem_end_3       <= 8'h00;
             mem_ext_end_0   <= 2'b00;
             mem_ext_end_1   <= 2'b00;
-            mem_bank_en_01  <= 2'b00;
+            mem_ext_end_2   <= 2'b00;
+            mem_ext_end_3   <= 2'b00;
+            mem_bank_en_03  <= 4'b0000;
             xio_mode_r      <= 1'b0;
             memgo_r         <= 1'b0;
             config_address  <= 32'h0000_0000;
@@ -673,20 +696,28 @@ module mpc105_eagle (
                                             6'h20: begin
                                                 if (le_be[0]) mem_start_0 <= le_wd[7:0];
                                                 if (le_be[1]) mem_start_1 <= le_wd[15:8];
+                                                if (le_be[2]) mem_start_2 <= le_wd[23:16];
+                                                if (le_be[3]) mem_start_3 <= le_wd[31:24];
                                             end
                                             6'h22: begin
                                                 if (le_be[0]) mem_ext_start_0 <= le_wd[1:0];
                                                 if (le_be[1]) mem_ext_start_1 <= le_wd[9:8];
+                                                if (le_be[2]) mem_ext_start_2 <= le_wd[17:16];
+                                                if (le_be[3]) mem_ext_start_3 <= le_wd[25:24];
                                             end
                                             6'h24: begin
                                                 if (le_be[0]) mem_end_0 <= le_wd[7:0];
                                                 if (le_be[1]) mem_end_1 <= le_wd[15:8];
+                                                if (le_be[2]) mem_end_2 <= le_wd[23:16];
+                                                if (le_be[3]) mem_end_3 <= le_wd[31:24];
                                             end
                                             6'h26: begin
                                                 if (le_be[0]) mem_ext_end_0 <= le_wd[1:0];
                                                 if (le_be[1]) mem_ext_end_1 <= le_wd[9:8];
+                                                if (le_be[2]) mem_ext_end_2 <= le_wd[17:16];
+                                                if (le_be[3]) mem_ext_end_3 <= le_wd[25:24];
                                             end
-                                            6'h28: if (le_be[0]) mem_bank_en_01 <= le_wd[1:0];
+                                            6'h28: if (le_be[0]) mem_bank_en_03 <= le_wd[3:0];
                                             6'h2A: if (le_be[2]) xio_mode_r     <= le_wd[19];
                                             6'h3C: if (le_be[2]) memgo_r        <= le_wd[19];
                                             default: ;
