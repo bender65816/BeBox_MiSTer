@@ -1230,10 +1230,10 @@ module cs4231a_wss
                 if (mix_st == 5'd15) begin
                     out_reg_l <= dsp_sat16;
                 end else if (mix_st == 5'd16) begin
-                    out_reg_r  <= dsp_sat16;
-                    sample_tog <= ~sample_tog;
+                    out_reg_r <= dsp_sat16;
                 end else if (mix_st == 5'd17) begin
-                    spkr_reg <= dsp_sat16;
+                    spkr_reg   <= dsp_sat16;
+                    sample_tog <= ~sample_tog;
                 end else if (mix_st == 5'd18) begin
                     orl_bits <= dsp_overrange;
                     if (hpf_en) begin
