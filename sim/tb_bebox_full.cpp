@@ -120,14 +120,18 @@ int main(int argc, char **argv) {
     const char *ppm_path  = (argc >= 5) ? argv[4] : "build/bebox_frame.ppm";
     const char *cd_path   = (argc >= 6) ? argv[5] : nullptr;
 
+    bool selftest_mode = (getenv("BEBOX_IO_SELFTEST") != nullptr);
+
     memset(g_dram, 0, sizeof(g_dram));
     memset(g_vram, 0, sizeof(g_vram));
     memset(g_flash, 0xFF, sizeof(g_flash));
     memset(g_enet_mb, 0, sizeof(g_enet_mb));
 
-    // Seed warm-boot RAM test skip magic so 16MB bootnub starts bootmain in <200k cycles!
-    g_dram[0x3014] = 0xFE; g_dram[0x3015] = 0xED; g_dram[0x3016] = 0xBA; g_dram[0x3017] = 0xBE;
-    g_dram[0x3028] = 0x00; g_dram[0x3029] = 0x00; g_dram[0x302A] = 0x00; g_dram[0x302B] = 0xFF;
+    // Seed warm-boot RAM test skip magic for bootnub.rom (leave 0 in selftest so L2 dirty flush is verified)
+    if (!selftest_mode) {
+        g_dram[0x3014] = 0xFE; g_dram[0x3015] = 0xED; g_dram[0x3016] = 0xBA; g_dram[0x3017] = 0xBE;
+        g_dram[0x3028] = 0x00; g_dram[0x3029] = 0x00; g_dram[0x302A] = 0x00; g_dram[0x302B] = 0xFF;
+    }
 
     // Optional virtual SCSI CD-ROM image (VD1) + synthetic 8 MB SCSI HDD (VD0)
     std::vector<uint8_t> vdisk0(8 * 1024 * 1024, 0);
@@ -159,7 +163,7 @@ int main(int argc, char **argv) {
     top->cfg_cpu_603e  = 1;
     top->cfg_cpu_speed = 0; // 92.31 MHz nominal
     top->cpu_pause_req = 0;
-    top->cfg_mem_sel   = 4; // 16 MB
+    top->cfg_mem_sel   = selftest_mode ? 1 : 4; // 32 MB in selftest (switches to 64 MB on warm_rst #2), 16 MB default
     top->cfg_hud_mode  = 0; // Top-Right Blinkenlights HUD enabled
     top->cfg_uart_sel  = 0;
     top->cfg_enet_en   = 1;
@@ -421,8 +425,6 @@ int main(int argc, char **argv) {
     mount_vd(0, vdisk0.size(), false);
     mount_vd(1, vcd1.size(),   true);
 
-    bool selftest_mode = (getenv("BEBOX_IO_SELFTEST") != nullptr);
-
     // Build synthetic 2-track MCDA TOC blob (Track 1: Data LBA 0..2047, Track 2: Audio LBA 2048..2199)
     uint8_t mcda_toc[1024];
     memset(mcda_toc, 0, sizeof(mcda_toc));
@@ -450,7 +452,12 @@ int main(int argc, char **argv) {
         uint64_t fire_cyc;
         uint16_t code_flags; // [9]=pressed, [8]=ext, [7:0]=Set 2 scancode
     };
+    struct Ps2MouseInjectEvent {
+        uint64_t fire_cyc;
+        uint32_t pkt24; // [23:16]=dy, [15:8]=dx, [7:0]=flags
+    };
     std::deque<Ps2InjectEvent> ps2_inject_q;
+    std::deque<Ps2MouseInjectEvent> ps2_mouse_inject_q;
 
     bool    aud_track_en   = false;
     int16_t aud_min_l = 32767, aud_max_l = -32768;
@@ -460,11 +467,14 @@ int main(int argc, char **argv) {
 
     bool     osd_warm_rst_armed   = false;
     bool     osd_warm_rst_trigger = false;
+    int      osd_warm_rst_seq     = 0;
     uint64_t osd_arm_cyc          = 0;
     int      osd_warm_rst_hold    = 0;
     bool     armed_soft_reset     = false;
     bool     saw_soft_reset       = false;
     bool     saw_osd_warm_rst     = false;
+    bool     saw_osd_warm_rst_2   = false;
+    bool     saw_soft_reboot_ms   = false;
     int      warm_rst_transitions = 0;
     bool     prev_mach_rst        = (top->mach_rst_out != 0);
 
@@ -503,11 +513,16 @@ int main(int argc, char **argv) {
             top->ps2_key = (tog << 10) | (1U << 9) | 0x05U; // F1 pressed
         }
 
-        // Scheduled PS/2 Set-2 key injections for selftest (clk_sys synchronous)
+        // Scheduled PS/2 Set-2 key & mouse injections for selftest (clk_sys synchronous)
         if (!ps2_inject_q.empty() && cyc >= ps2_inject_q.front().fire_cyc) {
             uint32_t tog = ((top->ps2_key >> 10) ^ 1U) & 1U;
             top->ps2_key = (tog << 10) | ps2_inject_q.front().code_flags;
             ps2_inject_q.pop_front();
+        }
+        if (!ps2_mouse_inject_q.empty() && cyc >= ps2_mouse_inject_q.front().fire_cyc) {
+            uint32_t mtog = ((top->ps2_mouse >> 24) ^ 1U) & 1U;
+            top->ps2_mouse = (mtog << 24) | (ps2_mouse_inject_q.front().pkt24 & 0xFFFFFFU);
+            ps2_mouse_inject_q.pop_front();
         }
 
         // OSD warm_rst pulse synchronously aligned to clk_sys
@@ -521,9 +536,11 @@ int main(int argc, char **argv) {
             osd_warm_rst_trigger = false;
             top->warm_rst        = 1;
             osd_warm_rst_hold    = 16;
-            saw_osd_warm_rst     = true;
-            printf("[tb_bebox_full] [cyc %llu] Pulsing OSD warm_rst=1 (inflight_ddr_beats=%llu, ddram_rd=%u, ddram_busy=%u)\n",
-                   (unsigned long long)cyc, (unsigned long long)ddr_inflight_beats(),
+            if (osd_warm_rst_seq == 2) saw_osd_warm_rst_2 = true;
+            else                       saw_osd_warm_rst   = true;
+            printf("[tb_bebox_full] [cyc %llu] Pulsing OSD warm_rst #%d=1 (cfg_mem_sel=%u, inflight_ddr_beats=%llu, ddram_rd=%u, ddram_busy=%u)\n",
+                   (unsigned long long)cyc, osd_warm_rst_seq, (unsigned)top->cfg_mem_sel,
+                   (unsigned long long)ddr_inflight_beats(),
                    (unsigned)top->ddram_rd, (unsigned)top->ddram_busy);
             fflush(stdout);
         }
@@ -694,6 +711,12 @@ int main(int argc, char **argv) {
                             ps2_inject_q.push_back({cyc + 32ULL, (1U << 9) | (1U << 8) | 0x72U});
                             ps2_inject_q.push_back({cyc + 64ULL, (0U << 9) | (1U << 8) | 0x72U});
                             ps2_inject_q.push_back({cyc + 96ULL, (1U << 9) | (0U << 8) | 0x5AU});
+                        } else if (prev_blink == 0x65 || prev_blink == 0x66 || prev_blink == 0x67) {
+                            // Inject 3-byte PS/2 relative mouse movement packet (flags|dx|dy)
+                            uint32_t dx = (prev_blink == 0x65) ? 4U : (prev_blink == 0x66) ? 7U : 9U;
+                            uint32_t dy = (prev_blink == 0x65) ? 2U : (prev_blink == 0x66) ? 5U : 3U;
+                            ps2_mouse_inject_q.push_back({cyc + 16ULL, (dy << 16) | (dx << 8) | 0x08U});
+                            if (prev_blink == 0x66 || prev_blink == 0x67) saw_soft_reboot_ms = true;
                         } else if (prev_blink == 0x62 || prev_blink == 0x73) {
                             aud_track_en = true;
                             aud_min_l = 32767; aud_max_l = -32768;
@@ -722,12 +745,21 @@ int main(int argc, char **argv) {
                             ddr_force_bp         = true;
                             osd_warm_rst_armed   = true;
                             osd_warm_rst_trigger = false;
+                            osd_warm_rst_seq     = 1;
+                            osd_arm_cyc          = cyc;
+                        } else if (prev_blink == 0x75) {
+                            // Change RAM size (32 MB -> 64 MB) and arm OSD warm_rst #2
+                            top->cfg_mem_sel     = 0;
+                            ddr_force_bp         = true;
+                            osd_warm_rst_armed   = true;
+                            osd_warm_rst_trigger = false;
+                            osd_warm_rst_seq     = 2;
                             osd_arm_cyc          = cyc;
                         } else if (prev_blink == 0xA5 || prev_blink == 0xEE) {
                             bool ok = (prev_blink == 0xA5) && (audio_nz_samples > 0) &&
                                       saw_pre_aud_ok && saw_post_aud_ok &&
-                                      saw_soft_reset && saw_osd_warm_rst &&
-                                      (ddr_busy_stalls > 0);
+                                      saw_soft_reset && saw_osd_warm_rst && saw_osd_warm_rst_2 &&
+                                      saw_soft_reboot_ms && (ddr_busy_stalls > 0);
                             printf("[tb_bebox_full] SELFTEST %s (sys_cyc=%llu, cpu_cyc=%llu, audio_nz=%d, "
                                    "ddr_stalls=%llu, ddr_rd_beats=%llu/%llu, warm_rsts=%d, pre_aud=%d, post_aud=%d)\n",
                                    ok ? "PASSED" : "FAILED", (unsigned long long)cyc,
@@ -816,12 +848,12 @@ int main(int argc, char **argv) {
                             // ---------------------------------------------------------------
                             // ADV1: 12-cycle ddram_busy stall + 180-cycle sd_ack[0] + warm_rst
                             // ---------------------------------------------------------------
-                            // Kick CPU0 out of post-0xA5 spin loop into active Boot #3 fetches
+                            // Kick CPU0 out of post-0xA5 spin loop into active Boot #4 fetches
                             top->warm_rst = 1;
                             for (int i = 0; i < 4; i++) step_adv_sys();
                             top->warm_rst = 0;
-                            for (int i = 0; i < 2000 && !top->mach_rst_out; i++) step_adv_sys();
-                            for (int i = 0; i < 2000 && top->mach_rst_out; i++) step_adv_sys();
+                            for (int i = 0; i < 20000 && !top->mach_rst_out; i++) step_adv_sys();
+                            for (int i = 0; i < 20000 && top->mach_rst_out; i++) step_adv_sys();
                             if (top->mach_rst_out) {
                                 fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: setup warm_rst did not release!\n");
                                 delete top;
@@ -837,29 +869,33 @@ int main(int argc, char **argv) {
                                 return 1;
                             }
 
-                            // Arm 12 consecutive clk_ddr ddram_busy cycles, 4-cycle warm_rst, 180-cycle sd_ack[0]
+                            // Arm 12 consecutive clk_ddr ddram_busy cycles, 4-cycle warm_rst, wait for mach_rst_out, then 180-cycle sd_ack[0] hold
                             ddr_stall_rem   = 12;
                             consec_busy     = 0;
                             max_consec_busy = 0;
                             top->warm_rst   = 1;
                             top->sd_ack     = 0x1;
                             bool adv1_saw_mr_high = false;
-                            for (int i = 0; i < 180; i++) {
+                            for (int i = 0; i < 20000 && !adv1_saw_mr_high; i++) {
                                 if (i == 4) top->warm_rst = 0;
                                 step_adv_sys();
                                 if (top->mach_rst_out) adv1_saw_mr_high = true;
-                                if (adv1_saw_mr_high && !top->mach_rst_out) {
+                            }
+                            top->warm_rst = 0;
+                            if (!adv1_saw_mr_high) {
+                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out never asserted during warm_rst!\n");
+                                delete top;
+                                return 1;
+                            }
+                            for (int i = 0; i < 180; i++) {
+                                step_adv_sys();
+                                if (!top->mach_rst_out) {
                                     fprintf(stderr,
                                             "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out released early at sd_ack cycle %d!\n",
                                             i);
                                     delete top;
                                     return 1;
                                 }
-                            }
-                            if (!adv1_saw_mr_high) {
-                                fprintf(stderr, "\n[tb_bebox_full] ADV1 FAIL: mach_rst_out never asserted during warm_rst!\n");
-                                delete top;
-                                return 1;
                             }
 
                             // Drop sd_ack[0] and verify mach_rst_out stays asserted across 2-cycle sd_ack_eff tail
