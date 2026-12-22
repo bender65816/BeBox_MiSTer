@@ -103,7 +103,12 @@ module bebox_cpu_cluster #(
     input  logic        pause_req_async,
     output logic        pause_ack,
     output logic        pci_sync_drain_req,
-    input  logic        pci_posted_empty
+    input  logic        pci_posted_empty,
+
+    // Warm-reset L2 dirty write-back flush handshake (async from clk_sys -> clk_cpu)
+    input  logic        l2_flush_req_async,
+    input  logic        l2_flush_clr_magic_async,
+    output logic        l2_flush_done
 );
 
     // Inter-CPU Coherency & Control Wires
@@ -140,6 +145,37 @@ module bebox_cpu_cluster #(
             pause_req_sync <= pause_req_meta;
             pause_req_c0_r <= pause_req_sync;
             pause_req_c1_r <= pause_req_sync;
+        end
+    end
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic l2_flush_req_meta, l2_flush_clr_meta;
+    logic l2_flush_req_sync, l2_flush_clr_sync;
+    logic l2_flush_req_prev;
+    logic l2_flush_req_lat,  l2_flush_clr_lat;
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            l2_flush_req_meta <= 1'b0;
+            l2_flush_req_sync <= 1'b0;
+            l2_flush_clr_meta <= 1'b0;
+            l2_flush_clr_sync <= 1'b0;
+            l2_flush_req_prev <= 1'b1;
+            l2_flush_req_lat  <= 1'b0;
+            l2_flush_clr_lat  <= 1'b0;
+        end else begin
+            l2_flush_req_meta <= l2_flush_req_async;
+            l2_flush_req_sync <= l2_flush_req_meta;
+            l2_flush_clr_meta <= l2_flush_clr_magic_async;
+            l2_flush_clr_sync <= l2_flush_clr_meta;
+            l2_flush_req_prev <= l2_flush_req_sync;
+
+            if (!l2_flush_req_sync) begin
+                l2_flush_req_lat <= 1'b0;
+                l2_flush_clr_lat <= 1'b0;
+            end else if (!l2_flush_req_prev) begin
+                l2_flush_req_lat <= 1'b1;
+                l2_flush_clr_lat <= l2_flush_clr_sync;
+            end
         end
     end
 
@@ -567,9 +603,12 @@ module bebox_cpu_cluster #(
         .mem_burstcnt (l2_mem_burstcnt),
         .mem_addr     (l2_mem_addr),
         .mem_be       (l2_mem_be),
-        .mem_wdata    (l2_mem_wdata),
-        .mem_rvalid   (l2_mem_rvalid),
-        .mem_rdata    (l2_mem_rdata)
+        .mem_wdata       (l2_mem_wdata),
+        .mem_rvalid      (l2_mem_rvalid),
+        .mem_rdata       (l2_mem_rdata),
+        .flush_req       (l2_flush_req_lat),
+        .flush_clr_magic (l2_flush_clr_lat),
+        .flush_done      (l2_flush_done)
     );
 
     flash_29f016 u_flash (

@@ -228,12 +228,14 @@ module bebox_top #(
     end
     wire [VDNUM-1:0] sd_ack_eff = sd_ack | sd_ack_d1 | sd_ack_d2;
 
-    // 3-phase warm-reset and live-download DDR3 drain sequencer
-    typedef enum logic [1:0] {
-        WR_IDLE    = 2'd0,
-        WR_DRAIN   = 2'd1,
-        WR_HOLD    = 2'd2,
-        WR_RELEASE = 2'd3
+    // Warm-reset L2 dirty flush and live-download DDR3 drain sequencer
+    typedef enum logic [2:0] {
+        WR_IDLE    = 3'd0,
+        WR_PAUSE   = 3'd1,
+        WR_FLUSH   = 3'd2,
+        WR_DRAIN   = 3'd3,
+        WR_HOLD    = 3'd4,
+        WR_RELEASE = 3'd5
     } wr_state_t;
 
     wr_state_t  wr_st;
@@ -241,6 +243,10 @@ module bebox_top #(
     logic       wr_warm_req;
     logic       wr_keep_mach_rst;
     logic [7:0] wr_cnt;
+    logic       wr_pause_req;
+    logic       wr_l2_flush_req;
+    logic       wr_clr_magic;
+    logic [2:0] booted_mem_sel;
     logic       ddr_freeze_req;
     logic       ddr_fifo_rst;
     logic       dl_hold_rst;
@@ -250,6 +256,15 @@ module bebox_top #(
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic       darb_quiesced_meta;
     logic       darb_quiesced_sys;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic       pause_quiesced_meta;
+    logic       pause_quiesced_sys;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic       l2_flush_quiesced_meta;
+    logic       l2_flush_quiesced_sys;
+    logic       pause_quiesced_cpu;
+    logic       l2_flush_quiesced_cpu;
+    logic       cluster_l2_flush_done;
 
     wire cold_ddr_rst    = rst && !ioctl_download && !dl_draining;
     wire sys_ddr_rst     = cold_ddr_rst | ddr_fifo_rst;
@@ -318,11 +333,19 @@ module bebox_top #(
 
     always_ff @(posedge clk_sys) begin
         if (pwr_rst) begin
-            darb_quiesced_meta <= 1'b0;
-            darb_quiesced_sys  <= 1'b0;
+            darb_quiesced_meta     <= 1'b0;
+            darb_quiesced_sys      <= 1'b0;
+            pause_quiesced_meta    <= 1'b0;
+            pause_quiesced_sys     <= 1'b0;
+            l2_flush_quiesced_meta <= 1'b0;
+            l2_flush_quiesced_sys  <= 1'b0;
         end else begin
-            darb_quiesced_meta <= darb_quiesced;
-            darb_quiesced_sys  <= darb_quiesced_meta;
+            darb_quiesced_meta     <= darb_quiesced;
+            darb_quiesced_sys      <= darb_quiesced_meta;
+            pause_quiesced_meta    <= pause_quiesced_cpu;
+            pause_quiesced_sys     <= pause_quiesced_meta;
+            l2_flush_quiesced_meta <= l2_flush_quiesced_cpu;
+            l2_flush_quiesced_sys  <= l2_flush_quiesced_meta;
         end
     end
 
@@ -333,6 +356,10 @@ module bebox_top #(
             wr_warm_req      <= 1'b0;
             wr_keep_mach_rst <= 1'b0;
             wr_cnt           <= 8'd0;
+            wr_pause_req     <= 1'b0;
+            wr_l2_flush_req  <= 1'b0;
+            wr_clr_magic     <= 1'b0;
+            booted_mem_sel   <= cfg_mem_sel;
             ddr_freeze_req   <= 1'b0;
             ddr_fifo_rst     <= 1'b0;
             if (pwr_rst)
@@ -344,9 +371,11 @@ module bebox_top #(
         end else begin
             unique case (wr_st)
                 WR_IDLE: begin
-                    ddr_freeze_req <= 1'b0;
-                    ddr_fifo_rst   <= 1'b0;
-                    wr_cnt         <= 8'd0;
+                    ddr_freeze_req  <= 1'b0;
+                    ddr_fifo_rst    <= 1'b0;
+                    wr_pause_req    <= 1'b0;
+                    wr_l2_flush_req <= 1'b0;
+                    wr_cnt          <= 8'd0;
 
                     if (dl_hold_rst) begin
                         if (warm_trig)
@@ -371,13 +400,56 @@ module bebox_top #(
                         if (warm_trig)
                             wr_warm_req <= 1'b1;
                     end else if (wr_warm_req || warm_trig) begin
-                        wr_st            <= WR_DRAIN;
                         wr_is_dl         <= 1'b0;
                         wr_warm_req      <= 1'b1;
                         wr_keep_mach_rst <= mach_rst;
-                        ddr_freeze_req   <= 1'b1;
+                        if (mach_rst) begin
+                            wr_st          <= WR_DRAIN;
+                            ddr_freeze_req <= 1'b1;
+                        end else begin
+                            wr_st        <= WR_PAUSE;
+                            wr_pause_req <= 1'b1;
+                            wr_clr_magic <= (cfg_mem_sel != booted_mem_sel);
+                        end
                     end else begin
                         wr_keep_mach_rst <= 1'b0;
+                    end
+                end
+
+                WR_PAUSE: begin
+                    if (warm_trig)
+                        wr_warm_req <= 1'b1;
+                    if (ioctl_download) begin
+                        wr_is_dl       <= 1'b1;
+                        wr_warm_req    <= 1'b1;
+                        wr_pause_req   <= 1'b0;
+                        wr_cnt         <= 8'd0;
+                        ddr_freeze_req <= 1'b1;
+                        wr_st          <= WR_DRAIN;
+                    end else if ((pause_quiesced_sys || (wr_cnt == 8'd31)) && !l2_flush_quiesced_sys) begin
+                        wr_cnt          <= 8'd0;
+                        wr_l2_flush_req <= 1'b1;
+                        wr_st           <= WR_FLUSH;
+                    end else if (wr_cnt < 8'd31) begin
+                        wr_cnt <= wr_cnt + 8'd1;
+                    end
+                end
+
+                WR_FLUSH: begin
+                    if (warm_trig)
+                        wr_warm_req <= 1'b1;
+                    if (!wr_is_dl && ioctl_download) begin
+                        wr_is_dl    <= 1'b1;
+                        wr_warm_req <= 1'b1;
+                    end
+                    if (l2_flush_quiesced_sys) begin
+                        wr_l2_flush_req <= 1'b0;
+                        wr_pause_req    <= 1'b0;
+                        wr_clr_magic    <= 1'b0;
+                        if (wr_clr_magic)
+                            booted_mem_sel <= cfg_mem_sel;
+                        ddr_freeze_req  <= 1'b1;
+                        wr_st           <= WR_DRAIN;
                     end
                 end
 
@@ -453,6 +525,8 @@ module bebox_top #(
                             wr_keep_mach_rst <= 1'b1;
                     end
                 end
+
+                default: wr_st <= WR_IDLE;
             endcase
         end
     end
@@ -586,6 +660,16 @@ module bebox_top #(
 
     assign cpu_pause_ack = cluster_pause_ack && cdc_pci_idle && cdc_dma_idle && cdc_cpu_ddr_idle;
 
+    always_ff @(posedge clk_cpu) begin
+        if (rst_cpu) begin
+            pause_quiesced_cpu    <= 1'b0;
+            l2_flush_quiesced_cpu <= 1'b0;
+        end else begin
+            pause_quiesced_cpu    <= cpu_pause_ack;
+            l2_flush_quiesced_cpu <= cluster_l2_flush_done && cdc_cpu_ddr_idle;
+        end
+    end
+
     // DDR3 Client Wires: CPU Cluster (clk_cpu) vs SVGA/Flash-DL/Enet (clk_sys)
     logic        cpu_ddr_busy, cpu_ddr_rd, cpu_ddr_we, cpu_ddr_rvalid;
     logic  [7:0] cpu_ddr_burstcnt, cpu_ddr_be;
@@ -678,11 +762,14 @@ module bebox_top #(
         .dbg_c1_retire      (dbg_c1_retire),
         .dbg_c1_insn        (dbg_c1_insn_u),
         .dbg_cpu1_reset     (dbg_cpu1_reset),
-        .cfg_speed_sel      (cfg_cpu_speed),
-        .pause_req_async    (cpu_pause_req),
-        .pause_ack          (cluster_pause_ack),
-        .pci_sync_drain_req (cluster_pci_sync_drain),
-        .pci_posted_empty   (cdc_pci_posted_empty)
+        .cfg_speed_sel            (cfg_cpu_speed),
+        .pause_req_async          (cpu_pause_req | wr_pause_req),
+        .pause_ack                (cluster_pause_ack),
+        .pci_sync_drain_req       (cluster_pci_sync_drain),
+        .pci_posted_empty         (cdc_pci_posted_empty),
+        .l2_flush_req_async       (wr_l2_flush_req),
+        .l2_flush_clr_magic_async (wr_clr_magic),
+        .l2_flush_done            (cluster_l2_flush_done)
     );
 
     bebox_cpu_to_pci_cdc #(.POSTED_MEM_WR(1'b1)) u_cpu_to_pci_cdc (

@@ -162,7 +162,7 @@ module ncr53c810_scsi #(
     logic  [3:0] stacked_sist0_bits;
     logic        stacked_sist1_sto;
 
-    // Datapath / pointer registers (indeterminate on reset per 53C810 manual; no SCLR)
+    // Datapath / SCRIPTS pointer registers (cleared to 0 on RST and ISTAT.SRST per 53C810 Data Manual Ch. 5)
     logic [31:0] r_dsa, r_temp, r_dnad, r_dsp, r_dsps;
     logic [23:0] r_dbc;
     logic  [7:0] r_dcmd, r_sidl, r_sodl;
@@ -1962,6 +1962,15 @@ module ncr53c810_scsi #(
             s_rst              <= 1'b0;
             bm_req             <= 1'b0;
             bm_we              <= 1'b0;
+            r_dsa              <= 32'd0;
+            r_temp             <= 32'd0;
+            r_dnad             <= 32'd0;
+            r_dsp              <= 32'd0;
+            r_dsps             <= 32'd0;
+            r_dbc              <= 24'd0;
+            r_dcmd             <= 8'h00;
+            r_sidl             <= 8'h00;
+            r_sodl             <= 8'h00;
         end else begin
             logic        sc_wl_en;
             logic  [3:0] wl_be;
