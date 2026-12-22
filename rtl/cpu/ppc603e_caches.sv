@@ -334,18 +334,17 @@ module ppc603e_icache #(
     genvar gw;
     generate
         for (gw = 0; gw < WAYS; gw++) begin : g_ic_ways
-            (* keep = 1 *) wire ic_tag_rdw_w = way_tag_we[gw] && (wr_set == rd_set);
             wire [19:0] next_ic_tag_rd;
             genvar gicb;
             for (gicb = 0; gicb < 20; gicb++) begin : g_ic_tag_mux
-                (* keep = 1 *) wire tr_b = ic_tag_rdw_w
-                    ? req_paddr_r[12 + gicb]
-                    : (ic_rd_set6 ? ic_tag_b1_q[gw][gicb] : ic_tag_b0_q[gw][gicb]);
+                (* keep = 1 *) wire tr_b = ic_rd_set6 ? ic_tag_b1_q[gw][gicb] : ic_tag_b0_q[gw][gicb];
                 assign next_ic_tag_rd[gicb] = tr_b;
             end
             always_ff @(posedge clk) begin
-                tag_rd[gw] <= next_ic_tag_rd;
-
+                if (!way_tag_we[gw])
+                    tag_rd[gw] <= next_ic_tag_rd;
+            end
+            always_ff @(posedge clk) begin
                 if (way_data_we[gw])
                     data_ram[gw][wr_didx] <= fill_rd_r;
                 data_rd[gw] <= data_ram[gw][rd_didx];

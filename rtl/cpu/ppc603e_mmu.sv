@@ -157,15 +157,12 @@ module ppc603e_mmu
     output logic [19:0] data_rpn_tlb1
 );
 
-    // 16 Segment Registers in replicated MLABs (16-cycle post-reset clear + 1-cycle deferred write)
-    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr_if_ram [0:15];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr_da_ram [0:15];
+    // 16 Segment Registers in deterministic flip-flops ({T, Ks, Kp, N, VSID[23:0]})
+    logic [27:0] sr_ff [0:15];
 
-    logic        sr_clr_busy;
-    logic  [3:0] sr_clr_idx;
-    logic        sr_pend_we;
-    logic  [3:0] sr_pend_idx;
-    logic [31:0] sr_pend_wd;
+    function automatic logic [31:0] sr_expand(input logic [27:0] s);
+        return {s[27:24], 4'b0000, s[23:0]};
+    endfunction
 
     // 64-entry (32 sets x 2 ways) ITLB and DTLB (MLAB payload, FF valid/LRU bits)
     typedef struct packed {
@@ -232,7 +229,7 @@ module ppc603e_mmu
     };
 
     // Stage A -> Stage B registered state
-    (* dont_merge *) logic [31:0] if_isr_r;
+    (* preserve, dont_merge *) logic [31:0] if_isr_r;
     logic  [4:0] if_set_r;
     (* preserve, dont_merge *) itlb_stg_t   if_itlb_rd0_r, if_itlb_rd1_r;
     logic        if_pghi_m0_r, if_pghi_m1_r;
@@ -245,17 +242,13 @@ module ppc603e_mmu
     logic [10:0]  da_bat_rpn_hi_r [4];
     (* preserve, dont_merge *) logic [1:0] da_bat_ea43_r [4];
     (* dont_merge *) logic [4:0] da_fast_rpn_lo_r [4];
-    (* dont_merge *) logic [31:0] da_dsr_r;
+    (* preserve, dont_merge *) logic [31:0] da_dsr_r;
     logic  [4:0]  da_set_r;
-    (* dont_merge *) dtlb_stg_t   da_dtlb_rd0_r, da_dtlb_rd1_r;
-    logic  [5:0]  da_pghi0_c_r, da_pghi1_c_r;
+    (* preserve, dont_merge *) dtlb_stg_t   da_dtlb_rd0_r, da_dtlb_rd1_r;
+    (* preserve, dont_merge *) logic  [5:0] da_pghi0_c_r, da_pghi1_c_r;
 
 `ifdef VERILATOR
     initial begin
-        for (int i = 0; i < 16; i++) begin
-            sr_if_ram[i] = 32'd0;
-            sr_da_ram[i] = 32'd0;
-        end
         for (int s = 0; s < 32; s++) begin
             itlb_m0[s]    = 62'd0;
             itlb_m1[s]    = 62'd0;
@@ -265,13 +258,14 @@ module ppc603e_mmu
     end
 `endif
 
-    // Localized Stage-A pre-enable replicas (direct 3-input LUTs avoid extra dmmu_pre_en buffer hop)
+    // Localized Stage-A pre-enable replicas (direct LUTs avoid extra dmmu_pre_en buffer hop; DTLB reads gated during MLAB write)
     (* keep = 1 *) wire dpre_en_dsr_lo   = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
     (* keep = 1 *) wire dpre_en_dsr_hi   = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
-    (* keep = 1 *) wire dpre_en_dtlb0_lo = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
-    (* keep = 1 *) wire dpre_en_dtlb0_hi = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
-    (* keep = 1 *) wire dpre_en_dtlb1_lo = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
-    (* keep = 1 *) wire dpre_en_dtlb1_hi = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
+    (* keep = 1 *) wire dpre_en_dtlb0_lo = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
+    (* keep = 1 *) wire dpre_en_dtlb0_hi = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
+    (* keep = 1 *) wire dpre_en_dtlb1_lo = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
+    (* keep = 1 *) wire dpre_en_dtlb1_hi = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
+    (* keep = 1 *) wire dpre_en_pghi     = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
     (* keep = 1 *) wire dpre_en_bat      = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
     (* keep = 1 *) wire dpre_en_bm       = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
     (* keep = 1 *) wire dpre_en_dv       = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
@@ -284,42 +278,20 @@ module ppc603e_mmu
     (* keep = 1 *) wire dpre_en_ctrl     = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
 
     // Stage A: single-address IF1 IMMU & EX DMMU pre-lookups
-    wire [31:12] eff_if_pre_ea_hi   = ifetch_pre_use_btb ? ifetch_pre_btb_ea : ifetch_pre_ea[31:12];
-    wire  [3:0] pre_isr_idx        = eff_if_pre_ea_hi[31:28];
-    wire  [4:0] pre_iset_idx       = eff_if_pre_ea_hi[16:12];
-    wire  [3:0] pre_dsr_idx        = data_pre_ea[31:28];
-    wire  [3:0] pre_dsr_mlab_idx   = FAST_DMMU_BYPASS ? pre_dsr_idx  : data_pre_sr_idx;
-    wire  [4:0] pre_dset_idx       = data_pre_ea[16:12];
-    wire  [4:0] pre_dset_mlab0_idx = FAST_DMMU_BYPASS ? pre_dset_idx : data_pre_set;
-    wire  [4:0] pre_dset_mlab1_idx = FAST_DMMU_BYPASS ? pre_dset_idx : data_pre_set1;
+    wire [31:12] eff_if_pre_ea_hi = ifetch_pre_use_btb ? ifetch_pre_btb_ea : ifetch_pre_ea[31:12];
+    wire  [3:0]  pre_isr_idx      = eff_if_pre_ea_hi[31:28];
+    wire  [4:0]  pre_iset_idx     = eff_if_pre_ea_hi[16:12];
+    wire  [3:0]  pre_dsr_idx      = data_pre_ea[31:28];
+    wire  [4:0]  pre_dset_idx     = data_pre_ea[16:12];
 
     logic [31:0]  isr_pre, dsr_pre;
     tlb_payload_t itlb_rd0_pre, itlb_rd1_pre;
     tlb_payload_t dtlb_rd0_pre, dtlb_rd1_pre;
 
-    // Reset-free SR & TLB MLAB payload writes (post-reset SR zero sweep + 1-cycle deferred writes)
-    wire        sr_mlab_we  = sr_clr_busy | sr_pend_we;
-    wire  [3:0] sr_mlab_idx = sr_pend_we ? sr_pend_idx : sr_clr_idx;
-    wire [31:0] sr_mlab_wd  = sr_pend_we ? sr_pend_wd  : 32'd0;
-
     generate
         if (FAST_DMMU_BYPASS) begin : g_full_byp
-            (* ramstyle = "MLAB, no_rw_check" *) logic [31:0] sr_rd_ram [0:15];
-`ifdef VERILATOR
-            initial begin
-                for (int i = 0; i < 16; i++)
-                    sr_rd_ram[i] = 32'd0;
-            end
-`endif
-            always_ff @(posedge clk) begin
-                if (sr_mlab_we)
-                    sr_rd_ram[sr_mlab_idx] <= sr_mlab_wd;
-            end
-            assign sr_rdata = (sr_pend_we && (sr_pend_idx == sr_idx)) ? sr_pend_wd : sr_rd_ram[sr_idx];
-
-            wire        sr_byp_v     = sr_we || sr_pend_we;
-            wire  [3:0] sr_byp_idx   = sr_we ? sr_idx   : sr_pend_idx;
-            wire [31:0] sr_byp_wd    = sr_we ? sr_wdata : sr_pend_wd;
+            wire [31:0] sr_wdata_arch = {sr_wdata[31:28], 4'b0000, sr_wdata[23:0]};
+            assign sr_rdata = sr_expand(sr_ff[sr_idx]);
 
             wire        itlb_byp_v0  = (tlbli_req && !srr1_way) || (itlb_pend_we && !itlb_pend_way);
             wire        itlb_byp_v1  = (tlbli_req &&  srr1_way) || (itlb_pend_we &&  itlb_pend_way);
@@ -331,58 +303,34 @@ module ppc603e_mmu
             wire  [4:0] dtlb_byp_set = tlbld_req ? tlb_wset  : dtlb_pend_set;
             wire [61:0] dtlb_byp_pay = tlbld_req ? dtlb_wpay : dtlb_pend_pay;
 
-            assign isr_pre      = (sr_byp_v && (pre_isr_idx == sr_byp_idx)) ? sr_byp_wd : sr_if_ram[pre_isr_idx];
+            assign isr_pre      = (sr_we && (pre_isr_idx == sr_idx)) ? sr_wdata_arch : sr_expand(sr_ff[pre_isr_idx]);
             assign itlb_rd0_pre = (itlb_byp_v0 && (pre_iset_idx == itlb_byp_set)) ? itlb_byp_pay : itlb_m0[pre_iset_idx];
             assign itlb_rd1_pre = (itlb_byp_v1 && (pre_iset_idx == itlb_byp_set)) ? itlb_byp_pay : itlb_m1[pre_iset_idx];
 
             wire [61:0] dtlb_m0_q_byp = {dtlb_m0_s2[pre_dset_idx], dtlb_m0_s1[pre_dset_idx], dtlb_m0_s0[pre_dset_idx]};
             wire [61:0] dtlb_m1_q_byp = {dtlb_m1_s2[pre_dset_idx], dtlb_m1_s1[pre_dset_idx], dtlb_m1_s0[pre_dset_idx]};
-            assign dsr_pre      = (sr_byp_v && (pre_dsr_idx == sr_byp_idx)) ? sr_byp_wd : sr_da_ram[pre_dsr_idx];
+            assign dsr_pre      = (sr_we && (pre_dsr_idx == sr_idx)) ? sr_wdata_arch : sr_expand(sr_ff[pre_dsr_idx]);
             assign dtlb_rd0_pre = (dtlb_byp_v0 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m0_q_byp;
             assign dtlb_rd1_pre = (dtlb_byp_v1 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m1_q_byp;
             wire _unused_sr_cs  = &{1'b0, sr_rd_pre_idx, data_pre_base_en, data_pre_vipt_allow, data_pre_vipt_done,
                                     data_pre_sr_idx_c1, data_pre_sr_use_c1, data_pre_set0_s, data_pre_set1_s};
         end else begin : g_core_byp
-            // M10K mfsr/mfsrin readback RAM + split 16-bit dual carry-select SR MLABs (c0 & c1 read directly from unmuxed adders;
-            // mtsr/mtsrin trigger mem_ctx_resteer flushing EX..M1 for 4+ cycles so no RDW bypass is needed)
-            (* ramstyle = "M10K" *)              logic [31:0] sr_rd_m10k      [0:15];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] sr_da_ram_hi    [0:15];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] sr_da_ram_c1_lo [0:15];
-            (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] sr_da_ram_c1_hi [0:15];
-            logic [31:0] sr_rd_m10k_q;
-            wire         _unused_sr_idx_c = &{1'b0, sr_idx};
-            initial begin
-                for (int i = 0; i < 16; i++) begin
-                    sr_rd_m10k[i]      = 32'd0;
-                    sr_da_ram_hi[i]    = 16'd0;
-                    sr_da_ram_c1_lo[i] = 16'd0;
-                    sr_da_ram_c1_hi[i] = 16'd0;
-                end
-            end
+            // Registered mfsr/mfsrin index + dual carry-select SR FF muxes in parallel with 28-bit AGU carry chain
+            logic [3:0] sr_rd_idx_r;
             always_ff @(posedge clk) begin
-                if (sr_mlab_we) begin
-                    sr_rd_m10k[sr_mlab_idx]      <= sr_mlab_wd;
-                    sr_da_ram_hi[sr_mlab_idx]    <= sr_mlab_wd[31:16];
-                    sr_da_ram_c1_lo[sr_mlab_idx] <= sr_mlab_wd[15:0];
-                    sr_da_ram_c1_hi[sr_mlab_idx] <= sr_mlab_wd[31:16];
-                end
-                sr_rd_m10k_q <= sr_rd_m10k[sr_rd_pre_idx];
+                sr_rd_idx_r <= sr_rd_pre_idx;
             end
-            assign sr_rdata = sr_rd_m10k_q;
+            assign sr_rdata = sr_expand(sr_ff[sr_rd_idx_r]);
 
-            // 1-LUT sr_pend bypass on isr_pre prevents MLAB MEMORYREGOUT packing on if_isr_r
-            assign isr_pre      = (sr_pend_we && (pre_isr_idx == sr_pend_idx)) ? sr_pend_wd : sr_if_ram[pre_isr_idx];
+            assign isr_pre      = sr_expand(sr_ff[pre_isr_idx]);
             assign itlb_rd0_pre = (itlb_pend_we && !itlb_pend_way && (pre_iset_idx == itlb_pend_set)) ? itlb_pend_pay : itlb_m0[pre_iset_idx];
             assign itlb_rd1_pre = (itlb_pend_we &&  itlb_pend_way && (pre_iset_idx == itlb_pend_set)) ? itlb_pend_pay : itlb_m1[pre_iset_idx];
 
-            // Split 16-bit dual carry-select SR MLAB halves with 1-LUT3 carry-select mux into da_dsr_r|d
-            wire [31:0] sr_da_q0_full = sr_da_ram[pre_dsr_mlab_idx];
-            wire        _unused_q0_hi = &{1'b0, sr_da_q0_full[31:16]};
-            wire [31:0] sr_da_q0 = {sr_da_ram_hi[data_pre_set[3:0]],    sr_da_q0_full[15:0]};
-            wire [31:0] sr_da_q1 = {sr_da_ram_c1_hi[data_pre_set1[3:0]], sr_da_ram_c1_lo[data_pre_sr_idx_c1] ^ {15'd0, 1'b0 & _unused_q0_hi}};
+            wire [31:0] sr_c0_val = sr_expand(sr_ff[data_pre_sr_idx]);
+            wire [31:0] sr_c1_val = sr_expand(sr_ff[data_pre_sr_idx_c1]);
             genvar gsb;
             for (gsb = 0; gsb < 32; gsb++) begin : g_dsr_cs_mux
-                (* keep = 1 *) wire dsr_b = data_pre_sr_use_c1[gsb >> 3] ? sr_da_q1[gsb] : sr_da_q0[gsb];
+                (* keep = 1 *) wire dsr_b = data_pre_sr_use_c1[gsb >> 3] ? sr_c1_val[gsb] : sr_c0_val[gsb];
                 assign dsr_pre[gsb] = dsr_b;
             end
             assign dtlb_rd0_pre = {
@@ -401,10 +349,6 @@ module ppc603e_mmu
     wire pre_ikey = msr_pr ? isr_pre[29] : isr_pre[30];
 
     always_ff @(posedge clk) begin
-        if (sr_mlab_we) begin
-            sr_if_ram[sr_mlab_idx] <= sr_mlab_wd;
-            sr_da_ram[sr_mlab_idx] <= sr_mlab_wd;
-        end
         if (itlb_pend_we && !itlb_pend_way) itlb_m0[itlb_pend_set] <= itlb_pend_pay;
         if (itlb_pend_we &&  itlb_pend_way) itlb_m1[itlb_pend_set] <= itlb_pend_pay;
         if (dtlb_pend_we && !dtlb_pend_way) begin
@@ -1094,10 +1038,10 @@ module ppc603e_mmu
 
     wire _unused_ok = &{
         1'b0, sdr1[15:9], rpa_in[11:8], rpa_in[2], icmp_in[6], dcmp_in[6],
-        tlb_op_ea[31:22], tlb_op_ea[11:0], ifetch_pre_ea[11:0],
+        sr_wdata[27:24], tlb_op_ea[31:22], tlb_op_ea[11:0], ifetch_pre_ea[11:0],
         ifetch_pre_btb_ea, ifetch_pre_use_btb, data_ea, data_pre_sr_idx, data_pre_set, data_pre_set1,
         data_pre_set0_s[19:15], data_pre_set1_s[19:15],
-        pre_dsr_idx, pre_dsr_mlab_idx, pre_dset_mlab0_idx, pre_dset_mlab1_idx, dpre_en_ctrl, dpre_en_bm, dpre_en_dv,
+        pre_dsr_idx, dpre_en_ctrl, dpre_en_bm, dpre_en_dv,
         da_v0_eff, da_v1_eff,
         isr_pre[28:0],
         (FAST_DMMU_BYPASS ? {da_fast_rpn_lo_r[0], da_fast_rpn_lo_r[1], da_fast_rpn_lo_r[2], da_fast_rpn_lo_r[3]} : {18'd0, if_isr_r[30:29]}),
@@ -1173,10 +1117,6 @@ module ppc603e_mmu
         da_dc_rpn_b0r_r[4:0] <= next_da_dc_rpn_b0r_lo;
         for (int i = 0; i < 4; i++)
             da_fast_rpn_lo_r[i] <= next_da_fast_rpn_lo_w[i];
-        if (sr_we) begin
-            sr_pend_idx <= sr_idx;
-            sr_pend_wd  <= sr_wdata;
-        end
         if (tlbli_req) begin
             itlb_pend_way <= srr1_way;
             itlb_pend_set <= tlb_wset;
@@ -1189,8 +1129,10 @@ module ppc603e_mmu
         end
 
         if (ifetch_pre_en) begin
-            if_set_r           <= pre_iset_idx;
-            if_isr_r           <= isr_pre;
+            if_set_r <= pre_iset_idx;
+            if_isr_r <= isr_pre;
+        end
+        if (ifetch_pre_en && !itlb_pend_we) begin
             if_itlb_rd0_r.vsid <= itlb_rd0_pre.vsid;
             if_itlb_rd0_r.rpn  <= itlb_rd0_pre.rpn;
             if_itlb_rd0_r.wimg <= itlb_rd0_pre.wimg;
@@ -1213,6 +1155,8 @@ module ppc603e_mmu
         if (dpre_en_rpn0) begin
             da_dc_rpn_b0r_r[19:5] <= d_b0r_cand_w[19:5];
             da_dc_rpn_real_r      <= FAST_DMMU_BYPASS ? data_pre_ea[31:12] : 20'd0;
+        end
+        if (dpre_en_pghi) begin
             da_pghi0_c_r          <= pghi0_eq_w;
             da_pghi1_c_r          <= pghi1_eq_w;
         end
@@ -1269,12 +1213,11 @@ module ppc603e_mmu
         next_if_lru = ifetch_pre_en ? if_lru_pre : if_lru_hold;
     end
 
-    // Resettable valid / LRU control registers
+    // Resettable SR, valid, and LRU registers
     always_ff @(posedge clk) begin
         if (rst) begin
-            sr_clr_busy  <= 1'b1;
-            sr_clr_idx   <= 4'd0;
-            sr_pend_we   <= 1'b0;
+            for (int i = 0; i < 16; i++)
+                sr_ff[i] <= 28'd0;
             itlb_v0      <= 32'd0;
             itlb_v1      <= 32'd0;
             dtlb_v0      <= 32'd0;
@@ -1287,20 +1230,14 @@ module ppc603e_mmu
             if_v1_r      <= 1'b0;
             if_lru_r     <= 1'b0;
         end else begin
-            sr_pend_we   <= sr_we;
+            if (sr_we)
+                sr_ff[sr_idx] <= {sr_wdata[31:28], sr_wdata[23:0]};
             itlb_pend_we <= tlbli_req;
             dtlb_pend_we <= tlbld_req;
 
             if_v0_r  <= next_if_v0;
             if_v1_r  <= next_if_v1;
             if_lru_r <= next_if_lru;
-
-            if (sr_clr_busy && !sr_pend_we) begin
-                if (sr_clr_idx == 4'd15)
-                    sr_clr_busy <= 1'b0;
-                else
-                    sr_clr_idx <= sr_clr_idx + 4'd1;
-            end
 
             if (ifetch_commit) begin
                 itlb_lru[ifetch_commit_set] <= ~ifetch_commit_way;

@@ -168,11 +168,8 @@ module ppc603e_core
     logic  [5:0] m1_btb_waddr_r;
     logic [59:0] m1_btb_wdata_r;
 
-    // 4-entry Return Address Stack in async-read MLAB (1-cycle deferred write + 1-entry RDW bypass)
-    (* ramstyle = "MLAB, no_rw_check" *) logic [29:0] ras_stack [0:3];
-    logic        ras_pend_we_r;
-    logic  [1:0] ras_pend_wa_r;
-    logic [29:0] ras_pend_wd_r;
+    // 4-entry Return Address Stack in deterministic flip-flops
+    logic [29:0] ras_stack [0:3];
     logic  [1:0] ras_tos;
 
     // 32 x 32-bit M10K SPR file for SPRG0..3, EAR, HID2, DABR & mfspr readback of IBAT/DBAT/SDR1/RPA/HID0/IABR
@@ -538,7 +535,6 @@ module ppc603e_core
             spr_m10k[i]    = 32'd0;
         end
         for (int i = 0; i < 4; i++) begin
-            ras_stack[i]      = 30'd0;
             exc_spr_a_m10k[i] = 32'd0;
             exc_spr_b_m10k[i] = 32'd0;
             exc_hash_m10k[i]  = 64'd0;
@@ -1308,6 +1304,7 @@ module ppc603e_core
     logic        ifetch_commit_way, data_commit_way;
     logic        icfi_pulse, dcfi_pulse;
     logic        icfi_pulse_r, dcfi_pulse_r;
+    logic        itlb_mlab_busy_r;
     logic        if_fast_ci, if_tlb0_ci, if_tlb1_ci;
 
     wire [31:0] spr_m10k_out = !m2_spr_valid_r ? 32'd0 :
@@ -1709,7 +1706,7 @@ module ppc603e_core
                       !m1_valid && !mem_valid && !wb_valid &&
                       !ic_inflight_r && !dc_inflight_r && !m2_lfs_stage_r && !m2_fast_ld_staged_r &&
                       !trace_exc_pend_r && !icfi_pulse_r && !dcfi_pulse_r &&
-                      !ic_inv_v_local_r && !pend_icbi_valid;
+                      !ic_inv_v_local_r && !pend_icbi_valid && !itlb_mlab_busy_r;
     (* preserve, dont_merge *) logic pause_req_loc_r;
     (* dont_merge *) logic pause_ack_r;
     assign pause_ack = core_rst || pause_ack_r;
@@ -1793,8 +1790,7 @@ module ppc603e_core
     wire  [1:0] if1_btb_bht             = m1_br_redir_r ? btb_q_redir[1:0] : btb_q_if1[1:0];
     wire        if1_btb_is_call         = m1_br_redir_r ? btb_q_redir[3]   : btb_q_if1[3];
     (* keep = 1 *) wire if1_btb_is_ret  = m1_br_redir_r ? btb_q_redir[2]   : btb_q_if1[2];
-    wire [29:0] ras_stack_rd            = (ras_pend_we_r && (ras_pend_wa_r == eff_ras_tos)) ? ras_pend_wd_r
-                                                                                            : ras_stack[eff_ras_tos];
+    wire [29:0] ras_stack_rd            = ras_stack[eff_ras_tos];
     wire [29:0] if1_ras_top             = (if2_ras_push_pend_r && !m1_br_redir_r) ? (if2_pc[31:2] + 30'd1)
                                                                                   : ras_stack_rd;
     wire [31:0] if1_pred_targ;
@@ -1852,7 +1848,8 @@ module ppc603e_core
 
     // Flow-control credit rule: IF1 only launches into IF2 when ifq_cnt + if2_valid <= 2, guaranteeing IF2 never stalls on ifq
     wire        if1_has_slot         = (ifq_cnt < 2'd2) || ((ifq_cnt == 2'd2) && !if2_valid);
-    wire        if1_step_no_exc      = if1_has_slot && !pause_req_loc_r && !ic_discard_r && !pend_icbi_valid;
+    wire        if1_step_no_exc      = if1_has_slot && !pause_req_loc_r && !ic_discard_r &&
+                                       !pend_icbi_valid && !itlb_mlab_busy_r;
     wire        if1_can_step_base    = if1_step_no_exc && !halt_fetch_on_exc;
     (* keep = 1 *) wire if1_adv_if_icv     = !m1_br_redir_r && if1_can_step_base;
     (* keep = 1 *) wire if1_adv_if_icnv    = !m1_br_redir_r && if1_can_step_base &&
@@ -1921,7 +1918,7 @@ module ppc603e_core
     logic [5:0] btb_rd_idx;
     logic [5:0] btb_redir_rd_idx;
 
-    // Reset-free synchronous M10K BTB read/write & deferred MLAB RAS stack writes
+    // Reset-free synchronous M10K BTB read/write & deterministic FF RAS stack writes
     wire        ras_push_now = (m1_br_redir_r && m1_ras_push_r) || (!m1_br_redir_r && if2_ras_push_pend_r);
     wire  [1:0] ras_push_wa  = (m1_br_redir_r && m1_ras_push_r) ? m1_ras_recover_tos : (if2_ras_tos_r + 2'd1);
     wire [29:0] ras_push_wd  = (m1_br_redir_r && m1_ras_push_r) ? m1_lr_val[31:2]    : (if2_pc[31:2] + 30'd1);
@@ -1932,12 +1929,13 @@ module ppc603e_core
         end
         btb_q_if1   <= btb_m10k_if1[btb_rd_idx];
         btb_q_redir <= btb_m10k_redir[btb_redir_rd_idx];
-        if (ras_pend_we_r)
-            ras_stack[ras_pend_wa_r] <= ras_pend_wd_r;
-        ras_pend_we_r <= !core_rst && ras_push_now;
-        if (ras_push_now) begin
-            ras_pend_wa_r <= ras_push_wa;
-            ras_pend_wd_r <= ras_push_wd;
+    end
+    always_ff @(posedge clk) begin
+        if (core_rst) begin
+            for (int i = 0; i < 4; i++)
+                ras_stack[i] <= 30'd0;
+        end else if (ras_push_now) begin
+            ras_stack[ras_push_wa] <= ras_push_wd;
         end
     end
 
@@ -4992,6 +4990,7 @@ module ppc603e_core
             eff_ext_posted_empty_r <= 1'b1;
             icfi_pulse_r           <= 1'b0;
             dcfi_pulse_r           <= 1'b0;
+            itlb_mlab_busy_r       <= 1'b0;
         end else begin
             ext_irq_r          <= ext_irq;
             smi_irq_r          <= smi_irq;
@@ -4999,6 +4998,7 @@ module ppc603e_core
             trace_exc_pend_r   <= 1'b0;
             icfi_pulse_r       <= icfi_pulse;
             dcfi_pulse_r       <= dcfi_pulse;
+            itlb_mlab_busy_r   <= tlbli_req;
             sync_barrier_req_r <= mem_valid_lsu && mem_needs_ext_drain && !mem_take_async_irq && dc_sb_empty && !eff_ext_posted_empty;
             pause_ack_r        <= pause_req && pause_req_loc_r && pipe_empty && dc_sb_empty && (eff_arb == ARB_NONE);
 
