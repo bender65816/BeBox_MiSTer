@@ -1404,15 +1404,13 @@ module ppc603e_dcache #(
             wire _unused_m1_dsel4 = &{1'b0, m1_way_fast_ld,
                                       m1_way_tlb_ld[0], m1_way_tlb_ld[1], m1_way_tlb_ld[2], m1_way_tlb_ld[3]};
             for (gmb = 0; gmb < 4; gmb++) begin : g_m1_b4
-                (* keep = 1 *) wire [7:0] ld01_b = m1_way_dsel[1][gmb]
-                    ? m1_way_ld32[1][gmb*8 +: 8]
-                    : m1_way_ld32[0][gmb*8 +: 8];
-                (* keep = 1 *) wire [7:0] ld23_b = m1_way3_sel[gmb]
-                    ? m1_way_ld32[3][gmb*8 +: 8]
-                    : m1_way_ld32[2][gmb*8 +: 8];
-                (* keep = 1 *) wire [7:0] fast_b = m1_use_alt_gpr_wd
+                (* keep = 1 *) wire [7:0] ld01_b = m1_use_alt_gpr_wd
                     ? m1_alt_gpr_wd[gmb*8 +: 8]
-                    : ((m1_way_dsel[3][gmb] | m1_way_dsel[2][gmb]) ? ld23_b : ld01_b);
+                    : (m1_way_dsel[1][gmb] ? m1_way_ld32[1][gmb*8 +: 8] : m1_way_ld32[0][gmb*8 +: 8]);
+                (* keep = 1 *) wire [7:0] ld23_b = m1_use_alt_gpr_wd
+                    ? m1_alt_gpr_wd[gmb*8 +: 8]
+                    : (m1_way3_sel[gmb] ? m1_way_ld32[3][gmb*8 +: 8] : m1_way_ld32[2][gmb*8 +: 8]);
+                (* keep = 1 *) wire [7:0] fast_b = (m1_way_dsel[3][gmb] | m1_way_dsel[2][gmb]) ? ld23_b : ld01_b;
                 assign m1_fast_ld32[gmb*8 +: 8] = fast_b ^ {7'd0, 1'b0 & _unused_m1_dsel4};
             end
             for (gmb = 0; gmb < 4; gmb++) begin : g_m2_vipt_q

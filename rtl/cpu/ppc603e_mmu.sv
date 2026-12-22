@@ -231,8 +231,10 @@ module ppc603e_mmu
         rpa_in[1:0]
     };
 
-    // Stage A -> Stage B registered state
-    (* preserve, dont_merge *) logic [31:0] if_isr_r;
+    // Stage A -> Stage B registered state (per-way VSID replicas untether Way-0/Way-1 TLB comparators)
+    (* dont_merge *) logic [23:0] if_vsid_w0_r;
+    (* dont_merge *) logic [23:0] if_vsid_w1_r;
+    logic [27:0] if_isr_arch_r;
     logic  [4:0] if_set_r;
     (* preserve, dont_merge *) itlb_stg_t   if_itlb_rd0_r, if_itlb_rd1_r;
     logic        if_pghi_m0_r, if_pghi_m1_r;
@@ -245,7 +247,9 @@ module ppc603e_mmu
     logic [10:0]  da_bat_rpn_hi_r [4];
     (* preserve, dont_merge *) logic [1:0] da_bat_ea43_r [4];
     (* dont_merge *) logic [4:0] da_fast_rpn_lo_r [4];
-    (* preserve, dont_merge *) logic [31:0] da_dsr_r;
+    (* dont_merge *) logic [23:0] da_vsid_w0_r;
+    (* dont_merge *) logic [23:0] da_vsid_w1_r;
+    logic [27:0]  da_dsr_arch_r;
     logic  [4:0]  da_set_r;
     (* preserve, dont_merge *) dtlb_stg_t   da_dtlb_rd0_r, da_dtlb_rd1_r;
     (* preserve, dont_merge *) logic  [5:0] da_pghi0_c_r, da_pghi1_c_r;
@@ -263,6 +267,7 @@ module ppc603e_mmu
 
     // Localized Stage-A pre-enable replicas (direct LUTs avoid extra dmmu_pre_en buffer hop; DTLB reads gated during MLAB write)
     (* keep = 1 *) wire dpre_en_dsr_lo   = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
+    (* keep = 1 *) wire dpre_en_dsr_w1   = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
     (* keep = 1 *) wire dpre_en_dsr_hi   = FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done));
     (* keep = 1 *) wire dpre_en_dtlb0_lo = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
     (* keep = 1 *) wire dpre_en_dtlb0_hi = !dtlb_pend_we && (FAST_DMMU_BYPASS ? data_pre_en : (data_pre_base_en || (data_pre_vipt_allow && data_pre_vipt_done)));
@@ -502,7 +507,7 @@ module ppc603e_mmu
             assign if_use_real         = !msr_ir;
             assign if_use_fast         = !msr_ir || if_bat_hit;
             assign if_use_tlb          = msr_ir && !if_bat_hit;
-            assign ikey                = msr_pr ? if_isr_r[29] : if_isr_r[30];
+            assign ikey                = msr_pr ? if_isr_arch_r[25] : if_isr_arch_r[26];
             assign ifetch_bat_m        = {ifetch_bat_m3_w, ifetch_bat_m2_w, ifetch_bat_m1_w, ifetch_bat_m0_w};
             assign ifetch_rpn_real     = if_ea_hi_r;
             assign ifetch_rpn_bat0     = if_bat_rpn_i[0];
@@ -824,8 +829,8 @@ module ppc603e_mmu
         end
     endgenerate
 
-    wire [23:0] ivsid   = if_isr_r[23:0];
-    wire        inoexec = if_isr_r[28] || if_isr_r[31]; // N=1 or T=1 direct-store forbids fetch
+    wire [23:0] ivsid   = if_isr_arch_r[23:0];
+    wire        inoexec = if_isr_arch_r[24] || if_isr_arch_r[27]; // N=1 or T=1 direct-store forbids fetch
     wire [18:0] ihash   = ivsid[18:0] ^ {3'b000, ifetch_ea[27:12]};
 
     assign ifetch_hash1 = { sdr1[31:25], (sdr1[24:16] & ~sdr1[8:0]) | (ihash[18:10] & sdr1[8:0]), ihash[9:0], 6'b000000 };
@@ -836,26 +841,26 @@ module ppc603e_mmu
     (* keep = 1 *) wire if_snp_lo        = (if_set_r[2:0] == snoop_tlbie_set[2:0]);
     (* keep = 1 *) wire if_snoop_inv_now = if_snoop_inv_prev || (snoop_tlbie_req && if_snp_lo && (if_set_r[4:3] == snoop_tlbie_set[4:3]));
 
-    (* keep = 1 *) wire eq_i0_0 = (if_itlb_rd0_r.vsid[2:0]   == ivsid[2:0]);
-    (* keep = 1 *) wire eq_i0_1 = (if_itlb_rd0_r.vsid[5:3]   == ivsid[5:3]);
-    (* keep = 1 *) wire eq_i0_2 = (if_itlb_rd0_r.vsid[8:6]   == ivsid[8:6]);
-    (* keep = 1 *) wire eq_i0_3 = (if_itlb_rd0_r.vsid[11:9]  == ivsid[11:9]);
-    (* keep = 1 *) wire eq_i0_4 = (if_itlb_rd0_r.vsid[14:12] == ivsid[14:12]);
-    (* keep = 1 *) wire eq_i0_5 = (if_itlb_rd0_r.vsid[17:15] == ivsid[17:15]);
-    (* keep = 1 *) wire eq_i0_6 = (if_itlb_rd0_r.vsid[20:18] == ivsid[20:18]);
-    (* keep = 1 *) wire eq_i0_7 = (if_itlb_rd0_r.vsid[23:21] == ivsid[23:21]);
+    (* keep = 1 *) wire eq_i0_0 = (if_itlb_rd0_r.vsid[2:0]   == if_vsid_w0_r[2:0]);
+    (* keep = 1 *) wire eq_i0_1 = (if_itlb_rd0_r.vsid[5:3]   == if_vsid_w0_r[5:3]);
+    (* keep = 1 *) wire eq_i0_2 = (if_itlb_rd0_r.vsid[8:6]   == if_vsid_w0_r[8:6]);
+    (* keep = 1 *) wire eq_i0_3 = (if_itlb_rd0_r.vsid[11:9]  == if_vsid_w0_r[11:9]);
+    (* keep = 1 *) wire eq_i0_4 = (if_itlb_rd0_r.vsid[14:12] == if_vsid_w0_r[14:12]);
+    (* keep = 1 *) wire eq_i0_5 = (if_itlb_rd0_r.vsid[17:15] == if_vsid_w0_r[17:15]);
+    (* keep = 1 *) wire eq_i0_6 = (if_itlb_rd0_r.vsid[20:18] == if_vsid_w0_r[20:18]);
+    (* keep = 1 *) wire eq_i0_7 = (if_itlb_rd0_r.vsid[23:21] == if_vsid_w0_r[23:21]);
     (* keep = 1 *) wire i_hit0_lo_w = if_v0_r      & eq_i0_0 & eq_i0_1 & eq_i0_2 & eq_i0_3;
     (* keep = 1 *) wire i_hit0_hi_w = if_pghi_m0_r & eq_i0_4 & eq_i0_5 & eq_i0_6 & eq_i0_7;
     wire raw_itlb_hit0 = i_hit0_lo_w & i_hit0_hi_w;
 
-    (* keep = 1 *) wire eq_i1_0 = (if_itlb_rd1_r.vsid[2:0]   == ivsid[2:0]);
-    (* keep = 1 *) wire eq_i1_1 = (if_itlb_rd1_r.vsid[5:3]   == ivsid[5:3]);
-    (* keep = 1 *) wire eq_i1_2 = (if_itlb_rd1_r.vsid[8:6]   == ivsid[8:6]);
-    (* keep = 1 *) wire eq_i1_3 = (if_itlb_rd1_r.vsid[11:9]  == ivsid[11:9]);
-    (* keep = 1 *) wire eq_i1_4 = (if_itlb_rd1_r.vsid[14:12] == ivsid[14:12]);
-    (* keep = 1 *) wire eq_i1_5 = (if_itlb_rd1_r.vsid[17:15] == ivsid[17:15]);
-    (* keep = 1 *) wire eq_i1_6 = (if_itlb_rd1_r.vsid[20:18] == ivsid[20:18]);
-    (* keep = 1 *) wire eq_i1_7 = (if_itlb_rd1_r.vsid[23:21] == ivsid[23:21]);
+    (* keep = 1 *) wire eq_i1_0 = (if_itlb_rd1_r.vsid[2:0]   == if_vsid_w1_r[2:0]);
+    (* keep = 1 *) wire eq_i1_1 = (if_itlb_rd1_r.vsid[5:3]   == if_vsid_w1_r[5:3]);
+    (* keep = 1 *) wire eq_i1_2 = (if_itlb_rd1_r.vsid[8:6]   == if_vsid_w1_r[8:6]);
+    (* keep = 1 *) wire eq_i1_3 = (if_itlb_rd1_r.vsid[11:9]  == if_vsid_w1_r[11:9]);
+    (* keep = 1 *) wire eq_i1_4 = (if_itlb_rd1_r.vsid[14:12] == if_vsid_w1_r[14:12]);
+    (* keep = 1 *) wire eq_i1_5 = (if_itlb_rd1_r.vsid[17:15] == if_vsid_w1_r[17:15]);
+    (* keep = 1 *) wire eq_i1_6 = (if_itlb_rd1_r.vsid[20:18] == if_vsid_w1_r[20:18]);
+    (* keep = 1 *) wire eq_i1_7 = (if_itlb_rd1_r.vsid[23:21] == if_vsid_w1_r[23:21]);
     (* keep = 1 *) wire i_hit1_lo_w = if_v1_r      & eq_i1_0 & eq_i1_1 & eq_i1_2 & eq_i1_3;
     (* keep = 1 *) wire i_hit1_hi_w = if_pghi_m1_r & eq_i1_4 & eq_i1_5 & eq_i1_6 & eq_i1_7;
     genvar gi;
@@ -929,39 +934,39 @@ module ppc603e_mmu
     end
 
     // Stage B: DBAT + DTLB hit / PA / fault evaluation in MEM1 on registered da_ea_r
-    wire [23:0] dvsid = da_dsr_r[23:0];
-    wire        dkey  = msr_pr ? da_dsr_r[29] : da_dsr_r[30];
+    wire [23:0] dvsid = da_dsr_arch_r[23:0];
+    wire        dkey  = msr_pr ? da_dsr_arch_r[25] : da_dsr_arch_r[26];
     wire [18:0] dhash = dvsid[18:0] ^ {3'b000, da_ea_r[27:12]};
 
     assign data_hash1            = { sdr1[31:25], (sdr1[24:16] & ~sdr1[8:0]) | (dhash[18:10] & sdr1[8:0]), dhash[9:0], 6'b000000 };
     assign data_hash2            = { sdr1[31:25], (sdr1[24:16] & ~sdr1[8:0]) | ((~dhash[18:10]) & sdr1[8:0]), ~dhash[9:0], 6'b000000 };
     assign data_dcmp             = { 1'b1, dvsid, 1'b0, da_ea_r[27:22] };
     assign data_key              = cfg_is_603e && dkey;
-    assign data_direct_store_dsi = da_use_tlb && da_dsr_r[31];
+    assign data_direct_store_dsi = da_use_tlb && da_dsr_arch_r[27];
 
     (* keep = 1 *) wire da_pghi_m0 = &da_pghi0_c_r;
     (* keep = 1 *) wire da_pghi_m1 = &da_pghi1_c_r;
 
-    (* keep = 1 *) wire eq_d0_0 = (da_dtlb_rd0_r.vsid[2:0]   == dvsid[2:0]);
-    (* keep = 1 *) wire eq_d0_1 = (da_dtlb_rd0_r.vsid[5:3]   == dvsid[5:3]);
-    (* keep = 1 *) wire eq_d0_2 = (da_dtlb_rd0_r.vsid[8:6]   == dvsid[8:6]);
-    (* keep = 1 *) wire eq_d0_3 = (da_dtlb_rd0_r.vsid[11:9]  == dvsid[11:9]);
-    (* keep = 1 *) wire eq_d0_4 = (da_dtlb_rd0_r.vsid[14:12] == dvsid[14:12]);
-    (* keep = 1 *) wire eq_d0_5 = (da_dtlb_rd0_r.vsid[17:15] == dvsid[17:15]);
-    (* keep = 1 *) wire eq_d0_6 = (da_dtlb_rd0_r.vsid[20:18] == dvsid[20:18]);
-    (* keep = 1 *) wire eq_d0_7 = (da_dtlb_rd0_r.vsid[23:21] == dvsid[23:21]);
+    (* keep = 1 *) wire eq_d0_0 = (da_dtlb_rd0_r.vsid[2:0]   == da_vsid_w0_r[2:0]);
+    (* keep = 1 *) wire eq_d0_1 = (da_dtlb_rd0_r.vsid[5:3]   == da_vsid_w0_r[5:3]);
+    (* keep = 1 *) wire eq_d0_2 = (da_dtlb_rd0_r.vsid[8:6]   == da_vsid_w0_r[8:6]);
+    (* keep = 1 *) wire eq_d0_3 = (da_dtlb_rd0_r.vsid[11:9]  == da_vsid_w0_r[11:9]);
+    (* keep = 1 *) wire eq_d0_4 = (da_dtlb_rd0_r.vsid[14:12] == da_vsid_w0_r[14:12]);
+    (* keep = 1 *) wire eq_d0_5 = (da_dtlb_rd0_r.vsid[17:15] == da_vsid_w0_r[17:15]);
+    (* keep = 1 *) wire eq_d0_6 = (da_dtlb_rd0_r.vsid[20:18] == da_vsid_w0_r[20:18]);
+    (* keep = 1 *) wire eq_d0_7 = (da_dtlb_rd0_r.vsid[23:21] == da_vsid_w0_r[23:21]);
     (* keep = 1 *) wire d_hit0_lo_w = da_v0_eff & eq_d0_0 & eq_d0_1 & eq_d0_2 & eq_d0_3;
     (* keep = 1 *) wire d_hit0_hi_w = da_pghi_m0 & eq_d0_4 & eq_d0_5 & eq_d0_6 & eq_d0_7;
     wire raw_dtlb_hit0 = d_hit0_lo_w & d_hit0_hi_w;
 
-    (* keep = 1 *) wire eq_d1_0 = (da_dtlb_rd1_r.vsid[2:0]   == dvsid[2:0]);
-    (* keep = 1 *) wire eq_d1_1 = (da_dtlb_rd1_r.vsid[5:3]   == dvsid[5:3]);
-    (* keep = 1 *) wire eq_d1_2 = (da_dtlb_rd1_r.vsid[8:6]   == dvsid[8:6]);
-    (* keep = 1 *) wire eq_d1_3 = (da_dtlb_rd1_r.vsid[11:9]  == dvsid[11:9]);
-    (* keep = 1 *) wire eq_d1_4 = (da_dtlb_rd1_r.vsid[14:12] == dvsid[14:12]);
-    (* keep = 1 *) wire eq_d1_5 = (da_dtlb_rd1_r.vsid[17:15] == dvsid[17:15]);
-    (* keep = 1 *) wire eq_d1_6 = (da_dtlb_rd1_r.vsid[20:18] == dvsid[20:18]);
-    (* keep = 1 *) wire eq_d1_7 = (da_dtlb_rd1_r.vsid[23:21] == dvsid[23:21]);
+    (* keep = 1 *) wire eq_d1_0 = (da_dtlb_rd1_r.vsid[2:0]   == da_vsid_w1_r[2:0]);
+    (* keep = 1 *) wire eq_d1_1 = (da_dtlb_rd1_r.vsid[5:3]   == da_vsid_w1_r[5:3]);
+    (* keep = 1 *) wire eq_d1_2 = (da_dtlb_rd1_r.vsid[8:6]   == da_vsid_w1_r[8:6]);
+    (* keep = 1 *) wire eq_d1_3 = (da_dtlb_rd1_r.vsid[11:9]  == da_vsid_w1_r[11:9]);
+    (* keep = 1 *) wire eq_d1_4 = (da_dtlb_rd1_r.vsid[14:12] == da_vsid_w1_r[14:12]);
+    (* keep = 1 *) wire eq_d1_5 = (da_dtlb_rd1_r.vsid[17:15] == da_vsid_w1_r[17:15]);
+    (* keep = 1 *) wire eq_d1_6 = (da_dtlb_rd1_r.vsid[20:18] == da_vsid_w1_r[20:18]);
+    (* keep = 1 *) wire eq_d1_7 = (da_dtlb_rd1_r.vsid[23:21] == da_vsid_w1_r[23:21]);
     (* keep = 1 *) wire d_hit1_lo_w = da_v1_eff & eq_d1_0 & eq_d1_1 & eq_d1_2 & eq_d1_3;
     (* keep = 1 *) wire d_hit1_hi_w = da_pghi_m1 & eq_d1_4 & eq_d1_5 & eq_d1_6 & eq_d1_7;
     genvar gd;
@@ -985,12 +990,12 @@ module ppc603e_mmu
     wire da_tlb_ok0      = (!data_wr || da_dtlb_rd0_r.c) && ppc_page_perm_ok(data_wr, dkey, da_dtlb_rd0_r.pp);
     wire da_tlb_ok1      = (!data_wr || da_dtlb_rd1_r.c) && ppc_page_perm_ok(data_wr, dkey, da_dtlb_rd1_r.pp);
     (* keep = 1 *) wire da_fast_ok_w = da_use_real || !data_req || (da_bat_hit && da_bat_perm_ok);
-    (* keep = 1 *) wire da_tlb0_ok_w = !da_bat_hit && !da_dsr_r[31] && !da_snoop_inv_now && da_tlb_ok0;
-    (* keep = 1 *) wire da_tlb1_ok_w = !da_bat_hit && !da_dsr_r[31] && !da_snoop_inv_now && da_tlb_ok1;
+    (* keep = 1 *) wire da_tlb0_ok_w = !da_bat_hit && !da_dsr_arch_r[27] && !da_snoop_inv_now && da_tlb_ok0;
+    (* keep = 1 *) wire da_tlb1_ok_w = !da_bat_hit && !da_dsr_arch_r[27] && !da_snoop_inv_now && da_tlb_ok1;
     (* keep = 1 *) wire data_ok_w    = da_fast_ok_w || (raw_dtlb_hit1 ? da_tlb1_ok_w : (raw_dtlb_hit0 && da_tlb0_ok_w));
     assign data_ok       = data_ok_w;
 
-    assign data_tlb_hit  = da_use_tlb && !da_dsr_r[31] && (dtlb_hit0 || dtlb_hit1);
+    assign data_tlb_hit  = da_use_tlb && !da_dsr_arch_r[27] && (dtlb_hit0 || dtlb_hit1);
     assign data_hit_way  = dtlb_hit_way;
 
     assign data_use_real = da_use_real;
@@ -1025,7 +1030,7 @@ module ppc603e_mmu
         end else if (da_bat_hit) begin
             if (!da_bat_perm_ok)
                 data_fault = MMU_DSI_PROT;
-        end else if (da_dsr_r[31]) begin
+        end else if (da_dsr_arch_r[27]) begin
             // Direct-store segment (SR[T]=1): no hardware interface on 603/603e -> DSI (MPC603EUM/AD Table 5-3)
             data_fault = MMU_DSI_PROT;
         end else if (dtlb_hit0 || dtlb_hit1) begin
@@ -1048,9 +1053,8 @@ module ppc603e_mmu
         data_pre_set0_s[19:15], data_pre_set1_s[19:15],
         pre_dsr_idx, dpre_en_ctrl, dpre_en_bm, dpre_en_dv,
         da_v0_eff, da_v1_eff,
-        isr_pre[28:0],
-        (FAST_DMMU_BYPASS ? {da_fast_rpn_lo_r[0], da_fast_rpn_lo_r[1], da_fast_rpn_lo_r[2], da_fast_rpn_lo_r[3]} : {18'd0, if_isr_r[30:29]}),
-        if_isr_r[27:24], da_dsr_r[28:24],
+        isr_pre[27:24], dsr_pre[27:24], da_dsr_arch_r[24],
+        (FAST_DMMU_BYPASS ? {da_fast_rpn_lo_r[0], da_fast_rpn_lo_r[1], da_fast_rpn_lo_r[2], da_fast_rpn_lo_r[3]} : {18'd0, if_isr_arch_r[26:25]}),
         ibatu[0][16:13], ibatu[1][16:13], ibatu[2][16:13], ibatu[3][16:13],
         ibatl[0][16:7],  ibatl[1][16:7],  ibatl[2][16:7],  ibatl[3][16:7],
         ibatl[0][2],     ibatl[1][2],     ibatl[2][2],     ibatl[3][2],
@@ -1134,8 +1138,10 @@ module ppc603e_mmu
         end
 
         if (ifetch_pre_en) begin
-            if_set_r <= pre_iset_idx;
-            if_isr_r <= isr_pre;
+            if_set_r      <= pre_iset_idx;
+            if_vsid_w0_r  <= isr_pre[23:0];
+            if_vsid_w1_r  <= isr_pre[23:0];
+            if_isr_arch_r <= {isr_pre[31:28], isr_pre[23:0]};
         end
         if (ifetch_pre_en && !itlb_pend_we) begin
             if_itlb_rd0_r.vsid <= itlb_rd0_pre.vsid;
@@ -1150,8 +1156,9 @@ module ppc603e_mmu
             if_tlb_ok1_r       <= !itlb_rd1_pre.wimg[0] && ppc_page_perm_ok(1'b0, pre_ikey, itlb_rd1_pre.pp);
         end
 
-        if (dpre_en_dsr_lo) da_dsr_r[15:0]  <= dsr_pre[15:0];
-        if (dpre_en_dsr_hi) da_dsr_r[31:16] <= dsr_pre[31:16];
+        if (dpre_en_dsr_lo) da_vsid_w0_r  <= dsr_pre[23:0];
+        if (dpre_en_dsr_w1) da_vsid_w1_r  <= dsr_pre[23:0];
+        if (dpre_en_dsr_hi) da_dsr_arch_r <= {dsr_pre[31:28], dsr_pre[23:0]};
         if (dpre_en_ea_b0)  da_ea_r[7:0]    <= data_pre_ea[7:0];
         if (dpre_en_ea_b1)  da_ea_r[15:8]   <= data_pre_ea[15:8];
         if (dpre_en_ea_b2)  da_ea_r[23:16]  <= data_pre_ea[23:16];
