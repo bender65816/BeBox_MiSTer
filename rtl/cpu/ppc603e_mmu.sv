@@ -46,6 +46,7 @@ module ppc603e_mmu
     // Segment Register access (mtsr, mtsrin, mfsr, mfsrin)
     input  logic        sr_we,
     input  logic  [3:0] sr_idx,
+    input  logic        sr_rd_active,
     input  logic  [3:0] sr_rd_pre_idx,
     input  logic [31:0] sr_wdata,
     output logic [31:0] sr_rdata,
@@ -86,6 +87,8 @@ module ppc603e_mmu
     input  logic  [3:0] data_pre_sr_idx,
     input  logic  [3:0] data_pre_sr_idx_c1,
     input  logic  [3:0] data_pre_sr_use_c1,
+    input  logic  [3:0] data_pre_sr_non_agu,
+    input  logic  [3:0] data_pre_sr_non_agu_idx,
     input  logic  [4:0] data_pre_set,
     input  logic  [4:0] data_pre_set1,
     input  logic [19:0] data_pre_set0_s,
@@ -312,15 +315,15 @@ module ppc603e_mmu
             assign dsr_pre      = (sr_we && (pre_dsr_idx == sr_idx)) ? sr_wdata_arch : sr_expand(sr_ff[pre_dsr_idx]);
             assign dtlb_rd0_pre = (dtlb_byp_v0 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m0_q_byp;
             assign dtlb_rd1_pre = (dtlb_byp_v1 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m1_q_byp;
-            wire _unused_sr_cs  = &{1'b0, sr_rd_pre_idx, data_pre_base_en, data_pre_vipt_allow, data_pre_vipt_done,
-                                    data_pre_sr_idx_c1, data_pre_sr_use_c1, data_pre_set0_s, data_pre_set1_s};
+            wire _unused_sr_cs  = &{1'b0, sr_rd_active, sr_rd_pre_idx, data_pre_base_en, data_pre_vipt_allow, data_pre_vipt_done,
+                                    data_pre_sr_idx_c1, data_pre_sr_use_c1, data_pre_sr_non_agu, data_pre_sr_non_agu_idx,
+                                    data_pre_set0_s, data_pre_set1_s};
         end else begin : g_core_byp
-            // Registered mfsr/mfsrin index + dual carry-select SR FF muxes in parallel with 28-bit AGU carry chain
-            logic [3:0] sr_rd_idx_r;
-            always_ff @(posedge clk) begin
-                sr_rd_idx_r <= sr_rd_pre_idx;
-            end
-            assign sr_rdata = sr_expand(sr_ff[sr_rd_idx_r]);
+            // Shared auxiliary 16:1 SR mux serves serialized MEM1 mfsr/mfsrin and Stage-A non-AGU overrides;
+            // pure AGU c0/c1 SR muxes run in parallel with the 28-bit AGU carry chain into 1 co-packed LUT5 on da_dsr_r|d
+            wire  [3:0] sr_aux_idx = sr_rd_active ? sr_rd_pre_idx : data_pre_sr_non_agu_idx;
+            wire [31:0] sr_aux_val = sr_expand(sr_ff[sr_aux_idx]);
+            assign sr_rdata = sr_aux_val;
 
             assign isr_pre      = sr_expand(sr_ff[pre_isr_idx]);
             assign itlb_rd0_pre = (itlb_pend_we && !itlb_pend_way && (pre_iset_idx == itlb_pend_set)) ? itlb_pend_pay : itlb_m0[pre_iset_idx];
@@ -330,7 +333,9 @@ module ppc603e_mmu
             wire [31:0] sr_c1_val = sr_expand(sr_ff[data_pre_sr_idx_c1]);
             genvar gsb;
             for (gsb = 0; gsb < 32; gsb++) begin : g_dsr_cs_mux
-                (* keep = 1 *) wire dsr_b = data_pre_sr_use_c1[gsb >> 3] ? sr_c1_val[gsb] : sr_c0_val[gsb];
+                (* keep = 1 *) wire dsr_b = data_pre_sr_non_agu[gsb >> 3]
+                    ? sr_aux_val[gsb]
+                    : (data_pre_sr_use_c1[gsb >> 3] ? sr_c1_val[gsb] : sr_c0_val[gsb]);
                 assign dsr_pre[gsb] = dsr_b;
             end
             assign dtlb_rd0_pre = {

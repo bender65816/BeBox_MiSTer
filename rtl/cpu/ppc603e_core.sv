@@ -1291,11 +1291,14 @@ module ppc603e_core
 
     logic        sr_we;
     logic  [3:0] sr_idx;
+    logic        sr_rd_active;
     logic  [3:0] sr_rd_pre_idx;
     logic        dpre_base_en;
     logic        dpre_vipt_allow;
     logic  [3:0] dmmu_pre_sr_idx_c1_w;
     logic  [3:0] dmmu_pre_sr_use_c1_w;
+    logic  [3:0] dmmu_pre_sr_non_agu_w;
+    logic  [3:0] dmmu_pre_sr_non_agu_idx_w;
     logic [31:0] sr_wdata, sr_rdata;
     logic        tlbld_req, tlbli_req, tlbie_req;
     logic [31:0] tlb_op_ea;
@@ -1331,11 +1334,12 @@ module ppc603e_core
         .ibatl                 (ibatl),
         .dbatu                 (dbatu),
         .dbatl                 (dbatl),
-        .sr_we                 (sr_we),
-        .sr_idx                (sr_idx),
-        .sr_rd_pre_idx         (sr_rd_pre_idx),
-        .sr_wdata              (sr_wdata),
-        .sr_rdata              (sr_rdata),
+        .sr_we                   (sr_we),
+        .sr_idx                  (sr_idx),
+        .sr_rd_active            (sr_rd_active),
+        .sr_rd_pre_idx           (sr_rd_pre_idx),
+        .sr_wdata                (sr_wdata),
+        .sr_rdata                (sr_rdata),
         .tlbld_req             (tlbld_req),
         .tlbli_req             (tlbli_req),
         .tlbie_req             (tlbie_req),
@@ -1364,9 +1368,11 @@ module ppc603e_core
         .data_pre_vipt_allow   (dpre_vipt_allow),
         .data_pre_vipt_done    (dc_fast_vipt_done),
         .data_pre_ea           (dmmu_pre_ea),
-        .data_pre_sr_idx       (dmmu_pre_sr_idx_w),
-        .data_pre_sr_idx_c1    (dmmu_pre_sr_idx_c1_w),
-        .data_pre_sr_use_c1    (dmmu_pre_sr_use_c1_w),
+        .data_pre_sr_idx         (dmmu_pre_sr_idx_w),
+        .data_pre_sr_idx_c1      (dmmu_pre_sr_idx_c1_w),
+        .data_pre_sr_use_c1      (dmmu_pre_sr_use_c1_w),
+        .data_pre_sr_non_agu     (dmmu_pre_sr_non_agu_w),
+        .data_pre_sr_non_agu_idx (dmmu_pre_sr_non_agu_idx_w),
         .data_pre_set          (dmmu_pre_set0_w),
         .data_pre_set1         (dmmu_pre_set1_w),
         .data_pre_set0_s       (dmmu_pre_set0_s_w),
@@ -3228,8 +3234,9 @@ module ppc603e_core
 
     wire [3:0] ex_sr_ridx_w = (ex_xo10 == 10'd242 || ex_xo10 == 10'd659) ? fwd_ex_rb[31:28] : ex_ra[3:0];
     assign sr_we         = m2_is_mtsr_r && !async_irq_ready;
-    assign sr_idx        = m2_is_mtsr_r ? m2_sr_idx_r : m1_sr_ridx_r;
-    assign sr_rd_pre_idx = stall_mem_m1_dp0 ? m1_sr_ridx_r : ex_sr_ridx_w;
+    assign sr_idx        = m2_sr_idx_r;
+    assign sr_rd_active  = m1_valid && m1_is_mfsr_r;
+    assign sr_rd_pre_idx = m1_sr_ridx_r;
     assign sr_wdata      = mem_rs_val;
 
     assign tlbld_req = m2_is_tlbld_r && !async_irq_ready;
@@ -3503,15 +3510,11 @@ module ppc603e_core
                                           (ex_br_cr_bit ? ex_btb_cand_cr1 : ex_btb_cand_cr0);
 
     // Unmuxed isolated DMMU adders (17b Way-0 DTLB, 17b Way-1 DTLB, 32b DBAT/EA, 28b+4b Carry-Select SR)
-    // Non-AGU override (B=0) muxes AFTER the adders, saving 100 pre-adder LUTs and 64 LUT6s!
-    wire        sr_use_split_ea  = mem_on_split_beat0 || m2_split_xlat_cyc;
-    wire  [3:0] sr_split_ea_hi4  = mem_on_split_beat0 ? mem_ea_split1[31:28] : m1_ea[31:28];
-    (* keep = 1 *) wire        sr_ra_m1_en     = !sr_use_split_ea && ex_dmmu_ra_m1_hi;
-    (* keep = 1 *) wire        sr_use_m2_or_sp = sr_use_split_ea  || ex_dmmu_ra_m2_hi;
-    (* keep = 1 *) wire [31:28] sr_m2_or_sp    = sr_use_split_ea  ? sr_split_ea_hi4   : mem_gpr_wd[31:28];
-    (* keep = 1 *) wire [31:28] ex_sr_ra_hi4   = sr_ra_m1_en      ? m1_gpr_wd[31:28]  : (sr_use_m2_or_sp ? sr_m2_or_sp : ex_sr_ra_wbs4);
-    (* keep = 1 *) wire [31:28] ex_sr_rb_hi4   = pre_ea_use_non_agu ? 4'd0 :
-        (ex_dmmu_rb_m1_hi ? m1_gpr_wd[31:28] : (ex_dmmu_rb_m2_hi ? mem_gpr_wd[31:28] : ex_sr_rb_wbs4));
+    // Non-AGU override (B=0) muxes AFTER the adders and 16:1 SR muxes, keeping ex_sr_ra/rb_hi4 purely on EX forwarding
+    (* keep = 1 *) wire [31:28] ex_sr_ra_hi4 = ex_dmmu_ra_m1_hi ? m1_gpr_wd[31:28]
+                                             : (ex_dmmu_ra_m2_hi ? mem_gpr_wd[31:28] : ex_sr_ra_wbs4);
+    (* keep = 1 *) wire [31:28] ex_sr_rb_hi4 = ex_dmmu_rb_m1_hi ? m1_gpr_wd[31:28]
+                                             : (ex_dmmu_rb_m2_hi ? mem_gpr_wd[31:28] : ex_sr_rb_wbs4);
     wire [16:0] dmmu_sum_set0 = ex_dtlb_ra17 + ex_dtlb_rb17;
     wire [16:0] dmmu_sum_set1 = ex_dtlb_ra17 + ex_dtlb_rb17;
     wire [31:0] dmmu_sum_ea   = ex_dmmu_ra32 + ex_dmmu_rb32_agu;
@@ -3525,8 +3528,9 @@ module ppc603e_core
     genvar gsr, gds;
     generate
         for (gsr = 0; gsr < 4; gsr++) begin : g_sr_use_c1
-            (* keep = 1 *) wire uc1_w = !pre_ea_use_non_agu && ex_sr_lo28[28];
-            assign dmmu_pre_sr_use_c1_w[gsr] = uc1_w;
+            (* keep = 1 *) wire nagu_w = ex_ea_use_override ||
+                (mem_valid && (mem_split_phase ? !m2_split_dmmu_rdy_r : m2_is_split_lsu_r));
+            assign dmmu_pre_sr_non_agu_w[gsr] = nagu_w;
         end
         for (gds = 0; gds < 4; gds++) begin : g_dtlb_set_slices
             (* keep = 1 *) wire [4:0] s0_w = pre_ea_use_non_agu ? pre_ea_non_agu[16:12] : dmmu_sum_set0[16:12];
@@ -3535,8 +3539,10 @@ module ppc603e_core
             assign dmmu_pre_set1_s_w[gds*5 +: 5] = s1_w;
         end
     endgenerate
-    assign dmmu_pre_sr_idx_w    = ex_sr_c0_lo;
-    assign dmmu_pre_sr_idx_c1_w = ex_sr_c1;
+    assign dmmu_pre_sr_use_c1_w      = {4{ex_sr_lo28[28]}};
+    assign dmmu_pre_sr_non_agu_idx_w = pre_ea_non_agu[31:28];
+    assign dmmu_pre_sr_idx_w         = ex_sr_c0_lo;
+    assign dmmu_pre_sr_idx_c1_w      = ex_sr_c1;
     assign dmmu_pre_set0_w      = {1'b0, ex_sr_c0_hi};
     assign dmmu_pre_set1_w      = {1'b0, ex_sr_c1_hi};
     assign dmmu_pre_ea          = pre_ea_use_non_agu ? pre_ea_non_agu        : {dmmu_sum_ea[31:12], ex_calc_ea[11:0]};
@@ -4520,7 +4526,9 @@ module ppc603e_core
             m1_insn              <= ex_insn;
             m1_rd                <= ex_rd;
             m1_sr_ridx_r         <= ex_sr_ridx_w;
-            m1_is_mfsr_r         <= (ex_xo10 == 10'd595 || ex_xo10 == 10'd659);
+            m1_is_mfsr_r         <= (ex_kind == UOP_SYS) && (ex_insn[31:26] == 6'd31) &&
+                                    (ex_xo10 == 10'd595 || ex_xo10 == 10'd659) &&
+                                    !ex_has_if_exc && !ex_exc_illegal && !ex_exc_priv && !ex_exc_no_fpu;
             m1_xo10              <= ex_xo10;
             m1_spr_num           <= ex_spr_num;
             m1_spr_rmap_r        <= ex_spr_rmap;
