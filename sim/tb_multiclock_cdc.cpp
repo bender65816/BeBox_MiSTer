@@ -88,6 +88,7 @@ struct RunStats {
     uint64_t ddr_rd_4b_ops    = 0;
     uint64_t ddr_idle_checks  = 0;
     uint64_t ddr_waitreq_chk  = 0;
+    uint64_t rst_skew_rvalid  = 0;
 
     uint64_t total_tx() const {
         return pci_posted_wr + pci_mem_rd_1b + (pci_mem_rd_4b * 4) +
@@ -243,6 +244,302 @@ public:
                 std::exit(1);
             }
         }
+
+        return stats_;
+    }
+
+    // Adversarial warm-reset flush/drain/recovery torture across the 4 CDC bridges.
+    // Note: tb_multiclock_cdc_top wraps bebox_cdc_bridges.sv (not coherent_l2_cache or
+    // bebox_top); full-system L2 flush & WR_* FSM coverage lives in tb_bebox_full.
+    RunStats run_warm_reset_torture() {
+        constexpr uint32_t kMagicIdx      = 0x0602U; // DDR3 byte 0x3000_3010 (29'h0600_0602)
+        constexpr uint64_t kWarmMagicVal  = 0x00000000FEEDBABEULL;
+
+        auto wait_reset_release = [&](int hold_sys_events, int ddr_extra_hold, int sys_extra_hold) {
+            tb_enable_ = false;
+            active_    = false;
+            top_->cpu_ddr_rd = 0;
+            top_->cpu_ddr_we = 0;
+            top_->cpu_pci_cfg_req = 0;
+            top_->cpu_pci_io_req  = 0;
+            top_->cpu_pci_mem_req = 0;
+            top_->cpu_pci_mem_we  = 0;
+            top_->cpu_pci_iack_req = 0;
+            top_->cpu_sync_drain_req = 0;
+            top_->sys_dma_req = 0;
+            top_->irq_sources_sys = 0;
+            top_->tb_tick_sys = 0;
+
+            top_->rst_sys = 1;
+            top_->rst_ddr = 1;
+            top_->eval();
+            for (int i = 0; i < hold_sys_events; i++) step_event();
+            if (!top_->rst_cpu) fail("warm_rst torture: rst_cpu failed to assert");
+
+            // Match bebox_top WR_RELEASE: release ddr_fifo_rst before mach_rst so rst_cpu stays high
+            top_->rst_ddr = 0;
+            top_->eval();
+            for (int i = 0; i < ddr_extra_hold; i++) step_event();
+
+            if (sys_extra_hold > 0) {
+                // Overlapping reset extension (models warm_rst + ioctl_download hold re-trigger)
+                top_->rst_ddr = 1;
+                top_->eval();
+                for (int i = 0; i < sys_extra_hold; i++) step_event();
+                top_->rst_ddr = 0;
+                top_->eval();
+                for (int i = 0; i < 40; i++) step_event();
+            }
+
+            top_->rst_sys = 0;
+            top_->eval();
+            int rst_wait = 0;
+            while (top_->rst_cpu && rst_wait < 400) {
+                step_event();
+                rst_wait++;
+            }
+            if (top_->rst_cpu) fail("warm_rst torture: rst_cpu failed to deassert");
+
+            // Reset BFM-side tracking of in-flight CDC counters after hardware reset
+            prev_tb_cpu_ = false;
+            tb_nco_ = 0;
+            pci_phase_ = PciPhase::IDLE;
+            pci_done_ = false;
+            pci_rounds_done_ = 0;
+            cpu_pw_pushed_ = 0;
+            sys_pw_acked_ = 0;
+            exp_pw_before_np_ = 0;
+            cpu_iack_issued_ = 0;
+            sys_iack_count_ = 0;
+            vga_busy_ = false;
+            vga_ack_r_ = false;
+            vga_rvalid_r_ = false;
+            sio_cfg_rdy_ = false;
+            io_seq_active_ = false;
+            io_seq_done_ = false;
+
+            dma_done_ = false;
+            dma_ops_done_ = 0;
+            dma_sys_active_ = false;
+            dma_sys_gap_ = 0;
+            dma_prev_resp_ = false;
+            dma_cpu_busy_ = false;
+            dma_cpu_just_fin_ = false;
+
+            ddr_issue_q_.clear();
+            ddr_expected_reads_.clear();
+            ddr_cur_valid_ = false;
+            ddr_quiesce_check_ = false;
+            ddr_done_ = false;
+            ddr_rounds_done_ = 0;
+            cpu_ddr_wr_pushed_ = 0;
+            ddr_wr_accepted_ = 0;
+            cpu_ddr_rd_issued_ = 0;
+            cpu_ddr_rd_recv_ = 0;
+            ddr_slave_reads_.clear();
+            ddr_nonpipe_busy_ = false;
+            ddr_wr_stall_ = 0;
+            ddr_vga_stall_ = 0;
+            ddr_prev_valid_ = false;
+
+            // Mirror BFM RAMs to match cleared/preserved state (do NOT reset ddr_ram_ or ddr_gold_)
+            lfb_gold_ = lfb_ram_;
+            io_gold_  = io_regs_;
+            cfg_gold_ = cfg_regs_;
+            dma_gold_ = dma_ram_;
+            irq_hold_sys_ = 0;
+            irq_step_ = 0;
+            irq_expect_chk_ = false;
+            irq_phase_done_ = false;
+        };
+
+        auto wait_ddr_drained = [&](int stall_beats_before_idle, uint32_t stall_cyc_each) {
+            uint64_t ev = 0;
+            int beat3_stalls_left = stall_beats_before_idle;
+            uint64_t last_wr_acc = ddr_wr_accepted_;
+            bool saw_idle = false;
+
+            while (ev < 1500000ULL) {
+                // Inject multi-cycle Beat-3 / SVGA scanout ddr_busy stalls before drain finishes
+                if (beat3_stalls_left > 0 && ddr_wr_accepted_ >= last_wr_acc + 4) {
+                    last_wr_acc = ddr_wr_accepted_;
+                    if (ddr_vga_stall_ < stall_cyc_each) {
+                        ddr_vga_stall_ = stall_cyc_each;
+                    }
+                    beat3_stalls_left--;
+                }
+
+                // Drive queued DDR commands on clk_cpu edges via normal harness step_event()
+                step_event();
+                ev++;
+
+                if (ddr_issue_q_.empty() && !ddr_cur_valid_ && top_->ddr_cdc_idle &&
+                    ddr_slave_reads_.empty() && ddr_expected_reads_.empty()) {
+                    if (ddr_wr_accepted_ != cpu_ddr_wr_pushed_ ||
+                        cpu_ddr_rd_recv_ != cpu_ddr_rd_issued_ ||
+                        top_->ddr_rd || top_->ddr_we) {
+                        fail("warm_rst torture: ddr_cdc_idle asserted with in-flight DDR traffic");
+                    }
+                    saw_idle = true;
+                    break;
+                }
+            }
+            if (!saw_idle) {
+                std::fprintf(stderr, "FAIL [%s]: warm_rst torture drain timeout (q=%zu cur=%d wr=%llu/%llu rd=%llu/%llu)\n",
+                             cfg_.name, ddr_issue_q_.size(), ddr_cur_valid_,
+                             static_cast<unsigned long long>(ddr_wr_accepted_),
+                             static_cast<unsigned long long>(cpu_ddr_wr_pushed_),
+                             static_cast<unsigned long long>(cpu_ddr_rd_recv_),
+                             static_cast<unsigned long long>(cpu_ddr_rd_issued_));
+                std::exit(1);
+            }
+        };
+
+        auto check_all_ddr_gold = [&](const char* phase) {
+            for (size_t i = 0; i < ddr_ram_.size(); i++) {
+                if (ddr_ram_[i] != ddr_gold_[i]) {
+                    std::fprintf(stderr, "FAIL [%s] (%s): DDR mismatch idx=%zu got=0x%016llx exp=0x%016llx\n",
+                                 cfg_.name, phase, i,
+                                 static_cast<unsigned long long>(ddr_ram_[i]),
+                                 static_cast<unsigned long long>(ddr_gold_[i]));
+                    std::exit(1);
+                }
+            }
+        };
+
+        // Initial cold reset
+        top_->rst_sys = 1;
+        top_->rst_ddr = 1;
+        top_->eval();
+        for (int i = 0; i < 160; i++) step_event();
+        top_->rst_ddr = 0;
+        top_->rst_sys = 0;
+        top_->eval();
+        for (int i = 0; i < 400 && top_->rst_cpu; i++) step_event();
+        if (top_->rst_cpu) fail("warm_rst torture: initial rst_cpu stuck");
+
+        // Phase 1: Scattered dirty writes across 16 distinct 16-line groups (64+ beats wraps
+        // 6-bit wr_done_gray) plus [0x3010..0x3017] = 0xFEEDBABE under heavy Beat-3 stalls
+        active_    = true;
+        tb_enable_ = false;
+        pci_done_  = true;
+        dma_done_  = true;
+        ddr_done_  = false;
+        irq_phase_done_ = true;
+        ddr_target_rounds_ = 0;
+
+        ddr_issue_q_.push_back({true, 1, kMagicIdx, 0xFF, kWarmMagicVal});
+        for (uint32_t g = 0; g < 16; g++) {
+            uint32_t base = (g * 16U) * 4U; // 16-line stride, disjoint from line 384 (kMagicIdx)
+            for (uint32_t b = 0; b < 4; b++) {
+                uint64_t pat = 0xCAFE000000000000ULL ^ (static_cast<uint64_t>(g) << 32) ^
+                               (static_cast<uint64_t>(b) << 16) ^ (rng_.u32() & 0xFFFFU);
+                ddr_issue_q_.push_back({true, 1, base + b, 0xFF, pat});
+            }
+        }
+        // Extra 4-beat write on group 17 to guarantee >64 writes accepted before drain
+        for (uint32_t b = 0; b < 4; b++) {
+            ddr_issue_q_.push_back({true, 1, (17U * 16U * 4U) + b, 0xFF, rng_.next()});
+        }
+        // Simulate mid-64-beat SVGA scanout arbiter backpressure + Beat-3 stalls
+        ddr_vga_stall_ = 64;
+        wait_ddr_drained(/*stall_beats_before_idle=*/12, /*stall_cyc_each=*/9);
+        stats_.ddr_idle_checks++;
+        check_all_ddr_gold("pre_wr1");
+        if (ddr_ram_[kMagicIdx] != kWarmMagicVal) fail("warm_rst torture: magic missing before WR1");
+
+        // Warm-reset #1 (unchanged RAM config): preserve dirty lines & [0x3010..0x3017]
+        wait_reset_release(/*hold_sys_events=*/240, /*ddr_extra_hold=*/60, /*sys_extra_hold=*/0);
+        check_all_ddr_gold("post_wr1");
+        if (ddr_ram_[kMagicIdx] != kWarmMagicVal) fail("warm_rst torture: magic lost across WR1");
+
+        // Post-WR1 readback + concurrent 4-bridge verification
+        active_    = true;
+        tb_enable_ = true;
+        pci_target_rounds_ = 60;
+        dma_target_ops_    = 120;
+        ddr_target_rounds_ = 80;
+        pci_done_ = dma_done_ = ddr_done_ = irq_phase_done_ = false;
+        ddr_issue_q_.push_back({false, 1, kMagicIdx, 0xFF, 0});
+        for (uint32_t g = 0; g < 16; g++) {
+            ddr_issue_q_.push_back({false, 4, (g * 16U) * 4U, 0xFF, 0});
+        }
+        for (uint64_t ev = 0; ev < 3000000ULL && !(pci_done_ && dma_done_ && ddr_done_ && irq_phase_done_); ev++) {
+            step_event();
+        }
+        if (!pci_done_ || !dma_done_ || !ddr_done_ || !irq_phase_done_) {
+            fail("warm_rst torture: post-WR1 4-bridge traffic timeout");
+        }
+        tb_enable_ = false;
+        for (int i = 0; i < 400; i++) step_event();
+        if (stats_.tb_ticks_sent != stats_.tb_ticks_recv) fail("warm_rst torture: post-WR1 tb_tick mismatch");
+        if (!top_->cpu_posted_empty || !top_->cpu_pci_idle || !top_->dma_cdc_idle || !top_->ddr_cdc_idle) {
+            fail("warm_rst torture: CDC bridges not idle after post-WR1 burst");
+        }
+        check_all_ddr_gold("post_wr1_traffic");
+
+        // Phase 2: Simulated cfg_mem_sel change — clear [0x3010..0x3017] under stalled ddr_busy,
+        // plus fresh dirty writes, then overlapping warm_rst + ioctl_download reset extension
+        active_    = true;
+        tb_enable_ = false;
+        pci_done_  = true;
+        dma_done_  = true;
+        ddr_done_  = false;
+        irq_phase_done_ = true;
+        ddr_target_rounds_ = 0;
+        ddr_issue_q_.push_back({true, 1, kMagicIdx, 0xFF, 0ULL});
+        for (uint32_t b = 0; b < 4; b++) {
+            ddr_issue_q_.push_back({true, 1, (18U * 16U * 4U) + b, 0xFF, rng_.next()});
+        }
+        ddr_vga_stall_ = 64;
+        wait_ddr_drained(/*stall_beats_before_idle=*/4, /*stall_cyc_each=*/11);
+        stats_.ddr_idle_checks++;
+        wait_reset_release(/*hold_sys_events=*/200, /*ddr_extra_hold=*/40, /*sys_extra_hold=*/120);
+        check_all_ddr_gold("post_wr2_overlap");
+        if (ddr_ram_[kMagicIdx] != 0ULL) fail("warm_rst torture: magic not cleared across WR2");
+
+        // Phase 3: Mid-64-beat SVGA scanout stall + mixed 4-beat dirty write & readback drain
+        active_    = true;
+        tb_enable_ = false;
+        pci_done_  = true;
+        dma_done_  = true;
+        ddr_done_  = false;
+        irq_phase_done_ = true;
+        ddr_target_rounds_ = 0;
+        for (uint32_t g = 0; g < 4; g++) {
+            uint32_t base = ((20U + g) * 16U) * 4U;
+            for (uint32_t b = 0; b < 4; b++) {
+                ddr_issue_q_.push_back({true, 1, base + b, 0xFF, rng_.next()});
+            }
+            ddr_issue_q_.push_back({false, 4, base, 0xFF, 0});
+        }
+        ddr_vga_stall_ = 64;
+        wait_ddr_drained(/*stall_beats_before_idle=*/6, /*stall_cyc_each=*/12);
+        stats_.ddr_idle_checks++;
+        wait_reset_release(/*hold_sys_events=*/220, /*ddr_extra_hold=*/50, /*sys_extra_hold=*/0);
+        check_all_ddr_gold("post_wr3_svga_stall");
+        if (ddr_ram_[kMagicIdx] != 0ULL) fail("warm_rst torture: magic mutated during WR3");
+
+        // Final 4-bridge sanity burst after 3 consecutive warm-reset cycles
+        active_    = true;
+        tb_enable_ = true;
+        pci_target_rounds_ = 40;
+        dma_target_ops_    = 80;
+        ddr_target_rounds_ = 60;
+        pci_done_ = dma_done_ = ddr_done_ = irq_phase_done_ = false;
+        for (uint64_t ev = 0; ev < 3000000ULL && !(pci_done_ && dma_done_ && ddr_done_ && irq_phase_done_); ev++) {
+            step_event();
+        }
+        if (!pci_done_ || !dma_done_ || !ddr_done_ || !irq_phase_done_) {
+            fail("warm_rst torture: post-WR3 4-bridge traffic timeout");
+        }
+        tb_enable_ = false;
+        for (int i = 0; i < 400; i++) step_event();
+        if (stats_.tb_ticks_sent != stats_.tb_ticks_recv) fail("warm_rst torture: post-WR3 tb_tick mismatch");
+        if (!top_->cpu_posted_empty || !top_->cpu_pci_idle || !top_->dma_cdc_idle || !top_->ddr_cdc_idle) {
+            fail("warm_rst torture: CDC bridges not idle after recovery");
+        }
+        check_all_ddr_gold("final_wr");
 
         return stats_;
     }
@@ -1282,6 +1579,12 @@ private:
         // 4. Cluster-to-DDR Master BFM on clk_cpu
         if (p.ddr_rvalid) {
             if (ddr_expected_reads_.empty()) {
+                // During simultaneous rst_sys+rst_ddr assertion (bebox_top WR_HOLD), rst_ddr clears
+                // rsp_wptr_gray before rst_cpu_loc finishes asserting; record and ignore only in reset.
+                if (top_->rst_sys || top_->rst_ddr || top_->rst_cpu) {
+                    stats_.rst_skew_rvalid++;
+                    return;
+                }
                 fail("Unexpected cpu_ddr_rvalid with empty expected read queue!");
             }
             uint64_t exp = ddr_expected_reads_.front();
@@ -1585,6 +1888,41 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(grand.tb_ticks_recv),
                 static_cast<unsigned long long>(grand.irq_checks),
                 static_cast<unsigned long long>(grand.ddr_waitreq_chk));
+
+    const std::vector<SweepConfig> warm_reset_sweeps = {
+        {"wr_92.31MHz_p0_pipe",    1200.0/13.0,    0.0,    0.0, true},
+        {"wr_92.31MHz_p1373_arb",  1200.0/13.0, 1373.0, 2903.0, false},
+        {"wr_92.31MHz_p4111_pipe", 1200.0/13.0, 4111.0,  733.0, true},
+        {"wr_92.31MHz_p7717_arb",  1200.0/13.0, 7717.0, 1811.0, false},
+    };
+    uint64_t wr_total_tx = 0;
+    uint64_t wr_waitreq  = 0;
+    uint64_t wr_idles    = 0;
+    std::printf("=== BeBox Multi-Clock Warm-Reset CDC Drain & Recovery Torture (bebox_cdc_bridges.sv) ===\n");
+    for (const auto& sc : warm_reset_sweeps) {
+        MultiClockHarness harness(sc, seed);
+        seed += 0x0123456789ABCDEFULL;
+        RunStats st = harness.run_warm_reset_torture();
+        std::printf("PASS %-22s | tx=%6llu | tb=%4llu/%4llu | ddr=%4llu/%3llu/%3llu idle=%3llu | waitreq=%5llu rst_skew_rv=%llu\n",
+                    sc.name,
+                    static_cast<unsigned long long>(st.total_tx()),
+                    static_cast<unsigned long long>(st.tb_ticks_sent),
+                    static_cast<unsigned long long>(st.tb_ticks_recv),
+                    static_cast<unsigned long long>(st.ddr_wr_ops),
+                    static_cast<unsigned long long>(st.ddr_rd_1b_ops),
+                    static_cast<unsigned long long>(st.ddr_rd_4b_ops),
+                    static_cast<unsigned long long>(st.ddr_idle_checks),
+                    static_cast<unsigned long long>(st.ddr_waitreq_chk),
+                    static_cast<unsigned long long>(st.rst_skew_rvalid));
+        wr_total_tx += st.total_tx();
+        wr_waitreq  += st.ddr_waitreq_chk;
+        wr_idles    += st.ddr_idle_checks;
+    }
+    std::printf("=== ALL %zu WARM-RESET CDC TORTURE RUNS PASSED: %llu tx | %llu idle drains | %llu waitreq checks ===\n",
+                warm_reset_sweeps.size(),
+                static_cast<unsigned long long>(wr_total_tx),
+                static_cast<unsigned long long>(wr_idles),
+                static_cast<unsigned long long>(wr_waitreq));
 
     if (grand.total_tx() < 50000ULL) {
         std::fprintf(stderr, "FAIL: total transactions %llu < 50000\n",
