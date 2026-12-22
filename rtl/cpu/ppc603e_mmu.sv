@@ -292,7 +292,9 @@ module ppc603e_mmu
     wire  [3:0]  pre_dsr_idx      = data_pre_ea[31:28];
     wire  [4:0]  pre_dset_idx     = data_pre_ea[16:12];
 
-    logic [31:0]  isr_pre, dsr_pre;
+    logic [31:0]  isr_pre;
+    logic [23:0]  dsr_w0_pre, dsr_w1_pre;
+    logic [27:0]  dsr_arch_pre;
     tlb_payload_t itlb_rd0_pre, itlb_rd1_pre;
     tlb_payload_t dtlb_rd0_pre, dtlb_rd1_pre;
 
@@ -317,7 +319,10 @@ module ppc603e_mmu
 
             wire [61:0] dtlb_m0_q_byp = {dtlb_m0_s2[pre_dset_idx], dtlb_m0_s1[pre_dset_idx], dtlb_m0_s0[pre_dset_idx]};
             wire [61:0] dtlb_m1_q_byp = {dtlb_m1_s2[pre_dset_idx], dtlb_m1_s1[pre_dset_idx], dtlb_m1_s0[pre_dset_idx]};
-            assign dsr_pre      = (sr_we && (pre_dsr_idx == sr_idx)) ? sr_wdata_arch : sr_expand(sr_ff[pre_dsr_idx]);
+            wire [27:0] dsr_p_byp     = (sr_we && (pre_dsr_idx == sr_idx)) ? {sr_wdata[31:28], sr_wdata[23:0]} : sr_ff[pre_dsr_idx];
+            assign dsr_w0_pre   = dsr_p_byp[23:0];
+            assign dsr_w1_pre   = dsr_p_byp[23:0];
+            assign dsr_arch_pre = dsr_p_byp;
             assign dtlb_rd0_pre = (dtlb_byp_v0 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m0_q_byp;
             assign dtlb_rd1_pre = (dtlb_byp_v1 && (pre_dset_idx == dtlb_byp_set)) ? dtlb_byp_pay : dtlb_m1_q_byp;
             wire _unused_sr_cs  = &{1'b0, sr_rd_active, sr_rd_pre_idx, data_pre_base_en, data_pre_vipt_allow, data_pre_vipt_done,
@@ -325,23 +330,35 @@ module ppc603e_mmu
                                     data_pre_set0_s, data_pre_set1_s};
         end else begin : g_core_byp
             // Shared auxiliary 16:1 SR mux serves serialized MEM1 mfsr/mfsrin and Stage-A non-AGU overrides;
-            // pure AGU c0/c1 SR muxes run in parallel with the 28-bit AGU carry chain into 1 co-packed LUT5 on da_dsr_r|d
+            // (* keep = 1 *) on 28-bit c0/c1 SR muxes prevents algebraic merge behind 28-bit AGU carry-out,
+            // and dedicated Fanout=1 LUT5s co-pack onto da_vsid_w0_r|d, da_vsid_w1_r|d, and da_dsr_arch_r|d
             wire  [3:0] sr_aux_idx = sr_rd_active ? sr_rd_pre_idx : data_pre_sr_non_agu_idx;
-            wire [31:0] sr_aux_val = sr_expand(sr_ff[sr_aux_idx]);
-            assign sr_rdata = sr_aux_val;
+            (* keep = 1 *) wire [27:0] sr_aux_p = sr_ff[sr_aux_idx];
+            (* keep = 1 *) wire [27:0] sr_c0_p  = sr_ff[data_pre_sr_idx];
+            (* keep = 1 *) wire [27:0] sr_c1_p  = sr_ff[data_pre_sr_idx_c1];
+            assign sr_rdata = sr_expand(sr_aux_p);
 
             assign isr_pre      = sr_expand(sr_ff[pre_isr_idx]);
             assign itlb_rd0_pre = (itlb_pend_we && !itlb_pend_way && (pre_iset_idx == itlb_pend_set)) ? itlb_pend_pay : itlb_m0[pre_iset_idx];
             assign itlb_rd1_pre = (itlb_pend_we &&  itlb_pend_way && (pre_iset_idx == itlb_pend_set)) ? itlb_pend_pay : itlb_m1[pre_iset_idx];
 
-            wire [31:0] sr_c0_val = sr_expand(sr_ff[data_pre_sr_idx]);
-            wire [31:0] sr_c1_val = sr_expand(sr_ff[data_pre_sr_idx_c1]);
             genvar gsb;
-            for (gsb = 0; gsb < 32; gsb++) begin : g_dsr_cs_mux
-                (* keep = 1 *) wire dsr_b = data_pre_sr_non_agu[gsb >> 3]
-                    ? sr_aux_val[gsb]
-                    : (data_pre_sr_use_c1[gsb >> 3] ? sr_c1_val[gsb] : sr_c0_val[gsb]);
-                assign dsr_pre[gsb] = dsr_b;
+            for (gsb = 0; gsb < 24; gsb++) begin : g_dsr_vsid_mux
+                (* keep = 1 *) wire dsr_w0_b = data_pre_sr_non_agu[gsb >> 3]
+                    ? sr_aux_p[gsb]
+                    : (data_pre_sr_use_c1[gsb >> 3] ? sr_c1_p[gsb] : sr_c0_p[gsb]);
+                (* keep = 1 *) wire dsr_w1_b = data_pre_sr_non_agu[gsb >> 3]
+                    ? sr_aux_p[gsb]
+                    : (data_pre_sr_use_c1[gsb >> 3] ? sr_c1_p[gsb] : sr_c0_p[gsb]);
+                assign dsr_w0_pre[gsb] = dsr_w0_b;
+                assign dsr_w1_pre[gsb] = dsr_w1_b;
+            end
+            for (gsb = 0; gsb < 28; gsb++) begin : g_dsr_arch_mux
+                localparam int B_IDX = (gsb >= 24) ? 3 : (gsb >> 3);
+                (* keep = 1 *) wire dsr_ar_b = data_pre_sr_non_agu[B_IDX]
+                    ? sr_aux_p[gsb]
+                    : (data_pre_sr_use_c1[B_IDX] ? sr_c1_p[gsb] : sr_c0_p[gsb]);
+                assign dsr_arch_pre[gsb] = dsr_ar_b;
             end
             assign dtlb_rd0_pre = {
                 dtlb_m0_s2[data_pre_set0_s[14:10]],
@@ -1053,7 +1070,7 @@ module ppc603e_mmu
         data_pre_set0_s[19:15], data_pre_set1_s[19:15],
         pre_dsr_idx, dpre_en_ctrl, dpre_en_bm, dpre_en_dv,
         da_v0_eff, da_v1_eff,
-        isr_pre[27:24], dsr_pre[27:24], da_dsr_arch_r[24],
+        isr_pre[27:24], da_dsr_arch_r[24],
         (FAST_DMMU_BYPASS ? {da_fast_rpn_lo_r[0], da_fast_rpn_lo_r[1], da_fast_rpn_lo_r[2], da_fast_rpn_lo_r[3]} : {18'd0, if_isr_arch_r[26:25]}),
         ibatu[0][16:13], ibatu[1][16:13], ibatu[2][16:13], ibatu[3][16:13],
         ibatl[0][16:7],  ibatl[1][16:7],  ibatl[2][16:7],  ibatl[3][16:7],
@@ -1156,9 +1173,9 @@ module ppc603e_mmu
             if_tlb_ok1_r       <= !itlb_rd1_pre.wimg[0] && ppc_page_perm_ok(1'b0, pre_ikey, itlb_rd1_pre.pp);
         end
 
-        if (dpre_en_dsr_lo) da_vsid_w0_r  <= dsr_pre[23:0];
-        if (dpre_en_dsr_w1) da_vsid_w1_r  <= dsr_pre[23:0];
-        if (dpre_en_dsr_hi) da_dsr_arch_r <= {dsr_pre[31:28], dsr_pre[23:0]};
+        if (dpre_en_dsr_lo) da_vsid_w0_r  <= dsr_w0_pre;
+        if (dpre_en_dsr_w1) da_vsid_w1_r  <= dsr_w1_pre;
+        if (dpre_en_dsr_hi) da_dsr_arch_r <= dsr_arch_pre;
         if (dpre_en_ea_b0)  da_ea_r[7:0]    <= data_pre_ea[7:0];
         if (dpre_en_ea_b1)  da_ea_r[15:8]   <= data_pre_ea[15:8];
         if (dpre_en_ea_b2)  da_ea_r[23:16]  <= data_pre_ea[23:16];
