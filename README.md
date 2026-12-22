@@ -103,14 +103,14 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
   - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD-backed NVRAM persistence across power-off are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 5)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 10)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 36,883 | 41,910 | 88% |
-| Total Registers | 37,892 | — | — |
-| Block Memory (M10K Blocks) | 507 | 553 | 92% |
-| Block Memory Bits | 2,753,700 | 5,662,720 | 49% |
+| Logic Utilization (ALMs) | 37,842 | 41,910 | 90% |
+| Total Registers | 39,321 | — | — |
+| Block Memory (M10K Blocks) | 505 | 553 | 91% |
+| Block Memory Bits | 2,752,676 | 5,662,720 | 49% |
 | DSP Blocks | 35 | 112 | 31% |
 | Fractional PLLs | 4 | 6 | 67% |
 
@@ -118,15 +118,15 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.170 ns (Slow -40C) | +0.122 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | 1080p60 HDMI scaler (ascal) | +0.131 ns (Slow -40C) | +0.102 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +1.058 ns (Slow -40C) | +0.136 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +3.325 ns (Slow 100C) | +0.164 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +6.435 ns (Slow -40C) | +0.117 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +6.941 ns (Slow 100C) | +0.116 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.853 ns (Slow -40C) | +0.122 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.372 ns (Slow 100C) | +0.100 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | 1080p60 HDMI scaler (ascal) | +0.039 ns (Slow -40C) | +0.122 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.929 ns (Slow -40C) | +0.164 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.314 ns (Slow 100C) | +0.117 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +6.738 ns (Slow 100C) | +0.120 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +8.655 ns (Slow -40C) | +0.125 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.199 ns (Slow -40C) | +0.117 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +3.484 ns, Removal slack is +0.360 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +4.007 ns, Removal slack is +0.325 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 
