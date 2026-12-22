@@ -650,6 +650,161 @@ int main(int argc, char **argv) {
                d_min_l, d_max_l, d_min_r, d_max_r, d_jump, d_trans);
     }
 
+    // -----------------------------------------------------------------------
+    // 8. BeBox Mono Spkr (cfg_out_mode=2) Dynamic Sine & Stepped-Ramp Skew
+    // -----------------------------------------------------------------------
+    printf("  8. BeBox Mono Spkr (cfg_out_mode=2) dynamic sine/ramp inter-channel skew... ");
+    {
+        sim.reset();
+        dut->cfg_out_mode  = 2; // BeBox Mono Spkr
+        dut->cfg_in_mode   = 0;
+        dut->cfg_cd_direct = 0;
+
+        sim.ireg_wr(12, 0x40);       // Mode 2
+        sim.ireg_wr(0x40 | 8, 0xDB); // 16-bit BE Stereo, 44.1 kHz
+        sim.ireg_wr(0x40 | 9, 0x00); // CAL=00
+        sim.io_wr(0x0830, 0);        // Clear MCE
+        while (sim.ireg_rd(11) & 0x20) sim.step_sys(200);
+        sim.ireg_wr(16, 0x80);       // OLB=1 (0 dB)
+        sim.ireg_wr(26, 0x00);       // Unmute mono output/input
+        sim.ireg_wr(2,  0x88);       // Mute AUX1
+        sim.ireg_wr(3,  0x88);
+        sim.ireg_wr(6,  0x00);       // DAC L 0 dB
+        sim.ireg_wr(7,  0x00);       // DAC R 0 dB
+
+        // Step BeBox XCTL0/1 mono speaker pot to max gain (pot=63, 0 dB)
+        sim.ireg_wr(10, 0x40); sim.ireg_wr(10, 0x00);
+        for (int s = 0; s < 63; s++) {
+            sim.ireg_wr(10, 0x80);
+            sim.ireg_wr(10, 0x00);
+        }
+        sim.ireg_wr(9, 0x01);        // PEN=1
+
+        // 8a. Continuous 1 kHz dynamic sine wave
+        int s_idx = 0;
+        uint64_t nxt_48k = sim.t_ps + 20833333ULL;
+        int m_min_l = 32767, m_max_l = -32768;
+        int m_min_r = 32767, m_max_r = -32768;
+        int m_frames = 0;
+        int max_lr_skew = 0;
+        int spkr_tog_mismatches = 0;
+        int max_spkr_tog_skew   = 0;
+        uint8_t prev_tog = dut->wss_sample_tog_out;
+        bool check_spkr_next = false;
+        int16_t spkr_at_tog = 0;
+
+        for (int cyc = 0; cyc < 160000; cyc++) {
+            if (dut->play_dreq) {
+                int16_t sl = (int16_t)std::lrint(24000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                int16_t sr = (int16_t)std::lrint(20000.0 * std::sin(2.0 * pi * 1000.0 * s_idx / 44100.0));
+                s_idx++;
+                sim.push_dma_byte((sl >> 8) & 0xFF);
+                sim.push_dma_byte(sl & 0xFF);
+                sim.push_dma_byte((sr >> 8) & 0xFF);
+                sim.push_dma_byte(sr & 0xFF);
+                prev_tog = dut->wss_sample_tog_out;
+                check_spkr_next = false;
+            } else {
+                sim.step_sys(1);
+                if (check_spkr_next) {
+                    int16_t spkr_after = (int16_t)dut->wss_spkr_mono;
+                    int diff = std::abs((int)spkr_after - (int)spkr_at_tog);
+                    if (diff != 0) {
+                        spkr_tog_mismatches++;
+                        if (diff > max_spkr_tog_skew) max_spkr_tog_skew = diff;
+                    }
+                    check_spkr_next = false;
+                }
+                if (dut->wss_sample_tog_out != prev_tog) {
+                    prev_tog        = dut->wss_sample_tog_out;
+                    spkr_at_tog     = (int16_t)dut->wss_spkr_mono;
+                    check_spkr_next = true;
+                }
+            }
+            if (sim.t_ps >= nxt_48k) {
+                nxt_48k += 20833333ULL;
+                int16_t ol   = (int16_t)dut->resampled_l;
+                int16_t or_s = (int16_t)dut->resampled_r;
+                if (m_frames >= 20) {
+                    if (ol < m_min_l) m_min_l = ol;
+                    if (ol > m_max_l) m_max_l = ol;
+                    if (or_s < m_min_r) m_min_r = or_s;
+                    if (or_s > m_max_r) m_max_r = or_s;
+                    int lr_diff = std::abs((int)ol - (int)or_s);
+                    if (lr_diff > max_lr_skew) max_lr_skew = lr_diff;
+                }
+                m_frames++;
+            }
+        }
+
+        // 8b. Dynamic 2-sample-plateau staircase: settled steps must have bit-exact L == R
+        int step_idx = 0;
+        int plateau_checked = 0;
+        int plateau_mismatches = 0;
+        int max_plateau_skew = 0;
+        int16_t prev_spkr_edge = 0;
+        int plateau_delay = -1;
+        prev_tog = dut->wss_sample_tog_out;
+
+        for (int cyc = 0; cyc < 50000; cyc++) {
+            if (dut->play_dreq) {
+                int16_t lvl = (int16_t)(-18000 + ((step_idx >> 1) % 7) * 6000);
+                step_idx++;
+                sim.push_dma_byte((lvl >> 8) & 0xFF);
+                sim.push_dma_byte(lvl & 0xFF);
+                sim.push_dma_byte((lvl >> 8) & 0xFF);
+                sim.push_dma_byte(lvl & 0xFF);
+                prev_tog = dut->wss_sample_tog_out;
+                plateau_delay = -1;
+            } else {
+                sim.step_sys(1);
+                if (dut->wss_sample_tog_out != prev_tog) {
+                    prev_tog = dut->wss_sample_tog_out;
+                    int16_t cur_spkr = (int16_t)dut->wss_spkr_mono;
+                    if (cur_spkr != 0 && cur_spkr == prev_spkr_edge)
+                        plateau_delay = 24;
+                    prev_spkr_edge = cur_spkr;
+                } else if (plateau_delay > 0) {
+                    plateau_delay--;
+                    if (plateau_delay == 0) {
+                        int16_t ol   = (int16_t)dut->resampled_l;
+                        int16_t or_s = (int16_t)dut->resampled_r;
+                        int diff = std::abs((int)ol - (int)or_s);
+                        plateau_checked++;
+                        if (diff != 0) {
+                            plateau_mismatches++;
+                            if (diff > max_plateau_skew) max_plateau_skew = diff;
+                        }
+                    }
+                }
+            }
+        }
+
+        sim.ireg_wr(9, 0x00);
+        dut->cfg_out_mode = 0;
+
+        if (spkr_tog_mismatches != 0 || max_lr_skew > 24 || plateau_mismatches != 0) {
+            fprintf(stderr,
+                    "\n[tb_cs4231a_audio] MonoSpkr stats: L=[%d,%d] R=[%d,%d] max_lr_skew=%d "
+                    "tog_mismatches=%d(max=%d) plateau_mismatches=%d/%d(max=%d)\n",
+                    m_min_l, m_max_l, m_min_r, m_max_r, max_lr_skew,
+                    spkr_tog_mismatches, max_spkr_tog_skew,
+                    plateau_mismatches, plateau_checked, max_plateau_skew);
+        }
+        check(m_frames >= 200 && m_max_l > 18000 && m_min_l < -18000 &&
+              m_max_r > 18000 && m_min_r < -18000,
+              "BeBox Mono Spkr (cfg_out_mode=2) must output strong non-zero amplitude");
+        check(spkr_tog_mismatches == 0,
+              "wss_spkr_mono must commit on or before wss_sample_tog edge (zero 1-sample mono skew)");
+        check(max_lr_skew <= 24,
+              "BeBox Mono Spkr resampled_l and resampled_r must track with zero 1-sample inter-channel skew");
+        check(plateau_checked >= 8 && plateau_mismatches == 0,
+              "BeBox Mono Spkr settled dynamic plateaus must have bit-exact resampled_l == resampled_r");
+        printf("OK (L=[%d,%d] R=[%d,%d] max_lr_skew=%d tog_skew=%d plateau_skew=%d/%d)\n",
+               m_min_l, m_max_l, m_min_r, m_max_r, max_lr_skew,
+               max_spkr_tog_skew, max_plateau_skew, plateau_checked);
+    }
+
     printf("[tb_cs4231a_audio] ALL AUDIO HARDWARE ACCURACY UNIT TESTS PASSED!\n");
     delete dut;
     return 0;

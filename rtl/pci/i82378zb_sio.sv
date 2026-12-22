@@ -733,7 +733,9 @@ module i82378zb_sio #(
                             pic_icw4_need[p] <= io_wdata[0];
                             pic_aeoi[p]      <= 1'b0;
                             pic_imr[p]       <= 8'h00;
+                            pic_irr[p]       <= 8'h00;
                             pic_isr[p]       <= 8'h00;
+                            pic_read_isr[p]  <= 1'b0;
                         end else if (io_wdata[3]) begin // OCW3
                             if (io_wdata[1]) pic_read_isr[p] <= io_wdata[0];
                         end else begin // OCW2 (EOI)

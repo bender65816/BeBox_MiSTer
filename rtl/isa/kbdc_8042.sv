@@ -42,6 +42,7 @@ module kbdc_8042 (
     logic [7:0] status_reg;   // [5]=MOBF(aux), [4]=INH(1), [3]=A2, [2]=SYS, [1]=IBF, [0]=OBF
     logic [7:0] out_buf;
     logic       out_is_aux;
+    logic       out_is_ctrl;
     logic       out_full;
 
     logic [7:0] pend_ctrl_cmd;
@@ -187,8 +188,8 @@ module kbdc_8042 (
     assign status_reg[0]   = out_full && !ibf_busy;
 
     assign rdata     = addr_64 ? status_reg : out_buf;
-    assign irq_kbd   = out_full && !ibf_busy && !irq_pulse_mute && !out_is_aux && cmd_byte[0];
-    assign irq_mouse = out_full && !ibf_busy && !irq_pulse_mute &&  out_is_aux && cmd_byte[1];
+    assign irq_kbd   = out_full && !ibf_busy && !irq_pulse_mute && !out_is_ctrl && !out_is_aux && cmd_byte[0];
+    assign irq_mouse = out_full && !ibf_busy && !irq_pulse_mute && !out_is_ctrl &&  out_is_aux && cmd_byte[1];
 
     wire kbd_drain_step = !rst && !(cs && we) && (kbd_stg_cnt != 2'd0);
     wire aux_drain_step = !rst && !(cs && we) && (aux_stg_cnt != 3'd0);
@@ -221,6 +222,7 @@ module kbdc_8042 (
         if (rst) begin
             cmd_byte       <= 8'h00; // Cleared on power-on reset; initialized by BeBox Boot ROM
             out_is_aux     <= 1'b0;
+            out_is_ctrl    <= 1'b0;
             out_full       <= 1'b0;
             pend_ctrl_cmd  <= 8'h00;
             kbd_arg_pend   <= 1'b0;
@@ -285,7 +287,7 @@ module kbdc_8042 (
                 byte_gap_cnt <= byte_gap_cnt - 12'd1;
             end
 
-            if (out_full && !ibf_busy) begin
+            if (out_full && !ibf_busy && !out_is_ctrl) begin
                 if (irq_retrig_cnt == 19'd300015)
                     irq_retrig_cnt <= 19'd0;
                 else
@@ -308,13 +310,38 @@ module kbdc_8042 (
                 if (addr_64) begin
                     pend_ctrl_cmd <= 8'h00;
                     unique case (wdata)
-                        8'h20: begin out_buf <= cmd_byte; out_is_aux <= 1'b0; out_full <= 1'b1; end
+                        8'h20: begin out_buf <= cmd_byte; out_is_aux <= 1'b0; out_is_ctrl <= 1'b1; out_full <= 1'b1; end
                         8'h60, 8'hD1, 8'hD2, 8'hD3, 8'hD4: pend_ctrl_cmd <= wdata;
                         8'hA7: cmd_byte[5] <= 1'b1;
                         8'hA8: cmd_byte[5] <= 1'b0;
                         8'hA9,
-                        8'hAB: begin out_buf <= 8'h00; out_is_aux <= 1'b0; out_full <= 1'b1; end
-                        8'hAA: begin cmd_byte[2] <= 1'b1; out_buf <= 8'h55; out_is_aux <= 1'b0; out_full <= 1'b1; end
+                        8'hAB: begin out_buf <= 8'h00; out_is_aux <= 1'b0; out_is_ctrl <= 1'b1; out_full <= 1'b1; end
+                        8'hAA: begin
+                            // IBM PS/2 8042 self-test: SYS=1, disable KBD/AUX & IRQs, flush queues
+                            cmd_byte       <= 8'h34;
+                            out_buf        <= 8'h55;
+                            out_is_aux     <= 1'b0;
+                            out_is_ctrl    <= 1'b1;
+                            out_full       <= 1'b1;
+                            kbd_scan_en    <= 1'b1;
+                            kbd_scset      <= 2'd2;
+                            aux_stream_en  <= 1'b0;
+                            kbd_arg_pend   <= 1'b0;
+                            kbd_arg_is_f0  <= 1'b0;
+                            aux_pend_arg   <= 1'b0;
+                            kbd_wptr       <= 4'd0;
+                            kbd_rptr       <= 4'd0;
+                            kbd_cnt        <= 5'd0;
+                            kbd_byp_v      <= 1'b0;
+                            kbd_stg_cnt    <= 2'd0;
+                            aux_wptr       <= 4'd0;
+                            aux_rptr       <= 4'd0;
+                            aux_cnt        <= 5'd0;
+                            aux_byp_v      <= 1'b0;
+                            aux_stg_cnt    <= 3'd0;
+                            byte_gap_cnt   <= 12'd0;
+                            irq_retrig_cnt <= 19'd0;
+                        end
                         8'hAD: cmd_byte[4] <= 1'b1;
                         8'hAE: cmd_byte[4] <= 1'b0;
                         8'hFE: sys_reset_req <= 1'b1;
@@ -327,8 +354,8 @@ module kbdc_8042 (
                         unique case (pend_ctrl_cmd)
                             8'h60: cmd_byte <= wdata;
                             8'hD1: if (!wdata[0]) sys_reset_req <= 1'b1;
-                            8'hD2: begin out_buf <= wdata; out_is_aux <= 1'b0; out_full <= 1'b1; end
-                            8'hD3: begin out_buf <= wdata; out_is_aux <= 1'b1; out_full <= 1'b1; end
+                            8'hD2: begin out_buf <= wdata; out_is_aux <= 1'b0; out_is_ctrl <= 1'b0; out_full <= 1'b1; end
+                            8'hD3: begin out_buf <= wdata; out_is_aux <= 1'b1; out_is_ctrl <= 1'b0; out_full <= 1'b1; end
                             8'hD4: begin
                                 // Command sent to PS/2 Mouse
                                 cmd_byte[5] <= 1'b0;
@@ -412,17 +439,19 @@ module kbdc_8042 (
 
             // 5. Feed out_buf when empty, staging idle, and inter-byte gap has elapsed
             if (kbd_pop_c) begin
-                out_buf    <= kbd_head_byte;
-                out_is_aux <= 1'b0;
-                out_full   <= 1'b1;
-                kbd_rptr   <= kbd_rptr + 4'd1;
-                kbd_cnt    <= kbd_cnt  - 5'd1;
+                out_buf     <= kbd_head_byte;
+                out_is_aux  <= 1'b0;
+                out_is_ctrl <= 1'b0;
+                out_full    <= 1'b1;
+                kbd_rptr    <= kbd_rptr + 4'd1;
+                kbd_cnt     <= kbd_cnt  - 5'd1;
             end else if (aux_pop_c) begin
-                out_buf    <= aux_head_byte;
-                out_is_aux <= 1'b1;
-                out_full   <= 1'b1;
-                aux_rptr   <= aux_rptr + 4'd1;
-                aux_cnt    <= aux_cnt  - 5'd1;
+                out_buf     <= aux_head_byte;
+                out_is_aux  <= 1'b1;
+                out_is_ctrl <= 1'b0;
+                out_full    <= 1'b1;
+                aux_rptr    <= aux_rptr + 4'd1;
+                aux_cnt     <= aux_cnt  - 5'd1;
             end
         end
     end
