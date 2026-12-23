@@ -106,6 +106,12 @@ _cpu0_entry:
      *   +0x20 : fp_const_c (double 2.0 = 0x40000000_00000000)
      *   +0x28 : cpu0_fp_out (double)
      *   +0x30 : cpu1_fp_out (double)
+     *   +0x40 : benaphore_cnt (shared atomic_add target on dedicated 32B granule)
+     *   +0x44 : cpu0_granule_wr (same 32B granule as benaphore_cnt)
+     *   +0x48 : cpu1_granule_wr (same 32B granule as benaphore_cnt)
+     *   +0x60 : phase2_go
+     *   +0x64 : cpu1_p2_ready
+     *   +0x68 : cpu1_p2_done
      */
     lis     20, 0x0001
     li      0, 0
@@ -115,6 +121,12 @@ _cpu0_entry:
     stw     0, 0x0C(20)
     stw     0, 0x10(20)
     stw     0, 0x14(20)
+    stw     0, 0x40(20)
+    stw     0, 0x44(20)
+    stw     0, 0x48(20)
+    stw     0, 0x60(20)
+    stw     0, 0x64(20)
+    stw     0, 0x68(20)
     lis     3, 0x3FF8
     stw     3, 0x18(20)
     stw     0, 0x1C(20)
@@ -210,6 +222,59 @@ _cpu0_entry:
     bne     _fail_fpu0
     cmplw   8, 9
     bne     _fail_fpu1
+
+    /*------------------------------------------------------------------------
+     * Phase 2: BeOS R3 atomic_add (dcbf + isync + lwarx + add + stwcx.) +
+     *          same-granule cacheable store contention (2,048 iters / CPU)
+     *----------------------------------------------------------------------*/
+20: lwz     3, 0x64(20)        /* Wait for CPU 1 Phase 2 ready */
+    cmpwi   3, 1
+    bne     20b
+
+    li      3, 1
+    stw     3, 0x60(20)        /* Release both CPUs simultaneously */
+    sync
+
+    addi    22, 20, 0x40       /* r22 = 0x0001_0040 (shared 32B granule) */
+    li      21, 2048           /* CPU 0 executes 2,048 atomic_add(+1) */
+    li      23, 0              /* Iteration index for phase jitter */
+    li      24, 1              /* Increment delta (+1) */
+_p2_c0_loop:
+    /* 0..7 cycle NOP/CTR jitter (r23 & 7) to sweep snoop arrival across DC_MISS_REQ */
+    andi.   8, 23, 7
+    beq     22f
+    mtctr   8
+21: nop
+    bdnz    21b
+22:
+    /* BeOS R3 atomic_add(r22, +1) */
+23: dcbf    0, 22
+    isync
+    lwarx   4, 0, 22
+    add     5, 4, 24
+    stwcx.  5, 0, 22
+    bne-    23b
+
+    /* Interleaved normal cacheable store to same 32B granule (+0x04) */
+    andi.   8, 23, 1
+    bne     24f
+    stw     23, 0x04(22)
+24:
+    addi    23, 23, 1
+    addic.  21, 21, -1
+    bne     _p2_c0_loop
+    sync
+
+    /* Wait for CPU 1 to complete its 2,048 atomic_add(+3) iterations */
+25: lwz     3, 0x68(20)
+    cmpwi   3, 1
+    bne     25b
+    isync
+
+    /* Exact sum: 2048 * (+1) + 2048 * (+3) = 8192 (0x2000), zero lost updates */
+    lwz     5, 0x00(22)
+    cmpwi   5, 8192
+    bne     _fail_atomic
 
     /* Light full Blinkenlights 0xFF and signal PASS (0x50415353) at ISA 0x0F00! */
     lis     10, 0x8000
@@ -307,6 +372,52 @@ _cpu1_entry:
     li      3, 1
     stw     3, 0x0C(20)
     sync
+
+    /*------------------------------------------------------------------------
+     * Phase 2 (CPU 1): 2,048x BeOS R3 atomic_add(+3) + same-granule stores
+     *----------------------------------------------------------------------*/
+    li      3, 1
+    stw     3, 0x64(20)        /* cpu1_p2_ready = 1 */
+    sync
+30: lwz     3, 0x60(20)        /* Wait for phase2_go == 1 */
+    cmpwi   3, 1
+    bne     30b
+    isync
+
+    addi    22, 20, 0x40       /* r22 = 0x0001_0040 (shared 32B granule) */
+    li      21, 2048           /* CPU 1 executes 2,048 atomic_add(+3) */
+    li      23, 0
+    li      24, 3              /* Increment delta (+3) */
+_p2_c1_loop:
+    /* Coprime 0..7 cycle jitter ((r23 >> 2) & 7) sweeps all 64 (c0, c1) phases */
+    rlwinm. 8, 23, 30, 29, 31
+    beq     32f
+    mtctr   8
+31: nop
+    bdnz    31b
+32:
+    /* BeOS R3 atomic_add(r22, +3) */
+33: dcbf    0, 22
+    isync
+    lwarx   4, 0, 22
+    add     5, 4, 24
+    stwcx.  5, 0, 22
+    bne-    33b
+
+    /* Interleaved normal cacheable store to same 32B granule (+0x08) */
+    andi.   8, 23, 1
+    beq     34f
+    stw     23, 0x08(22)
+34:
+    addi    23, 23, 1
+    addic.  21, 21, -1
+    bne     _p2_c1_loop
+    sync
+
+    /* Signal cpu1_p2_done = 1 */
+    li      3, 1
+    stw     3, 0x68(20)
+    sync
 12: b       12b
 
 /*----------------------------------------------------------------------------
@@ -346,6 +457,7 @@ _fail_smi:     li 3, 0x7003; b _do_fail
 _fail_cnt:     mr 3, 5;      oris 3, 3, 0xE400; b _do_fail
 _fail_fpu0:    li 3, 0x7005; b _do_fail
 _fail_fpu1:    li 3, 0x7006; b _do_fail
+_fail_atomic:  mr 3, 5;      oris 3, 3, 0xE500; b _do_fail
 _do_fail:
     lis     10, 0x8000
     stw     3, 0x0F00(10)
@@ -353,4 +465,4 @@ _do_fail:
 
     .p2align 2
 _msg_ok:
-    .asciz "[SMP] Dual-CPU 400x lwarx/stwcx. lock + Shared FPU + 603 SMI IPIs OK!\n"
+    .asciz "[SMP] Dual-CPU 400x lock + 4096x atomic_add + Shared FPU + 603 SMI IPIs OK!\n"

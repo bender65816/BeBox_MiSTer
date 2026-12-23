@@ -1633,6 +1633,7 @@ module ppc603e_core
     } local_arb_t;
 
     local_arb_t arb_owner;
+    logic       arb_is_wr;
     logic [1:0] arb_beats_left;
 
     local_arb_t eff_arb;
@@ -1644,11 +1645,13 @@ module ppc603e_core
     always_ff @(posedge clk) begin
         if (core_rst_sub) begin
             arb_owner      <= ARB_NONE;
+            arb_is_wr      <= 1'b0;
             arb_beats_left <= 2'd0;
         end else begin
             unique case (arb_owner)
                 ARB_NONE: begin
                     if (dc_bus_req) begin
+                        arb_is_wr <= dc_bus_we;
                         if (dc_bus_we) begin
                             arb_owner <= bus_ack ? ARB_NONE : ARB_DC;
                         end else if (bus_rvalid) begin
@@ -1659,6 +1662,7 @@ module ppc603e_core
                             arb_beats_left <= dc_bus_burst4 ? 2'd3 : 2'd0;
                         end
                     end else if (ic_bus_req && dc_sb_empty) begin
+                        arb_is_wr <= 1'b0;
                         if (bus_rvalid) begin
                             arb_owner      <= ic_bus_burst4 ? ARB_IC : ARB_NONE;
                             arb_beats_left <= ic_bus_burst4 ? 2'd2   : 2'd0;
@@ -1669,7 +1673,7 @@ module ppc603e_core
                     end
                 end
                 ARB_DC: begin
-                    if (dc_bus_we) begin
+                    if (arb_is_wr) begin
                         if (bus_ack || !dc_bus_req) arb_owner <= ARB_NONE;
                     end else if (bus_rvalid) begin
                         if (arb_beats_left == 2'd0) arb_owner <= ARB_NONE;
@@ -5257,7 +5261,8 @@ module ppc603e_core
                 if (mem_take_async_irq) begin
                     if (soft_rst_pending)
                         soft_rst_pending <= 1'b0;
-                    else if (!(msr_ee && smi_irq_r) && !(msr_ee && ext_irq_r) && (msr_ee && dec_pending))
+                    else if (!(msr_ee && smi_irq_r) && !(msr_ee && ext_irq_r) && (msr_ee && dec_pending) &&
+                             !(tb_tick && (dec == 32'd0)))
                         dec_pending <= 1'b0;
                 end else if (!mem_has_if_exc && !mem_exc_illegal && !mem_exc_priv &&
                              !mem_exc_no_fpu && !mem_exc_trap && mem_fp_en_exc) begin

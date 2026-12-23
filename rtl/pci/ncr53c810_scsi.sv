@@ -1917,7 +1917,7 @@ module ncr53c810_scsi #(
         cfg_reg_rd_rdy <= !rst && cfg_req && !cfg_we && cfg_reg[7] && !cfg_reg_rd_rdy;
         host_rd_rdy    <= !rst && host_reg_rd && !host_rd_rdy;
         sc_rd_rdy      <= !core_rst && !host_reg_rd;
-        sc_mm_rdy      <= !core_rst && (sc_st == SC_MMOVE_RD) && mm_is_io && !host_reg_rd && !sc_mm_rdy;
+        sc_mm_rdy      <= !core_rst && (sc_st == SC_MMOVE_RD) && mm_is_io && !host_reg_acc && !sc_mm_rdy;
 
         if (core_rst) begin
             mlab_v0            <= 5'd0;
@@ -2409,7 +2409,7 @@ module ncr53c810_scsi #(
                     SC_MMOVE_RD: begin
                         if (mm_is_io) begin
                             bm_req <= 1'b0;
-                            if (!host_reg_rd && sc_mm_rdy) begin
+                            if (!host_reg_acc && sc_mm_rdy) begin
                                 if (mm_src[6:0] == R_CTEST2) clr_sigp = 1'b1;
                                 mm_byte_latch <= sc_rreg_val;
                                 mm_src_ld     = 1'b1;

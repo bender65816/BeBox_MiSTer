@@ -1534,7 +1534,7 @@ module ppc603e_dcache #(
     assign m1_fast_dw    = 64'd0;
     assign stwcx_ok      = stwcx_ok_latch;
 
-    wire stwcx_resv_ok  = resv_valid && (resv_line == req_paddr_r[31:5]) &&
+    wire stwcx_resv_ok  = resv_valid && !flash_inv && (resv_line == req_paddr_r[31:5]) &&
                           !(snoop_inv_valid && (snoop_inv_paddr[31:5] == resv_line));
     wire rdata_lat_fill = (state == DC_FILL) && fill_rv_r && (fill_beat == req_paddr_r[4:3]);
     wire rdata_lat_ci   = (state == DC_CI_RD) && bus_rvalid;
@@ -1804,6 +1804,7 @@ module ppc603e_dcache #(
                 fill_snooped    <= 1'b1;
                 vipt_primed_r   <= 1'b0;
                 m2_primed_ok_r  <= 1'b0;
+                resv_valid      <= 1'b0;
             end else if (dc_clr_busy && !snoop_inv_valid) begin
                 if (dc_clr_idx == 7'd127)
                     dc_clr_busy <= 1'b0;
@@ -2080,16 +2081,25 @@ module ppc603e_dcache #(
                 end
 
                 DC_MISS_REQ: begin
-                    bus_req <= 1'b1;
-                    if (req_we_r) begin
-                        bus_we <= 1'b1;
-                        state  <= DC_WT_BUS;
-                    end else if (cache_lock) begin
-                        bus_we <= 1'b0;
-                        state  <= DC_CI_RD;
+                    if (req_stwcx_r &&
+                        (flash_inv || (snoop_inv_valid && (snoop_inv_paddr[31:5] == req_paddr_r[31:5])))) begin
+                        // Peer CPU or DMA won the 60x bus on reservation granule during DC_LOOKUP -> abort stwcx.
+                        bus_req        <= 1'b0;
+                        bus_we         <= 1'b0;
+                        stwcx_ok_latch <= 1'b0;
+                        state          <= DC_DONE;
                     end else begin
-                        bus_we <= 1'b0;
-                        state  <= DC_FILL;
+                        bus_req <= 1'b1;
+                        if (req_we_r) begin
+                            bus_we <= 1'b1;
+                            state  <= DC_WT_BUS;
+                        end else if (cache_lock) begin
+                            bus_we <= 1'b0;
+                            state  <= DC_CI_RD;
+                        end else begin
+                            bus_we <= 1'b0;
+                            state  <= DC_FILL;
+                        end
                     end
                 end
 
@@ -2118,7 +2128,7 @@ module ppc603e_dcache #(
                     if (bus_rvalid) begin
                         bus_req <= 1'b0;
                         if (req_lwarx_r) begin
-                            if (!(snoop_inv_valid && (snoop_inv_paddr[31:5] == req_paddr_r[31:5]))) begin
+                            if (!flash_inv && !(snoop_inv_valid && (snoop_inv_paddr[31:5] == req_paddr_r[31:5]))) begin
                                 resv_valid <= 1'b1;
                                 resv_line  <= req_paddr_r[31:5];
                             end else begin
