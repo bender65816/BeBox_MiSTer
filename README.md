@@ -59,6 +59,8 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 - **Boot chime**: Original BeBox firmware and BeOS R3 PowerPC have no hardware POST chime or OS startup sound, and booting from the install CD into the Installer does not launch `audio_server`.
 - **Audio playback (PlaySound and Sound preferences)**: BeOS R3's bundled PlaySound utility has no file-open window; launching it directly from Deskbar -> Applications without a file plays a short system beep and exits immediately. Open audio files by double-clicking .wav or .aiff files, dragging them onto PlaySound, or passing a file path in Terminal. BeOS R3 also defaults the DAC volume slider in Deskbar -> Preferences -> Sound to 75% (-22.5 dB on the CS4231A); raise the DAC slider to the top for 0 dB full-scale output. The optional third-party SoundPlay 2.3 beta demo on the BeOS R3 CD checks the RTC date against a January 1, 1999 expiration date.
 
+- **HDMI sync stability**: If your global `MiSTer.ini` enables synchronous low-latency HDMI frame-locking (vsync_adjust=2), add a per-core [BeBox*] section with vsync_adjust=0 in `/media/fat/MiSTer.ini` so the HDMI scaler triple-buffers across boot and SVGA resolution switches without forcing monitor resyncs.
+
 ## OSD Options
 
 | Option | Values | Notes |
@@ -103,12 +105,12 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
   - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD-backed NVRAM persistence across power-off are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 10)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 7)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 37,875 | 41,910 | 90% |
-| Total Registers | 39,273 | — | — |
+| Logic Utilization (ALMs) | 37,933 | 41,910 | 91% |
+| Total Registers | 39,467 | — | — |
 | Block Memory (M10K Blocks) | 505 | 553 | 91% |
 | Block Memory Bits | 2,752,676 | 5,662,720 | 49% |
 | DSP Blocks | 35 | 112 | 31% |
@@ -118,15 +120,15 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.419 ns (Slow 100C) | +0.120 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | 1080p60 HDMI scaler (ascal) | +0.020 ns (Slow -40C) | +0.106 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.912 ns (Slow -40C) | +0.148 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.275 ns (Slow 100C) | +0.150 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +9.053 ns (Slow 100C) | +0.117 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +9.516 ns (Slow 100C) | +0.126 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.104 ns (Slow -40C) | +0.127 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.273 ns (Slow 100C) | +0.117 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.117 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +1.309 ns (Slow -40C) | +0.140 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +3.353 ns (Slow 100C) | +0.148 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +7.996 ns (Slow 100C) | +0.115 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +8.816 ns (Slow 100C) | +0.119 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +12.442 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +3.404 ns, Removal slack is +0.360 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +3.562 ns, Removal slack is +0.308 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 
