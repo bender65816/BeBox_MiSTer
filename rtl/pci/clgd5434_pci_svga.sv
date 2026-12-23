@@ -1066,9 +1066,46 @@ module clgd5434_pci_svga (
     // -----------------------------------------------------------------------
     // 5. Pixel Clock Scanout & Hardware Cursor Compositor (clk_vid = 50 MHz)
     // -----------------------------------------------------------------------
-    // Adaptive CE_PIXEL divider from 50 MHz clk_vid:
-    //   <= 640px  -> /2 = 25.0 MHz (640x480 @ ~60 Hz)
-    //   >  640px  -> /1 = 50.0 MHz (800x600 @ ~72 Hz; 1024x768 / 1280x1024 scaled via ascal)
+    // Adaptive CE_PIXEL divider & ~60.0 Hz VESA blanking totals from 50 MHz clk_vid:
+    //   <= 640px  -> /2 = 25.0 MHz (794 x 525 -> 640x480 @ 59.97 Hz)
+    //   641..800  -> /1 = 50.0 MHz (1040 x 801 -> 800x600 @ 60.02 Hz)
+    //   >  800px  -> /1 = 50.0 MHz (1024x768 / 1152x864 / 1280x1024 scaled via ascal)
+    // Synchronize clk_sys reset & display geometry into clk_vid
+    logic        rst_sys_r, sys_blank_r;
+    logic [10:0] sys_w_r, sys_h_r;
+    logic  [2:0] sys_bpp_r;
+    always_ff @(posedge clk_sys) begin
+        rst_sys_r <= rst;
+        if (rst) begin
+            sys_w_r     <= 11'd640;
+            sys_h_r     <= 11'd480;
+            sys_bpp_r   <= 3'd0;
+            sys_blank_r <= 1'b1;
+        end else begin
+            sys_w_r     <= active_width;
+            sys_h_r     <= active_height;
+            sys_bpp_r   <= bpp_mode;
+            sys_blank_r <= sr1_blank | ~pci_mem_en;
+        end
+    end
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        rst_vid_meta;
+    logic        rst_vid_sync;
+    always_ff @(posedge clk_vid) begin
+        rst_vid_meta <= rst_sys_r;
+        rst_vid_sync <= rst_vid_meta;
+    end
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [10:0] w_vid_meta, h_vid_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic  [2:0] bpp_vid_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        blank_vid_meta;
+
+    logic [10:0] w_vid_sync, h_vid_sync, w_vid_prev, h_vid_prev, w_vid_pend, h_vid_pend;
+    logic  [2:0] bpp_vid_sync, bpp_vid_prev, bpp_vid_pend;
     logic [10:0] w_vid, h_vid;
     logic  [2:0] bpp_vid;
     logic        blank_screen_vid;
@@ -1077,10 +1114,30 @@ module clgd5434_pci_svga (
     logic [17:0] cur_bg_vid, cur_fg_vid;
 
     always_ff @(posedge clk_vid) begin
-        w_vid            <= active_width;
-        h_vid            <= active_height;
-        bpp_vid          <= bpp_mode;
-        blank_screen_vid <= sr1_blank | ~pci_mem_en;
+        w_vid_meta       <= sys_w_r;
+        h_vid_meta       <= sys_h_r;
+        bpp_vid_meta     <= sys_bpp_r;
+        blank_vid_meta   <= sys_blank_r;
+
+        w_vid_sync       <= w_vid_meta;
+        h_vid_sync       <= h_vid_meta;
+        bpp_vid_sync     <= bpp_vid_meta;
+        blank_screen_vid <= blank_vid_meta;
+
+        w_vid_prev       <= w_vid_sync;
+        h_vid_prev       <= h_vid_sync;
+        bpp_vid_prev     <= bpp_vid_sync;
+
+        if (rst_vid_sync) begin
+            w_vid_pend   <= 11'd640;
+            h_vid_pend   <= 11'd480;
+            bpp_vid_pend <= 3'd0;
+        end else if ({w_vid_sync, h_vid_sync, bpp_vid_sync} == {w_vid_prev, h_vid_prev, bpp_vid_prev}) begin
+            w_vid_pend   <= w_vid_sync;
+            h_vid_pend   <= h_vid_sync;
+            bpp_vid_pend <= bpp_vid_sync;
+        end
+
         hwc_en_vid       <= hwc_en;
         hwc_64_vid       <= hwc_64x64;
         cur_x_vid        <= cursor_x;
@@ -1091,16 +1148,20 @@ module clgd5434_pci_svga (
 
     logic [1:0]  pdiv;
     logic [11:0] hx, vy;
-    wire [1:0]   pix_div_max = (w_vid <= 11'd640) ? 2'd1 : 2'd0;
+    wire         vid_is_640  = (w_vid <= 11'd640);
+    wire         vid_is_800  = !vid_is_640 && (w_vid <= 11'd800);
+    wire [1:0]   pix_div_max = vid_is_640 ? 2'd1 : 2'd0;
     wire         ce_step     = (pdiv >= pix_div_max);
+    wire [7:0]   hx_blank_m1 = vid_is_640 ? 8'd153 : (vid_is_800 ? 8'd239 : 8'd159);
+    wire [7:0]   vy_blank_m1 = vid_is_800 ? 8'd200 : 8'd44;
 
     // Relative-offset differences replace 6x12b adders & 10x12b comparators on clk_vid
     wire [12:0] hx_over     = {1'b0, hx} - {2'b00, w_vid};
     wire [12:0] vy_over     = {1'b0, vy} - {2'b00, h_vid};
     wire        hx_active   = hx_over[12];
     wire        vy_active   = vy_over[12];
-    wire        hx_end_line = !hx_over[12] && ((|hx_over[11:8]) || (hx_over[7:0] >= 8'd159));
-    wire        vy_end_frm  = !vy_over[12] && ((|vy_over[11:6]) || (vy_over[5:0] >= 6'd44));
+    wire        hx_end_line = !hx_over[12] && ((|hx_over[11:8]) || (hx_over[7:0] >= hx_blank_m1));
+    wire        vy_end_frm  = !vy_over[12] && ((|vy_over[11:8]) || (vy_over[7:0] >= vy_blank_m1));
 
     // Dual-port read of line_buf, pal_ram, and cur_buf on clk_vid (ce_step-locked 3-stage pipeline)
     logic [63:0] vid_dw_q;
@@ -1163,22 +1224,11 @@ module clgd5434_pci_svga (
     wire [23:0] final_rgb   = cur_ovl_s2[0] ? (cur_ovl_s2[1] ? cur_fg24 : cur_bg24) :
                               cur_ovl_s2[1] ? (~base_rgb_s2) : base_rgb_s2;
 
-    // Synchronize clk_sys reset into clk_vid
-    logic rst_sys_r;
-    always_ff @(posedge clk_sys) begin
-        rst_sys_r <= rst;
-    end
-
-    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
-    logic rst_vid_meta;
-    logic rst_vid_sync;
-    always_ff @(posedge clk_vid) begin
-        rst_vid_meta <= rst_sys_r;
-        rst_vid_sync <= rst_vid_meta;
-    end
-
     always_ff @(posedge clk_vid) begin
         if (rst_vid_sync) begin
+            w_vid       <= 11'd640;
+            h_vid       <= 11'd480;
+            bpp_vid     <= 3'd0;
             pdiv        <= 2'd0;
             hx          <= 12'd0;
             vy          <= 12'd0;
@@ -1214,7 +1264,7 @@ module clgd5434_pci_svga (
                     if (vy_active && (vy_over[11:0] != 12'hFFF)) begin
                         vid_req_y   <= vy_p1[10:0];
                         vid_req_tog <= ~vid_req_tog;
-                    end else if (vy_over == 13'd44) begin
+                    end else if (vy_end_frm) begin
                         vid_req_y   <= 11'd0;
                         vid_req_tog <= ~vid_req_tog;
                     end
@@ -1266,7 +1316,14 @@ module clgd5434_pci_svga (
 
                 if (hx_end_line) begin
                     hx <= 12'd0;
-                    vy <= vy_end_frm ? 12'd0 : vy_p1;
+                    if (vy_end_frm) begin
+                        vy      <= 12'd0;
+                        w_vid   <= w_vid_pend;
+                        h_vid   <= h_vid_pend;
+                        bpp_vid <= bpp_vid_pend;
+                    end else begin
+                        vy <= vy_p1;
+                    end
                 end else begin
                     hx <= hx_p1;
                 end

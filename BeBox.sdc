@@ -12,9 +12,9 @@ set_clock_groups -asynchronous -group [get_clocks {emu|pllv|*|divclk}]
 
 set_false_path -to [get_keepers {*_meta*}]
 
-# Tighten pll_hdmi (148.5 MHz ascal) and clk_cpu (92.31 MHz nominal -> 100-133 MHz
-# Turbo headroom) setup targets during Fitter placement/routing.
+# Tighten pll_hdmi (148.5 MHz 1080p60 / 185.2 MHz 1440p60 ascal) and clk_cpu
+# (92.31 MHz nominal -> 100-133 MHz Turbo headroom) setup targets during Fitter.
 if {[info exists ::TimeQuestInfo(nameofexecutable)] && $::TimeQuestInfo(nameofexecutable) eq "quartus_fit"} {
-    set_clock_uncertainty -add -setup 0.460 -from [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] -to [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}]
+    set_clock_uncertainty -add -setup 1.050 -from [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}] -to [get_clocks {pll_hdmi|pll_hdmi_inst|altera_pll_i|*[0].*|divclk}]
     set_clock_uncertainty -add -setup 0.200 -from [get_clocks {emu|u_pll_cpu|u_pll_cpu|*|divclk}] -to [get_clocks {emu|u_pll_cpu|u_pll_cpu|*|divclk}]
 }
