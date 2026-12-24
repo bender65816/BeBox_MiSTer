@@ -50,6 +50,7 @@ module tl16c554_quad_uart #(
     // Per-channel Serial Wire & Modem Handshake ([0]=COM3, [1]=COM4, [2]=MIDI1, [3]=MIDI2)
     input  logic  [3:0] flow_en_in,
     input  logic [31:0] uart_speed_in,
+    input  logic  [3:0] midi1_msr_strap,
     input  logic  [3:0] rxd_in,
     output logic  [3:0] txd_out,
     input  logic  [3:0] cts_n_in,
@@ -71,7 +72,7 @@ module tl16c554_quad_uart #(
     uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(8_000_000), .SIM_REAL_BAUD(SIM_REAL_BAUD), .ENABLE_SERIAL_RX(1'b0)) u_com3 (
         .clk(clk), .rst(rst), .cs(cs_com3), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_com3), .irq(irq_com3),
-        .ext_flow_en(flow_en_in[0]), .ext_uart_speed(uart_speed_in),
+        .ext_flow_en(flow_en_in[0]), .ext_uart_speed(uart_speed_in), .msr_strap(4'h0),
         .rxd(rxd_in[0]), .txd(txd_out[0]),
         .cts_n(cts_n_in[0]), .rts_n(rts_n_out[0]), .dtr_n(dtr_n_out[0]), .dsr_n(dsr_n_in[0]),
         .tx_byte_valid(com3_txv), .tx_byte_out(com3_txb),
@@ -81,17 +82,18 @@ module tl16c554_quad_uart #(
     uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(8_000_000), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_com4 (
         .clk(clk), .rst(rst), .cs(cs_com4), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_com4), .irq(irq_com4),
-        .ext_flow_en(flow_en_in[1]), .ext_uart_speed(uart_speed_in),
+        .ext_flow_en(flow_en_in[1]), .ext_uart_speed(uart_speed_in), .msr_strap(4'h0),
         .rxd(rxd_in[1]), .txd(txd_out[1]),
         .cts_n(cts_n_in[1]), .rts_n(rts_n_out[1]), .dtr_n(dtr_n_out[1]), .dsr_n(dsr_n_in[1]),
         .tx_byte_valid(com4_tx_valid), .tx_byte_out(com4_tx_byte),
         .rx_byte_valid(com4_rx_valid), .rx_byte_in(com4_rx_byte)
     );
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(500_000), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_midi1 (
+    // MIDI 1 MSR[7:4] (ISA 0x3A6) straps the 4-bit BeBox motherboard ID ({DCD,RI,DSR,CTS})
+    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(500_000), .SIM_REAL_BAUD(SIM_REAL_BAUD), .USE_MSR_STRAP(1'b1)) u_midi1 (
         .clk(clk), .rst(rst), .cs(cs_midi1), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_midi1), .irq(irq_midi1),
-        .ext_flow_en(1'b0), .ext_uart_speed(32'd0),
+        .ext_flow_en(1'b0), .ext_uart_speed(32'd0), .msr_strap(midi1_msr_strap),
         .rxd(rxd_in[2]), .txd(txd_out[2]),
         .cts_n(cts_n_in[2]), .rts_n(rts_n_out[2]), .dtr_n(dtr_n_out[2]), .dsr_n(dsr_n_in[2]),
         .tx_byte_valid(midi1_tx_valid), .tx_byte_out(midi1_tx_byte),
@@ -101,7 +103,7 @@ module tl16c554_quad_uart #(
     uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(500_000), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_midi2 (
         .clk(clk), .rst(rst), .cs(cs_midi2), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_midi2), .irq(irq_midi2),
-        .ext_flow_en(1'b0), .ext_uart_speed(32'd0),
+        .ext_flow_en(1'b0), .ext_uart_speed(32'd0), .msr_strap(4'h0),
         .rxd(rxd_in[3]), .txd(txd_out[3]),
         .cts_n(cts_n_in[3]), .rts_n(rts_n_out[3]), .dtr_n(dtr_n_out[3]), .dsr_n(dsr_n_in[3]),
         .tx_byte_valid(midi2_tx_valid), .tx_byte_out(midi2_tx_byte),

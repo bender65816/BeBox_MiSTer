@@ -874,6 +874,15 @@ __attribute__((minsize)) void c_io_main(void) {
     uint16_t swapped = (uint16_t)((raw_adc >> 8) | (raw_adc << 8));
     if (swapped <= 256) fail_io(0x505, swapped);
 
+    // MIDI 1 MSR[7:4] (ISA 0x03A6) motherboard_version() strap (0x80 -> Dual603-133 Rev 6) + loopback
+    uint8_t midi1_msr = in8(0x03A6);
+    if ((midi1_msr & 0xF0U) != 0x80U) fail_io(0x506, midi1_msr);
+    out8(0x03A4, 0x1AU); // MCR: Loopback=1, OUT2=1, RTS=1 -> MSR[7:4] = {OUT2,OUT1,DTR,RTS} = 1001 = 0x90
+    if ((in8(0x03A6) & 0xF0U) != 0x90U) fail_io(0x507, in8(0x03A6));
+    out8(0x03A4, 0x00U); // Restore normal MCR -> MSR[7:4] = 0x80, clear delta read
+    (void)in8(0x03A6);
+    if (in8(0x03A6) != 0x80U) fail_io(0x508, in8(0x03A6));
+
     // CS4231A 16-bit Big-Endian Stereo 48 kHz Playback on 82378ZB DMA Channel 6!
     volatile uint16_t *pcm = (volatile uint16_t *)0x00040000U;
     for (int f = 0; f < 8; f++) {
