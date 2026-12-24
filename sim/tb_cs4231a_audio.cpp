@@ -233,35 +233,42 @@ int main(int argc, char **argv) {
     sim.ireg_wr(1, 0xC0); // Capture R = Post-Mix Output (src=3, 0 dB)
 
     // 3a. 16-bit Big-Endian Stereo + 64-byte (16-frame) FIFO stall immunity + TRD pause-on-INT
+    // Per CS4231A datasheet (DS139PP2 pp. 15, 25-26), Playback Current Count (I14/I15)
+    // decrements on each DMA sample transfer into the 16-sample FIFO, and PDRQ stays active
+    // across all bytes of each sample transfer.
     sim.ireg_wr(0x40 | 8,  0xDC); // 16b BE Stereo, 48 kHz
     sim.ireg_wr(0x40 | 28, 0xD0); // Capture 16b BE Stereo
     sim.io_wr(0x0830, 0);
     while (sim.ireg_rd(11) & 0x20) sim.step_sys(200);
-    sim.ireg_wr(15, 7);  // PI after 8 frames
+    sim.ireg_wr(15, 15); // PI after 16 DMA sample transfers (64-byte FIFO full)
     sim.ireg_wr(14, 0);
     sim.ireg_wr(31, 15);
     sim.ireg_wr(30, 0);
-    sim.ireg_wr(0x20 | 9, 0x03); // TRD=1 | I9: PEN=1, CEN=1!
+    sim.ireg_wr(0x20 | 9, 0x03); // TRD=1 | I9: PEN=1, CEN=1
 
-    // Pre-fill entire 64-byte Playback FIFO (16 stereo frames = 64 bytes)
+    // Pre-fill entire 64-byte Playback FIFO checking play_dreq before every single 8-bit DMA byte
     int pushed = 0;
     for (int f = 0; f < 16; f++) {
-        check(dut->play_dreq, "play_dreq must stay high while filling 64-byte FIFO");
         int16_t sl = (int16_t)(4000 + f * 500);
         int16_t sr = (int16_t)(-3000 - f * 500);
-        sim.push_dma_byte((sl >> 8) & 0xFF);
-        sim.push_dma_byte(sl & 0xFF);
-        sim.push_dma_byte((sr >> 8) & 0xFF);
-        sim.push_dma_byte(sr & 0xFF);
-        pushed += 4;
+        uint8_t fb[4] = {
+            (uint8_t)((sl >> 8) & 0xFF), (uint8_t)(sl & 0xFF),
+            (uint8_t)((sr >> 8) & 0xFF), (uint8_t)(sr & 0xFF)
+        };
+        for (int b = 0; b < 4; b++) {
+            check(dut->play_dreq, "play_dreq must stay high across all 4 bytes of each sample until 64B FIFO is full");
+            sim.push_dma_byte(fb[b]);
+            pushed++;
+        }
     }
     check(pushed == 64 && !dut->play_dreq, "play_dreq must drop once 64-byte FIFO is full");
+    check(dut->irq, "PI must assert immediately upon 16th DMA sample transfer into FIFO");
 
-    // Simulate a massive 8-frame (6,000 clk_sys = 166 us) DMA bus stall with ZERO new DMA writes!
-    while (!dut->irq) sim.step_sys(10);
+    // Simulate an 8-frame (~166 us) DMA bus / ISR stall with ZERO new DMA writes while DAC drains 8 frames
+    sim.step_sys(8 * 695);
     uint8_t i24_st = sim.ireg_rd(0x20 | 24);
-    check((i24_st & 0x10) != 0, "PI must assert after 8 frames");
-    check((i24_st & 0x0F) == 0, "64B FIFO must suffer ZERO underruns/overruns across 166 us bus stall");
+    check((i24_st & 0x10) != 0, "PI must remain latched in I24[4]");
+    check((i24_st & 0x0F) == 0, "64B FIFO must suffer ZERO underruns/overruns across 166 us ISR/bus stall");
     // Because 8 frames were consumed (32 bytes left in FIFO), space exists, BUT TRD=1 & INT=1 MUST block play_dreq!
     sim.io_wr(0x0830, 0x20 | 9);
     check(!dut->play_dreq, "TRD=1 must suppress play_dreq while INT is pending");
@@ -803,6 +810,146 @@ int main(int argc, char **argv) {
         printf("OK (L=[%d,%d] R=[%d,%d] max_lr_skew=%d tog_skew=%d plateau_skew=%d/%d)\n",
                m_min_l, m_max_l, m_min_r, m_max_r, max_lr_skew,
                max_spkr_tog_skew, max_plateau_skew, plateau_checked);
+    }
+
+    // 9. CS4231A DACZ Polarity & BeOS R3 Page-Crossing Single-Buffer DMA Stream
+    printf("  9. CS4231A DACZ hold/zero polarity & BeOS R3 page-crossing DMA reload... ");
+    {
+        sim.reset();
+        dut->cfg_out_mode  = 0;
+        dut->cfg_in_mode   = 0;
+        dut->cfg_cd_direct = 0;
+
+        sim.ireg_wr(12, 0x40);       // Mode 2
+        sim.ireg_wr(0x40 | 8, 0xDB); // 16-bit BE Stereo, 44.1 kHz
+        sim.ireg_wr(0x40 | 9, 0x00); // CAL=00
+        sim.io_wr(0x0830, 0);
+        while (sim.ireg_rd(11) & 0x20) sim.step_sys(200);
+        sim.ireg_wr(2,  0x88);
+        sim.ireg_wr(3,  0x88);
+        sim.ireg_wr(6,  0x00);       // DAC L 0 dB
+        sim.ireg_wr(7,  0x00);       // DAC R 0 dB
+        sim.ireg_wr(10, 0x02);       // IEN=1
+
+        // 9a. DACZ=0 (I16=0x80, BeOS R3 setting) must HOLD last valid sample on underrun;
+        //     DACZ=1 (I16=0x81) must force DAC output to AC center-scale zero on underrun.
+        sim.ireg_wr(16, 0x80);       // OLB=1, DACZ=0 (hold last valid sample)
+        sim.ireg_wr(24, 0x00);
+        sim.ireg_wr(9,  0x01);       // PEN=1
+        for (int f = 0; f < 2; f++) {
+            sim.push_dma_byte(0x52); sim.push_dma_byte(0x08); // +21000
+            sim.push_dma_byte(0xB5); sim.push_dma_byte(0xC8); // -19000
+        }
+        sim.step_sys(5 * 760);       // Drain 2 frames and trigger underrun (PU=1)
+        check((sim.ireg_rd(24) & 0x01) != 0, "Underrun must set I24[0] PU");
+        check(std::abs((int)(int16_t)dut->wss_l - 21000) <= 32 &&
+              std::abs((int)(int16_t)dut->wss_r + 19000) <= 32,
+              "DACZ=0 (I16[0]=0) must hold last valid sample across playback underrun");
+        sim.ireg_wr(9, 0x00);
+
+        sim.ireg_wr(16, 0x81);       // OLB=1, DACZ=1 (go to center-scale zero)
+        sim.ireg_wr(24, 0x00);
+        sim.ireg_wr(9,  0x01);
+        for (int f = 0; f < 2; f++) {
+            sim.push_dma_byte(0x52); sim.push_dma_byte(0x08);
+            sim.push_dma_byte(0xB5); sim.push_dma_byte(0xC8);
+        }
+        sim.step_sys(5 * 760);
+        check((sim.ireg_rd(24) & 0x01) != 0, "Underrun with DACZ=1 must set I24[0] PU");
+        check((int16_t)dut->wss_l == 0 && (int16_t)dut->wss_r == 0,
+              "DACZ=1 (I16[0]=1) must force DAC output to AC zero on playback underrun");
+        sim.ireg_wr(9, 0x00);
+
+        // 9b. BeOS R3 page-crossing single-buffer DMA streaming (64-frame page + 8-frame 32B tail)
+        //     with 180 us (6,000 clk_sys) SMP/MIDI ISR latency on every IRQ 24 before DMA reload!
+        sim.ireg_wr(16, 0x80);       // BeOS R3 default: OLB=1, DACZ=0
+        sim.ireg_wr(24, 0x00);
+
+        const int seg_frames[6] = {64, 8, 64, 8, 64, 8}; // Alternating main page & 32-byte page tail
+        int seg_idx      = 0;
+        int dma_rem      = seg_frames[0] * 4;
+        int frame_cursor = 0;
+        int byte_in_frm  = 0;
+        uint8_t cur_fb[4] = {0, 0, 0, 0};
+
+        // Arm Segment 0 with exact BeOS R3 start_playback sequence (I15, I14, R0=0x29 PEN=1)
+        sim.ireg_wr(15, (uint8_t)((seg_frames[0] - 1) & 0xFF));
+        sim.ireg_wr(14, (uint8_t)((seg_frames[0] - 1) >> 8));
+        sim.ireg_wr(0x20 | 9, 0x01); // TRD=1 | I9: PEN=1
+
+        int isr_countdown = -1;
+        int completed_irqs = 0;
+        uint64_t nxt_48k = sim.t_ps + 20833333ULL;
+        int out_cnt = 0;
+        int16_t prev1_l = 0, prev2_l = 0;
+        int max_d1 = 0, max_d2 = 0;
+
+        while (seg_idx < 6) {
+            if (dut->irq && isr_countdown < 0) {
+                // Simulate 180 us (6,000 clk_sys cycles) of SMP MIDI synth spinlock + IRQ dispatch
+                isr_countdown = 6000;
+            }
+            if (isr_countdown > 0) {
+                isr_countdown--;
+            } else if (isr_countdown == 0) {
+                isr_countdown = -1;
+                completed_irqs++;
+                // Execute exact BeOS R3 sound_inth + start_playback register sequence
+                uint8_t st24 = sim.ireg_rd(24);
+                check((st24 & 0x10) != 0, "sound_inth must observe PI=1 in I24");
+                check((st24 & 0x0F) == 0, "16-sample FIFO must absorb 180 us ISR latency with ZERO underruns");
+                sim.ireg_wr(24, st24 & 0xEF); // Clear PI
+                seg_idx++;
+                if (seg_idx < 6) {
+                    int nf = seg_frames[seg_idx];
+                    sim.ireg_wr(15, (uint8_t)((nf - 1) & 0xFF));
+                    sim.ireg_wr(14, (uint8_t)((nf - 1) >> 8));
+                    sim.ireg_wr(0x20 | 9, 0x01); // Restore TRD=1 | I9, keep PEN=1
+                    dma_rem = nf * 4;
+                }
+                continue;
+            }
+
+            // Single-cycle 82378ZB DMA Ch 6 transfers only while dma_rem > 0 and play_dreq == 1
+            if (dma_rem > 0 && dut->play_dreq) {
+                if (byte_in_frm == 0) {
+                    int16_t sl = (int16_t)std::lrint(22000.0 * std::sin(2.0 * pi * 440.0 * frame_cursor / 44100.0));
+                    int16_t sr = (int16_t)std::lrint(22000.0 * std::cos(2.0 * pi * 440.0 * frame_cursor / 44100.0));
+                    frame_cursor++;
+                    cur_fb[0] = (uint8_t)((sl >> 8) & 0xFF);
+                    cur_fb[1] = (uint8_t)(sl & 0xFF);
+                    cur_fb[2] = (uint8_t)((sr >> 8) & 0xFF);
+                    cur_fb[3] = (uint8_t)(sr & 0xFF);
+                }
+                sim.push_dma_byte(cur_fb[byte_in_frm]);
+                byte_in_frm = (byte_in_frm + 1) & 3;
+                dma_rem--;
+            } else {
+                sim.step_sys(1);
+            }
+
+            if (sim.t_ps >= nxt_48k) {
+                nxt_48k += 20833333ULL;
+                int16_t ol = (int16_t)dut->resampled_l;
+                if (out_cnt >= 30) {
+                    int d1 = std::abs((int)ol - (int)prev1_l);
+                    int d2 = std::abs((int)ol - 2 * (int)prev1_l + (int)prev2_l);
+                    if (d1 > max_d1) max_d1 = d1;
+                    if (d2 > max_d2) max_d2 = d2;
+                }
+                prev2_l = prev1_l;
+                prev1_l = ol;
+                out_cnt++;
+            }
+        }
+        sim.ireg_wr(9, 0x00);
+        // Ideal 440 Hz @ 48 kHz: max |d1| = 22000 * 2*pi*440/48000 = ~1267, max |d2| < 250
+        check(completed_irqs == 6 && frame_cursor == 216,
+              "All 6 BeOS R3 scatter-gather segments (216 stereo frames) must complete cleanly");
+        check(max_d1 > 1000 && max_d1 < 1600 && max_d2 < 350,
+              "Resampled 48 kHz sine across 6 scatter-gather DMA reloads + 180 us ISRs must be 100% glitch-free");
+        printf("OK (irqs=%d, frames=%d, max_d1=%d, max_d2=%d)\n",
+               completed_irqs, frame_cursor, max_d1, max_d2);
     }
 
     printf("[tb_cs4231a_audio] ALL AUDIO HARDWARE ACCURACY UNIT TESTS PASSED!\n");

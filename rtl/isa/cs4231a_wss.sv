@@ -313,7 +313,7 @@ module cs4231a_wss
     logic [15:0] pb_cnt;
     logic        pb_started;
     logic        pb_ima_nib_odd;
-    logic  [1:0] pb_ima_byte_mod;
+    logic  [1:0] pb_dma_bpos;
 
     logic  [6:0] cap_wr_ptr, cap_cmt_ptr, cap_rd_ptr;
     logic        cap_wr_en;
@@ -349,8 +349,9 @@ module cs4231a_wss
     wire [6:0] cap_ram_avail_cnt = cap_cmt_ptr - cap_rd_ptr;
     wire [6:0] cap_total_cnt     = cap_ram_avail_cnt + {5'd0, cap_stage_cnt} + {6'd0, cap_prefetch_busy};
 
+    wire [2:0] pb_rem_unit     = pb_dma_unit - {1'b0, pb_dma_bpos};
     wire       trd_block       = trd_en && int_flag;
-    wire       pb_fifo_space   = (pb_total_cnt <= (7'd64 - {4'd0, pb_dma_unit})) && !pb_pend_valid;
+    wire       pb_fifo_space   = ((pb_total_cnt + {4'd0, pb_rem_unit}) <= 7'd64) && !pb_pend_valid;
     wire       play_dreq_int   = play_en && !ppio_en && !trd_block && pb_fifo_space;
 
     assign     sdc_cap_active  = sdc_en && !play_en && cap_en;
@@ -802,7 +803,7 @@ module cs4231a_wss
             pb_cnt            <= 16'd0;
             pb_started        <= 1'b0;
             pb_ima_nib_odd    <= 1'b0;
-            pb_ima_byte_mod   <= 2'd0;
+            pb_dma_bpos       <= 2'd0;
             pb_pio_bpos       <= 2'd0;
 
             cap_wr_ptr        <= 7'd0;
@@ -894,16 +895,30 @@ module cs4231a_wss
 
             if (pb_push_req) begin
                 if (pb_ram_not_full) begin
-                    pb_wr_en   <= 1'b1;
-                    pb_wr_addr <= pb_wr_ptr[5:0];
-                    pb_wr_data <= pb_push_byte;
-                    pb_wr_ptr  <= pb_wr_ptr + 7'd1;
+                    logic pb_unit_done;
+                    pb_unit_done = ({1'b0, pb_dma_bpos} + 3'd1 >= pb_dma_unit);
+                    pb_wr_en     <= 1'b1;
+                    pb_wr_addr   <= pb_wr_ptr[5:0];
+                    pb_wr_data   <= pb_push_byte;
+                    pb_wr_ptr    <= pb_wr_ptr + 7'd1;
                     if (pb_push_16b_hi) begin
                         pb_pend_valid <= 1'b1;
                         pb_pend_byte  <= play_dma_data[7:0];
                     end
-                    if (pb_push_pio)
-                        pb_pio_bpos <= (pb_pio_bpos + 2'd1 >= pb_dma_unit[1:0]) ? 2'd0 : (pb_pio_bpos + 2'd1);
+                    if (pb_push_pio) begin
+                        pb_pio_bpos <= ({1'b0, pb_pio_bpos} + 3'd1 >= pb_dma_unit) ? 2'd0 : (pb_pio_bpos + 2'd1);
+                    end else begin
+                        pb_dma_bpos <= pb_unit_done ? 2'd0 : (pb_dma_bpos + 2'd1);
+                        if (pb_unit_done) begin
+                            if (pb_cnt == 16'd0) begin
+                                pb_cnt         <= {r_i14, r_i15};
+                                r_i24[4]       <= 1'b1; // PI
+                                int_mode1_flag <= 1'b1;
+                            end else begin
+                                pb_cnt <= pb_cnt - 16'd1;
+                            end
+                        end
+                    end
                 end else begin
                     r_i24[1] <= 1'b1;
                     pur_err  <= 1'b1;
@@ -1022,47 +1037,30 @@ module cs4231a_wss
                         mix_start <= 1'b1;
                     if (play_en) begin
                         if (pb_stage_cnt >= pb_frame_bytes) begin
-                            logic dec_pb_cnt;
                             pb_started <= 1'b1;
-                            dec_pb_cnt = 1'b1;
 
                             if (pb_fmt == 3'b101) begin
                                 ima_job <= 2'd0;
                                 ima_nib <= (!pb_stereo && pb_ima_nib_odd) ? pb_stage[0][3:0] : pb_stage[0][7:4];
                                 ima_st  <= IMA_LOAD;
                                 if (pb_stereo) begin
-                                    pb_ima_r_nib    <= pb_stage[0][3:0];
-                                    pop_pb          = 3'd1;
-                                    dec_pb_cnt      = (pb_ima_byte_mod == 2'd3);
-                                    pb_ima_byte_mod <= pb_ima_byte_mod + 2'd1;
+                                    pb_ima_r_nib <= pb_stage[0][3:0];
+                                    pop_pb       = 3'd1;
                                 end else if (pb_ima_nib_odd) begin
-                                    pb_ima_nib_odd  <= 1'b0;
-                                    pop_pb          = 3'd1;
-                                    dec_pb_cnt      = (pb_ima_byte_mod == 2'd3);
-                                    pb_ima_byte_mod <= pb_ima_byte_mod + 2'd1;
+                                    pb_ima_nib_odd <= 1'b0;
+                                    pop_pb         = 3'd1;
                                 end else begin
                                     pb_ima_nib_odd <= 1'b1;
                                     pop_pb         = 3'd0;
-                                    dec_pb_cnt     = 1'b0;
                                 end
                             end else begin
                                 cur_pcm_ld = 1'b1;
                                 pop_pb     = pb_frame_bytes;
                             end
-
-                            if (dec_pb_cnt) begin
-                                if (pb_cnt == 16'd0) begin
-                                    pb_cnt         <= {r_i14, r_i15};
-                                    r_i24[4]       <= 1'b1; // PI
-                                    int_mode1_flag <= 1'b1;
-                                end else begin
-                                    pb_cnt <= pb_cnt - 16'd1;
-                                end
-                            end
                         end else if (pb_started) begin
                             r_i24[0] <= 1'b1; // PU
                             pur_err  <= 1'b1;
-                            if (!dacz_en) cur_clr = 1'b1;
+                            if (dacz_en) cur_clr = 1'b1;
                         end
                     end
                 end
@@ -1170,7 +1168,7 @@ module cs4231a_wss
                         logic [1:0] cap_pio_next;
                         logic       cap_pio_wrap;
                         cap_pio_next = cap_pio_bpos + 2'd1;
-                        cap_pio_wrap = (cap_pio_next >= cap_dma_unit[1:0]);
+                        cap_pio_wrap = ({1'b0, cap_pio_bpos} + 3'd1 >= cap_dma_unit);
                         pop_cap      = 2'd1;
                         cap_pio_bpos <= cap_pio_wrap ? 2'd0 : cap_pio_next;
                         if (cap_pio_wrap) cap_cnt_dec = 1'b1;
@@ -1304,7 +1302,7 @@ module cs4231a_wss
                                         if (ima_st != IMA_IDLE && !ima_job[1])
                                             ima_st <= IMA_IDLE;
                                         pb_ima_nib_odd  <= 1'b0;
-                                        pb_ima_byte_mod <= 2'd0;
+                                        pb_dma_bpos     <= 2'd0;
                                         if (wdata[0]) begin
                                             pb_cnt      <= {r_i14, r_i15};
                                             pb_pio_bpos <= 2'd0;
