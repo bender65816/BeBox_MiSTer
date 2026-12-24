@@ -2,7 +2,13 @@
 
 BeBox Dual603-66 / Dual603-133 workstation core for MiSTer FPGA (DE10-Nano).
 
+Founded in 1990 by former Apple executives Jean-Louis Gassée and Steve Sakoman, Be Inc. introduced the BeBox in October 1995 as a dual-processor PowerPC workstation purpose-built for its symmetric-multiprocessing, media-centric operating system, BeOS. The original Dual603-66 paired two 66 MHz Motorola PowerPC 603 processors with PCI and ISA expansion slots, Fast SCSI-2, 16-bit stereo audio, four serial ports, dual MIDI ports, an analog/digital GeekPort for hardware experimentation, and twin vertical 16-LED CPU activity meters ("Blinkenlights") embedded in the front bezel, followed in August 1996 by the faster 133 MHz PowerPC 603e-based Dual603-133. Fewer than 2,000 units — roughly 1,000 Dual603-66 and 800 Dual603-133 systems — shipped before Be halted hardware production in January 1997 to focus on BeOS software, making original BeBox workstations among the rarest personal computers of the 1990s.
+
 Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog, booting the original BeBox Boot Nub and BeOS R3 PowerPC ROM into the multi-threaded BeOS R3 graphical desktop. Runs on a stock MiSTer DE10-Nano using built-in HPS DDR3 memory; no external SDRAM module is required.
+
+![BeBox boot logo with dual-CPU Blinkenlights HUD](docs/bebox_boot.png)
+
+![BeOS R3 desktop with apps folder open and Pulse running](docs/bebox_desktop.png)
 
 ## What Works
 
