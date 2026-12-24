@@ -908,13 +908,14 @@ __attribute__((minsize)) void c_io_main(void) {
     wss_write(6,  0x00); // Unmute Left DAC (0 dB)
     wss_write(7,  0x00); // Unmute Right DAC (0 dB)
     wss_write(24, 0x00); // Clear PI/CI
-    wss_write(15, 0x03); // 4 frames per interrupt (pb_cnt = 3 -> 4 sample ticks!)
+    wss_write(15, 0x03); // 4 DMA sample transfers (16 bytes) per PI
     wss_write(14, 0x00);
     wss_write(10, 0x02); // IEN=1
-    wss_write(9,  0x01); // PEN=1
+    out8(0x0830, 0x29);  // TRD=1 | I9 (pause PDRQ on PI at half-buffer)
+    out8(0x0831, 0x01);  // PEN=1
     out8(0x00D4, 0x02);  // Unmask Ch 6!
 
-    // Wait for BeBox INT_SOURCE (0x7FFFF2F0) bit 17 (0x00020000 = BeOS IRQ 24 Sound)
+    // Wait for half-buffer PI #1 after 4 DMA sample transfers (16 of 32 bytes; Ch 6 TC not yet set)
     volatile uint32_t *int_src = (volatile uint32_t *)0x7FFFF2F0U;
     int saw_sound_irq = 0;
     for (uint32_t spin = 0; spin < 200000U; spin++) {
@@ -924,10 +925,23 @@ __attribute__((minsize)) void c_io_main(void) {
         }
     }
     if (!saw_sound_irq) fail_io(0x506, *int_src);
-    uint8_t i24 = wss_read(24);
-    if ((i24 & 0x10U) == 0) fail_io(0x507, i24); // PI bit 4 must be set
-    wss_write(24, i24 & (uint8_t)~0x10U);         // Clear PI via Mode 2 write-0-to-clear
+    uint8_t i24 = wss_read(0x20 | 24);
+    if ((i24 & 0x10U) == 0) fail_io(0x507, i24);
+    if ((in8(0x00D0) & 0x04U) != 0) fail_io(0x50B, 0); // TRD=1 paused Ch 6 at 16/32 bytes before TC
+    wss_write(0x20 | 24, i24 & (uint8_t)~0x10U);       // Clear PI #1 -> resumes Ch 6 for bytes 16..31
     if (*int_src & 0x00020000U) fail_io(0x508, *int_src);
+
+    // Wait for full-buffer PI #2 after remaining 4 DMA sample transfers (32/32 bytes -> Ch 6 TC!)
+    saw_sound_irq = 0;
+    for (uint32_t spin = 0; spin < 200000U; spin++) {
+        if (*int_src & 0x00020000U) {
+            saw_sound_irq = 1;
+            break;
+        }
+    }
+    if (!saw_sound_irq) fail_io(0x50C, *int_src);
+    i24 = wss_read(0x20 | 24);
+    wss_write(0x20 | 24, i24 & (uint8_t)~0x10U);
     wss_write(9, 0x00); // Stop playback
     // Check 8237A DMA2 status register 0x00D0 latched Terminal Count on Ch 6 (bit 2 = 0x04) & auto-clears on read!
     uint8_t d2_st = in8(0x00D0);
