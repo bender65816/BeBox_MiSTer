@@ -20,7 +20,8 @@ module uart_16550 #(
     parameter int CLK_HZ           = 33_333_333,
     parameter int UART_CLK_HZ      = 1_843_200,
     parameter bit SIM_REAL_BAUD    = 1'b0,
-    parameter bit ENABLE_SERIAL_RX = 1'b1
+    parameter bit ENABLE_SERIAL_RX = 1'b1,
+    parameter bit USE_MSR_STRAP    = 1'b0
 )(
     input  logic        clk,
     input  logic        rst,
@@ -37,6 +38,7 @@ module uart_16550 #(
     // Optional MiSTer HPS UART speed/flow hints (active on routed host port)
     input  logic        ext_flow_en,
     input  logic [31:0] ext_uart_speed,
+    input  logic  [3:0] msr_strap,
 
     // Asynchronous Serial Wire & Modem Handshake (active-low _n)
     input  logic        rxd,
@@ -264,8 +266,10 @@ module uart_16550 #(
 
     logic [3:0] modem_prev;
     logic [3:0] modem_delta;
-    wire  [3:0] modem_live = loopback ? {mcr[3], mcr[2], mcr[0], mcr[1]}
-                                      : {~dsr_n_sync[1], 1'b0, ~dsr_n_sync[1], ~cts_n_sync[1]};
+    wire        _unused_msr_strap = &{1'b0, msr_strap};
+    wire  [3:0] modem_ext  = USE_MSR_STRAP ? msr_strap
+                                           : {~dsr_n_sync[1], 1'b0, ~dsr_n_sync[1], ~cts_n_sync[1]};
+    wire  [3:0] modem_live = loopback ? {mcr[3], mcr[2], mcr[0], mcr[1]} : modem_ext;
     wire  [7:0] msr_reg    = {modem_live, modem_delta};
 
     logic rda_trig_hit;
@@ -452,7 +456,7 @@ module uart_16550 #(
             cti_ip       <= 1'b0;
             cti_cnt      <= 10'd0;
             tx_busy      <= 1'b0;
-            modem_prev   <= 4'b1011;
+            modem_prev   <= USE_MSR_STRAP ? msr_strap : 4'b1011;
             modem_delta  <= 4'b0000;
             rx_st        <= RX_IDLE;
             rx_line_prev <= 1'b1;

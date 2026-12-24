@@ -1515,8 +1515,9 @@ module bebox_top #(
         .midi2_tx_byte  (midi2_txb),
         .midi2_rx_valid (1'b0),
         .midi2_rx_byte  (8'h00),
-        .flow_en_in     (quad_flow_en),
-        .uart_speed_in  (hps_uart_speed),
+        .flow_en_in      (quad_flow_en),
+        .uart_speed_in   (hps_uart_speed),
+        .midi1_msr_strap (cfg_cpu_603e ? 4'h8 : 4'h4), // 0x8 = Dual603e-133 Rev 6, 0x4 = Dual603-66 Rev 10
         .rxd_in         (quad_rxd),
         .txd_out        (quad_txd),
         .cts_n_in       (quad_cts_n),

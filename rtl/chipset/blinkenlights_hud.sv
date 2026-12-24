@@ -39,29 +39,48 @@ module blinkenlights_hud (
     output logic        de_out
 );
 
-    // Synchronize blinkenlights & disk_activity into clk_vid
-    logic [7:0] bl_meta, bl_vid;
-    logic       dk_meta, dk_vid;
-    logic [1:0] mode_vid;
+    // Synchronize reset, blinkenlights, disk_activity & screen geometry into clk_vid
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        rst_meta;
+    logic        rst_vid;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic  [7:0] bl_meta;
+    logic  [7:0] bl_vid;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        dk_meta;
+    logic        dk_vid;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic  [1:0] mode_meta;
+    logic  [1:0] mode_vid;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [10:0] w_meta, h_meta;
     logic [10:0] w_vid, h_vid;
 
     always_ff @(posedge clk_vid) begin
-        bl_meta  <= blinkenlights;
-        bl_vid   <= bl_meta;
-        dk_meta  <= disk_activity;
-        dk_vid   <= dk_meta;
-        mode_vid <= hud_mode;
-        w_vid    <= screen_w;
-        h_vid    <= screen_h;
+        rst_meta  <= rst;
+        rst_vid   <= rst_meta;
+        bl_meta   <= blinkenlights;
+        bl_vid    <= bl_meta;
+        dk_meta   <= disk_activity;
+        dk_vid    <= dk_meta;
+        mode_meta <= hud_mode;
+        mode_vid  <= mode_meta;
+        w_meta    <= screen_w;
+        w_vid     <= w_meta;
+        h_meta    <= screen_h;
+        h_vid     <= h_meta;
     end
 
     // Track active X, Y coordinates from DE/VS edges
     logic [10:0] px, py;
     logic        prev_de, prev_vs;
 
-    // HUD Widget Dimensions: 28 px wide x 104 px tall (16 segments x 5px pitch + 12px bezel margins)
-    localparam logic [10:0] BOX_W = 11'd28;
-    localparam logic [10:0] BOX_H = 11'd104;
+    // Symmetrical HUD Widget: 23 px wide x 86 px tall
+    //   X: 1px border + 3px margin + 6px CPU0 bar + 3px gap + 6px CPU1 bar + 3px margin + 1px border = 23px
+    //   Y: 1px border + 3px margin + (16 x 3px LEDs + 15 x 2px gaps = 78px) + 3px margin + 1px border = 86px
+    localparam logic [10:0] BOX_W   = 11'd23;
+    localparam logic [10:0] BOX_H   = 11'd86;
+    localparam logic [10:0] EDGE_PAD = 11'd8;
 
     logic [10:0] box_x0, box_y0;
     (* ramstyle = "M10K" *) logic [6:0] hud_y_rom [0:127];
@@ -69,14 +88,15 @@ module blinkenlights_hud (
 
     initial begin
         for (int i = 0; i < 128; i++) begin
-            if (i < 104) begin
-                int ry_off, seg_top, rem6;
-                logic bdr, seg;
-                ry_off  = (i >= 8) ? (i - 8) : 0;
-                seg_top = (ry_off * 43) >> 8;
-                rem6    = ry_off - (seg_top * 6);
-                bdr     = (i == 0) || (i == 103);
-                seg     = (i >= 8 && i < 104) && (rem6 < 4);
+            if (i < 86) begin
+                int ry_off, seg_top, rem5;
+                logic bdr, in_area, seg;
+                bdr     = (i == 0) || (i == 85);
+                in_area = (i >= 4) && (i < 82);
+                ry_off  = in_area ? (i - 4) : 0;
+                seg_top = (ry_off * 205) >> 10;
+                rem5    = ry_off - (seg_top * 5);
+                seg     = in_area && (rem5 < 3);
                 hud_y_rom[i] = {1'b1, bdr, seg, 4'(15 - seg_top)};
             end else begin
                 hud_y_rom[i] = 7'd0;
@@ -95,23 +115,23 @@ module blinkenlights_hud (
     always_ff @(posedge clk_vid) begin
         unique case (mode_vid)
             2'd0: begin // Top-Right
-                box_x0 <= (w_vid > BOX_W + 11'd12) ? (w_vid - BOX_W - 11'd12) : 11'd8;
-                box_y0 <= 11'd12;
+                box_x0 <= (w_vid > BOX_W + EDGE_PAD) ? (w_vid - BOX_W - EDGE_PAD) : EDGE_PAD;
+                box_y0 <= EDGE_PAD;
             end
             2'd1: begin // Bottom-Right
-                box_x0 <= (w_vid > BOX_W + 11'd12) ? (w_vid - BOX_W - 11'd12) : 11'd8;
-                box_y0 <= (h_vid > BOX_H + 11'd12) ? (h_vid - BOX_H - 11'd12) : 11'd8;
+                box_x0 <= (w_vid > BOX_W + EDGE_PAD) ? (w_vid - BOX_W - EDGE_PAD) : EDGE_PAD;
+                box_y0 <= (h_vid > BOX_H + EDGE_PAD) ? (h_vid - BOX_H - EDGE_PAD) : EDGE_PAD;
             end
             default: begin // Top-Left
-                box_x0 <= 11'd12;
-                box_y0 <= 11'd12;
+                box_x0 <= EDGE_PAD;
+                box_y0 <= EDGE_PAD;
             end
         endcase
         hud_y_q <= hud_y_rom[ry_idx];
     end
 
     always_ff @(posedge clk_vid) begin
-        if (rst) begin
+        if (rst_vid) begin
             px      <= 11'd0;
             py      <= 11'd0;
             prev_de <= 1'b0;
@@ -140,8 +160,8 @@ module blinkenlights_hud (
                     logic        led_lit, is_disk_led, is_peak_yellow;
 
                     rx       = px - box_x0;
-                    in_col_l = (rx >= 11'd5  && rx <= 11'd11);
-                    in_col_r = (rx >= 11'd16 && rx <= 11'd22);
+                    in_col_l = (rx >= 11'd4  && rx <= 11'd9);
+                    in_col_r = (rx >= 11'd13 && rx <= 11'd18);
 
                     is_disk_led    = in_col_r && (seg_level_y == 4'd0);
                     is_peak_yellow = (seg_level_y >= 4'd12);
@@ -150,9 +170,14 @@ module blinkenlights_hud (
                     else if (in_col_l)
                         led_lit = (bl_vid[7:4] > seg_level_y) || (bl_vid[7:4] == 4'd15 && seg_level_y == 4'd15);
                     else
-                        led_lit = (bl_vid[3:0] > seg_level_y) || (bl_vid[3:0] == 4'd15 && seg_level_y == 4'd15);
+                        led_lit = (bl_vid[3:0] >= seg_level_y);
 
-                    if ((in_col_l || in_col_r) && in_seg_y) begin
+                    if (rx == 11'd0 || rx == (BOX_W - 11'd1) || is_border_y) begin
+                        // Subtle BeBox blue border
+                        r_out <= (r_in >> 1) + 8'h18;
+                        g_out <= (g_in >> 1) + 8'h30;
+                        b_out <= (b_in >> 1) + 8'h58;
+                    end else if ((in_col_l || in_col_r) && in_seg_y) begin
                         if (led_lit) begin
                             if (is_disk_led) begin
                                 r_out <= 8'hFF; g_out <= 8'h90; b_out <= 8'h10; // Amber disk LED
@@ -167,11 +192,6 @@ module blinkenlights_hud (
                             g_out <= (g_in >> 2) + 8'h18;
                             b_out <= (b_in >> 2) + 8'h10;
                         end
-                    end else if (rx == 11'd0 || rx == (BOX_W - 11'd1) || is_border_y) begin
-                        // Subtle BeBox blue border
-                        r_out <= (r_in >> 1) + 8'h18;
-                        g_out <= (g_in >> 1) + 8'h30;
-                        b_out <= (b_in >> 1) + 8'h58;
                     end else begin
                         // 50% translucent BeBox navy bezel background
                         r_out <= (r_in >> 1) + 8'h0A;
