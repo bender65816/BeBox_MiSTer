@@ -4,7 +4,7 @@ BeBox Dual603-66 / Dual603-133 workstation core for MiSTer FPGA (DE10-Nano).
 
 Founded in 1990 by former Apple executives Jean-Louis Gassée and Steve Sakoman, Be Inc. introduced the BeBox in October 1995 as a dual-processor PowerPC workstation purpose-built for its symmetric-multiprocessing, media-centric operating system, BeOS. The original Dual603-66 paired two 66 MHz Motorola PowerPC 603 processors with PCI and ISA expansion slots, Fast SCSI-2, 16-bit stereo audio, four serial ports, dual MIDI ports, an analog/digital GeekPort for hardware experimentation, and twin vertical 16-LED CPU activity meters ("Blinkenlights") embedded in the front bezel, followed in August 1996 by the faster 133 MHz PowerPC 603e-based Dual603-133. Fewer than 2,000 units — roughly 1,000 Dual603-66 and 800 Dual603-133 systems — shipped before Be halted hardware production in January 1997 to focus on BeOS software, making original BeBox workstations among the rarest personal computers of the 1990s.
 
-Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog, booting the original BeBox Boot Nub and BeOS R3 PowerPC ROM into the multi-threaded BeOS R3 graphical desktop. Runs on a stock MiSTer DE10-Nano using built-in HPS DDR3 memory; no external SDRAM module is required.
+This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog, booting the original BeBox Boot Nub and BeOS R3 PowerPC ROM straight into the multi-threaded BeOS R3 desktop. Everything runs on a stock DE10-Nano using onboard HPS DDR3 memory, so no external SDRAM module is needed.
 
 ![BeBox boot logo with dual-CPU Blinkenlights HUD](docs/bebox_boot.png)
 
@@ -28,11 +28,12 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
   - Crystal CS4231A codec (ISA 0x82C-0x833, DMA 6 playback, DMA 7 capture) with 64-byte FIFOs, 8/16-bit PCM, G.711 u-Law/A-Law, 4-bit IMA ADPCM, 16-bit programmable timer, 1.5 dB stereo mixer, BeBox XCTL0/1 internal speaker digital potentiometer, and 24.576 MHz fractional linear resampling over HDMI, SPDIF, and analog output.
   - Internal post-mix and digital loopback recording, optional MiSTer LTC2308 ADC Line-In / Mic-In capture, and filtered 8254 PIT2 PC speaker mixing.
   - SCSI CD-ROM Redbook CD-DA playback and 2352-byte Digital Audio Extraction routed through the CS4231A AUX1 stereo input.
-- **Input and RTC NVRAM**: USB keyboard and 3-button mouse via PS/2, up to 4 USB gamepads / analog sticks mapped to the GeekPort joystick inputs, automatic real-time clock initialization from MiSTer's host clock, and persistent 128-byte CMOS NVRAM storage in `/media/fat/saves/BeBox/nvram.sav` (automatic 1-second dirty write-back plus manual OSD save).
+- **RTC and persistent NVRAM**: Benchmarq bq3285 real-time clock seeded from MiSTer's host clock at startup, with all 128 bytes of CMOS RAM and alarm state backed by `/media/fat/saves/BeBox/nvram.sav`. Guest CMOS changes — such as picking a boot disk in BeOS Boot preferences — flush to the SD card automatically one second after writes settle, or immediately via the OSD.
+- **Input and GeekPort**: PS/2 keyboard and 3-button mouse over USB, plus up to four USB gamepads or analog sticks mapped to the BeBox GeekPort A/D joystick channels.
 
 ## Current Limitations
 
-- **Flash ROM persistence**: Real-time clock CMOS NVRAM persists across power cycles in `/media/fat/saves/BeBox/nvram.sav`, whereas in-system main Flash ROM writes survive warm reboots during a session without modifying `boot.rom` on the SD card.
+- **Flash ROM write-back**: CMOS NVRAM settings persist across power cycles in `/media/fat/saves/BeBox/nvram.sav`, whereas in-system writes to the 2 MB main Flash ROM stay in DDR3 across warm reboots for the active session so `boot.rom` on the SD card is never modified in place.
 - **Additional SCSI IDs**: SCSI Disk ID 0 and SCSI CD-ROM ID 3 are implemented; extra SCSI target IDs are not implemented yet.
 - **Physical expansion pins**: GeekPort digital/DAC I/O, the LPT1 parallel port, and the onboard infrared port are modeled at the register level without physical GPIO pin breakout.
 - **Clock speed and FPU sharing**: Static 4-corner TimeQuest timing across Cyclone V's full -40 C to 100 C industrial range closes at 92.31 MHz (faster than an original 66 MHz Dual603-66, and roughly 69% of a 133.3 MHz Dual603-133), while 100 MHz, 120 MHz, and 133.3 MHz are provided as live OSD Turbo presets for room-temperature operation. Each core uses a 7-stage in-order scalar pipeline and shares a single pipelined 64-bit IEEE-754 FPU so the full dual-CPU workstation fits on Cyclone V SE.
@@ -46,7 +47,7 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 ## Quick Start
 
-1. **Copy the core to your MiSTer SD card**:
+1. **Copy the core**:
    Place `BeBox_YYYYMMDD.rbf` from `releases/` into `/media/fat/_Computer/`.
 2. **Prepare the Boot ROM**:
    Create `/media/fat/games/BeBox/` on your SD card. Concatenate your 16 KB BeBox Boot Nub (`bootnub.rom`, 16,384 bytes) followed immediately by your main BeBox Flash ROM (`r3.rom`) into `boot.rom`:
@@ -58,14 +59,15 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
    - Place your BeOS R3 PowerPC CD image (.iso, .cue/.bin, or .chd) and an optional .vhd or .img hard disk image in `/media/fat/games/BeBox/`.
    - Launch BeBox from the Computer menu, open the OSD (F12), and mount the CD image on SCSI CD-ROM (ID 3) (and optionally a hard disk image on SCSI Disk (ID 0)).
    - Select Reset BeBox in the OSD if the Boot ROM menu appeared before mounting media, then select the boot volume on screen.
+4. **NVRAM saves**:
+   CMOS settings are stored in `/media/fat/saves/BeBox/nvram.sav`. On a MiSTer build with BeBox save support, that 512-byte file is created and mounted automatically on first launch (and initialized to factory defaults while holding the CPUs in reset until loading finishes). On an older stock MiSTer binary without the auto-mount hook, create a 512-byte .sav file in `/media/fat/saves/BeBox/` and select it once under RTC NVRAM in the OSD.
 
 ## BeOS R3 Operating Notes
 
-- **Post-install reboot and boot menu**: After completing an installation, the BeOS Installer stores the target volume in CMOS NVRAM and software-ejects the install CD so subsequent warm reboots start directly from the hard disk, whereas if a bootable CD is left actively mounted (unejected), `r3.rom` attempts bootable removable media before fixed disks unless Spacebar is held during boot for the Be Boot Loader volume picker.
-- **Boot chime**: Original BeBox firmware and BeOS R3 PowerPC have no hardware POST chime or OS startup sound, and booting from the install CD into the Installer does not launch `audio_server`.
-- **Audio playback (PlaySound and Sound preferences)**: BeOS R3's bundled PlaySound utility has no file-open window; launching it directly from Deskbar -> Applications without a file plays a short system beep and exits immediately. Open audio files by double-clicking .wav or .aiff files, dragging them onto PlaySound, or passing a file path in Terminal. BeOS R3 also defaults the DAC volume slider in Deskbar -> Preferences -> Sound to 75% (-22.5 dB on the CS4231A); raise the DAC slider to the top for 0 dB full-scale output. The optional third-party SoundPlay 2.3 beta demo on the BeOS R3 CD checks the RTC date against a January 1, 1999 expiration date.
-
-- **HDMI sync stability**: If your global `MiSTer.ini` enables synchronous low-latency HDMI frame-locking (vsync_adjust=2), add a per-core [BeBox*] section with vsync_adjust=0 in `/media/fat/MiSTer.ini` so the HDMI scaler triple-buffers across boot and SVGA resolution switches without forcing monitor resyncs.
+- **Boot preferences and NVRAM**: When the BeOS Installer finishes — or whenever you switch between SCSI and IDE targets in Deskbar -> Preferences -> Boot — BeOS writes the target bus, device ID, and CMOS checksum to the bq3285 RTC. The core coalesces those port 0x70/0x71 writes and flushes them to `/media/fat/saves/BeBox/nvram.sav` after one second of idle bus time (or right away if you trigger Save RTC NVRAM in the OSD), so your chosen boot volume survives full cold reloads and power cycles. Just like real BeBox firmware, the R3 Boot ROM still probes mounted bootable removable media (floppy or CD-ROM) ahead of the CMOS-selected fixed disk, so eject or unmount the install CD after installing BeOS, or hold Spacebar during boot to open the Be Boot Loader volume picker.
+- **Boot chime**: Original BeBox hardware and BeOS R3 PowerPC have no POST chime or startup sound, and booting from the install CD into the Installer does not start the BeOS audio server.
+- **Audio playback**: BeOS R3's bundled PlaySound app has no file-open dialog; launching it directly from Deskbar -> Applications with no argument just plays a short system beep and quits. To play audio, double-click a .wav or .aiff file, drag it onto PlaySound, or pass a path from Terminal. BeOS R3 also sets the DAC slider in Deskbar -> Preferences -> Sound to 75% by default (-22.5 dB on the CS4231A), so push that slider to the top if you want 0 dB full-scale output. Note that the third-party SoundPlay 2.3 beta demo included on the BeOS R3 CD checks the RTC year against a January 1, 1999 expiration date.
+- **HDMI sync stability**: If your global `MiSTer.ini` enables synchronous low-latency frame-locking (vsync_adjust=2), add a [BeBox*] section with vsync_adjust=0 in `/media/fat/MiSTer.ini` so the HDMI scaler triple-buffers cleanly across boot and SVGA mode switches without causing monitor resync dropouts.
 
 ## OSD Options
 
@@ -99,13 +101,13 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 - **Dual PowerPC 603/603e SMP cluster**: Two 32-bit 7-stage scalar integer cores with MSR, SRR0/1, HID0/1, IABR, DEC, TB, SPRG0-3, shadow TGPR0-3 for software TLB-miss handlers, dual-M10K zero-bubble BTBs, coherent lwarx/stwcx. reservation snooping, a shared pipelined 64-bit IEEE-754 FPU, per-core MMUs (4 IBATs, 4 DBATs, 16 segment registers, 64-entry 2-way ITLB/DTLB, and 0x1000/0x1100/0x1200 miss vectors), per-core 16 KB 4-way VIPT L1 I-caches and write-through D-caches, and a shared 128 KB coherent on-chip M10K write-back L2 cache (`rtl/cpu/`, `rtl/chipset/`).
 - **Motherboard chipset and BeBox glue**: Motorola MPC105 ("Eagle", 1057:0001) Address Map A host bridge, BeBox interrupt/SMI/reset controller at 0x7FFFF0F0-0x7FFFF4F0, dual 16-LED Blinkenlights register at ISA 0x0C00, 16 KB Boot Nub at 0xFFF00000, and 2 MB MBM29F016A Flash ROM at 0xFFF04000-0xFFFFFFFF.
 - **PCI Bus 0 devices**: Intel 82378ZB SIO bridge (00:0b.0, dual 8259A PICs, 7-channel 8237A DMA, 8254 PIT), NCR 53C810 Fast-SCSI-2 SCRIPTS DMA processor (00:0c.0), Cirrus Logic CL-GD5434 4 MB SVGA + BitBLT accelerator (00:0d.0), and DECchip 21040 Ethernet controller (00:0e.0) (`rtl/pci/`).
-- **ISA and I/O board peripherals**: Intel 82091AA Super I/O (82077AA floppy, primary IDE, COM1/COM2 16550A UARTs, LPT1), 8042 PS/2 keyboard and mouse controller, Benchmarq bq3285 RTC / 114-byte CMOS NVRAM, Crystal CS4231A Mode 1/2 stereo codec + 24.576 MHz resampler, TI TL16C554 quad UART (COM3/COM4 and MIDI1/MIDI2), and BeBox GeekPort (MAX186 SPI ADC, MAX505 quad DAC, and digital I/O) (`rtl/isa/`).
+- **ISA and I/O board peripherals**: Intel 82091AA Super I/O (82077AA floppy, primary IDE, COM1/COM2 16550A UARTs, LPT1), 8042 PS/2 keyboard and mouse controller, Benchmarq bq3285 RTC with reset-free M10K CMOS NVRAM and virtual SD slot 4 persistence, Crystal CS4231A Mode 1/2 stereo codec + 24.576 MHz resampler, TI TL16C554 quad UART (COM3/COM4 and MIDI1/MIDI2), and BeBox GeekPort (MAX186 SPI ADC, MAX505 quad DAC, and digital I/O) (`rtl/isa/`, `rtl/bebox_top.sv`).
 
 ## Accuracy, Tradeoffs, and FPGA Fit
 
 ### Hardware Accuracy vs. Simplifications
 
-- **Register and bus fidelity**: I implemented the core directly from Motorola (MPC603e, MPC105), Be Inc. (BeBox Hardware Reference), Intel (82378ZB, 82091AA), Symbios/NCR (53C810), Cirrus Logic (CL-GD5434), DEC (21040), and Crystal (CS4231A) hardware documentation. Hardware behaviors relied upon by the BeBox Boot Nub and BeOS R3 SMP kernel — including MPC105 Address Map A, PICR1 CPU ID reporting, HID1 PLL strapping, TGPR0-3 TLB-miss register banking, IABR per-thread kernel scratch usage, page-crossing update-load/store fault rollback, cross-CPU multi-beat cache-fill and lwarx/stwcx. snoop cancellation, per-CPU interrupt masks and 0x1400 SMI IPIs, NCR 53C810 INTFLY/SIGP SCRIPTS concurrency, and the BeBox XCTL0/1 speaker potentiometer — follow original hardware behavior.
+- **Register and bus fidelity**: I built the core directly from Motorola (MPC603e, MPC105), Be Inc. (BeBox Hardware Reference), Intel (82378ZB, 82091AA), Symbios/NCR (53C810), Cirrus Logic (CL-GD5434), DEC (21040), Crystal (CS4231A), and Benchmarq (bq3285) documentation. Hardware behaviors relied upon by the BeBox Boot Nub and BeOS R3 SMP kernel — including MPC105 Address Map A, PICR1 CPU ID reporting, HID1 PLL strapping, TGPR0-3 TLB-miss register banking, IABR per-thread kernel scratch usage, page-crossing update-load/store fault rollback, cross-CPU multi-beat cache-fill and lwarx/stwcx. snoop cancellation, per-CPU interrupt masks and 0x1400 SMI IPIs, NCR 53C810 INTFLY/SIGP SCRIPTS concurrency, and the BeBox XCTL0/1 speaker potentiometer — follow original hardware behavior.
 - **Cyclone V design tradeoffs**:
   - Real MPC603e silicon is dual-issue superscalar with rename buffers and a dedicated FPU per core. To fit two full CPUs, MMUs, 64 KB total L1, 128 KB coherent L2, PCI/ISA bridges, SCSI, SVGA BitBLT, Ethernet, and CS4231A audio inside 41,910 ALMs, each CPU uses a 7-stage in-order scalar VIPT pipeline (1.298 CPI on Dhrystone) and arbitrates a shared pipelined 64-bit IEEE-754 FPU.
   - Main DRAM, 4 MB SVGA VRAM, 2 MB Flash, and the 64 KB Ethernet ring share the DE10-Nano's 64-bit 100 MHz HPS DDR3 bus rather than separate SIMM and EDO VRAM buses, with the 128 KB on-chip L2 absorbing most SMP memory traffic on-die.
@@ -154,7 +156,7 @@ make -C sim all                    # CPU, benchmark, SMP, audio, I/O, and Ethern
 make -C sim cdc_tests              # Multi-clock CDC and live fPLL speed-switch sweeps
 make -C sim torture_tests          # Architectural corner cases and golden trace lockstep
 make -C sim audio_tests            # CS4231A codec, mixer, and 24.576 MHz resampler suite
-make -C sim io_tests               # Full-system SCSI, CD-DA, FDC, IDE, SVGA, and DMA tests
+make -C sim io_tests               # Full-system SCSI, CD-DA, FDC, IDE, SVGA, NVRAM, and DMA tests
 make -C sim net_tests              # DEC 21040 Tulip, DDR3 ring bridge, and 16550A PPP tests
 make -C sim full_sim               # Full-system bootnub.rom + r3.rom boot simulation
 ```
