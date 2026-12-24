@@ -15,9 +15,10 @@ module bebox_top #(
     parameter int CLK_SYS_HZ    = 33_333_333,
     parameter int CACHE_WAYS    = 4,
     parameter int L2_LOG2       = 12,
-    parameter bit SHARED_FPU    = 1'b1,
-    parameter int VDNUM         = 4,
-    parameter bit SIM_REAL_BAUD = 1'b0
+    parameter bit SHARED_FPU         = 1'b1,
+    parameter int VDNUM              = 5,
+    parameter bit SIM_REAL_BAUD      = 1'b0,
+    parameter int NVRAM_AUTOSAVE_CYC = 0
 )(
     input  logic        clk_sys,
     input  logic        clk_cpu,
@@ -39,6 +40,7 @@ module bebox_top #(
     input  logic        cfg_enet_en,
     input  logic  [1:0] cfg_aud_out_mode,
     input  logic        cfg_cd_direct,
+    input  logic        cfg_nvram_save,
 
     // Optional External Analog Audio Inputs (clk_sys domain)
     input  logic signed [15:0] ext_line_in_l,
@@ -54,7 +56,7 @@ module bebox_top #(
     input  logic  [7:0] ioctl_dout,
     output logic        ioctl_wait,
 
-    // Block storage (VD0: SCSI ID0 HDD, VD1: SCSI ID3 CD, VD2: IDE Master HDD, VD3: 1.44M Floppy)
+    // Block storage (VD0: SCSI ID0 HDD, VD1: SCSI ID3 CD, VD2: IDE Master HDD, VD3: 1.44M Floppy, VD4: 128B RTC NVRAM)
     input  logic [VDNUM-1:0] img_mounted,
     input  logic             img_readonly,
     input  logic      [63:0] img_size,
@@ -253,6 +255,39 @@ module bebox_top #(
     logic       kbd_sys_reset;
     logic       darb_quiesced;
 
+    typedef enum logic [1:0] {
+        NV_IDLE    = 2'd0,
+        NV_LOAD    = 2'd1,
+        NV_DEFAULT = 2'd2,
+        NV_SAVE    = 2'd3
+    } nv_state_t;
+
+    nv_state_t   nv_st;
+    logic        nv_mounted;
+    logic        nv_readonly;
+    logic        nv_sd_rd;
+    logic        nv_sd_wr;
+    logic        nv_prev_mnt;
+    logic        nv_prev_ack;
+    logic        nv_prev_ack_eff;
+    logic        nv_prev_save_btn;
+    logic        nv_dirty;
+    logic        nv_save_req;
+    logic [25:0] nv_save_tmr;
+    logic        nv_ld_all_ff;
+    logic        nv_ld_all_00;
+    logic        nv_ld_was_runtime;
+    logic        nv_load_pend;
+    logic        nv_pend_was_runtime;
+    logic        nv_boot_hold;
+    logic        nv_warm_rst_pulse;
+    logic  [6:0] nv_def_idx;
+    logic        nv_pad_zero_q;
+    logic        rtc_cmos_dirty_stb;
+    logic  [7:0] nv_rtc_rdata;
+
+    wire nv_load_busy = (nv_st == NV_LOAD) || (nv_st == NV_DEFAULT);
+
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic       darb_quiesced_meta;
     logic       darb_quiesced_sys;
@@ -324,8 +359,8 @@ module bebox_top #(
     assign ioctl_wait = bootnub_cdc_busy || fl_dl_pend ||
                         (ioctl_download && ((sddr_owner != SDDR_IDLE) || (wr_st != WR_IDLE) || (!rst && !dl_hold_rst)));
 
-    wire warm_trig = warm_rst | kbd_sys_reset;
-    wire mach_rst  = rst | dl_hold_rst |
+    wire warm_trig = warm_rst | kbd_sys_reset | nv_warm_rst_pulse;
+    wire mach_rst  = rst | dl_hold_rst | nv_boot_hold |
                      (wr_st == WR_HOLD) | (wr_st == WR_RELEASE) |
                      ((wr_st == WR_DRAIN) && wr_keep_mach_rst) |
                      (wr_keep_mach_rst && wr_warm_req);
@@ -495,7 +530,7 @@ module bebox_top #(
                         if (wr_cnt < 8'd128)
                             wr_cnt <= wr_cnt + 8'd1;
                         if ((wr_cnt == 8'd128) && !warm_rst && !warm_trig &&
-                            (|sd_ack_eff == 1'b0) && !ioctl_download) begin
+                            (|sd_ack_eff == 1'b0) && !nv_load_busy && !nv_load_pend && !ioctl_download) begin
                             wr_st          <= WR_RELEASE;
                             wr_warm_req    <= 1'b0;
                             wr_cnt         <= 8'd0;
@@ -1130,15 +1165,147 @@ module bebox_top #(
     //   VD1: SCSI ID 3 CD-ROM
     //   VD2: IDE Primary Master Hard Disk
     //   VD3: 1.44M Floppy Disk
+    //   VD4: 128B Benchmarq bq3285 CMOS NVRAM (/media/fat/saves/BeBox/nvram.sav)
     assign sd_blk_cnt[0] = 6'd0;
     assign sd_blk_cnt[1] = 6'd0;
     assign sd_blk_cnt[2] = 6'd0;
     assign sd_blk_cnt[3] = 6'd0;
+    assign sd_blk_cnt[4] = 6'd0;
     assign sd_wr[1]      = 1'b0; // CD-ROM is read-only
     assign sd_buff_din[1]= 8'h00;
+    assign sd_lba[4]     = 32'd0;
+    assign sd_rd[4]      = nv_sd_rd;
+    assign sd_wr[4]      = nv_sd_wr;
+    assign sd_buff_din[4]= nv_pad_zero_q ? 8'h00 : nv_rtc_rdata;
+
+    localparam logic [25:0] NV_AUTOSAVE_TICKS = (NVRAM_AUTOSAVE_CYC > 0) ? 26'(NVRAM_AUTOSAVE_CYC) :
+                                                ((CLK_SYS_HZ > 2048)     ? 26'(CLK_SYS_HZ)         : 26'd2048);
+    wire nv_size_ok      = (img_size >= 64'd128) && (img_size <= 64'd512);
+    wire nv_load_byte_wr = (nv_st == NV_LOAD) && sd_ack_eff[4] && sd_buff_wr && (sd_buff_addr[8:7] == 2'b00);
+    wire nv_rtc_we       = nv_load_byte_wr || (nv_st == NV_DEFAULT);
+    wire nv_rtc_clr_alrm = (nv_st == NV_DEFAULT) && (nv_def_idx == 7'd0);
+    wire [6:0] nv_rtc_addr  = (nv_st == NV_DEFAULT) ? nv_def_idx : sd_buff_addr[6:0];
+    wire [7:0] nv_rtc_wdata = (nv_st == NV_DEFAULT) ? ((nv_def_idx == 7'd50) ? 8'h19 : 8'h00) : sd_buff_dout;
+
+    always_ff @(posedge clk_sys) begin
+        if (pwr_rst) begin
+            nv_st               <= NV_IDLE;
+            nv_mounted          <= 1'b0;
+            nv_readonly         <= 1'b0;
+            nv_sd_rd            <= 1'b0;
+            nv_sd_wr            <= 1'b0;
+            nv_prev_mnt         <= 1'b0;
+            nv_prev_ack         <= 1'b0;
+            nv_prev_ack_eff     <= 1'b0;
+            nv_prev_save_btn    <= 1'b0;
+            nv_dirty            <= 1'b0;
+            nv_save_req         <= 1'b0;
+            nv_save_tmr         <= 26'd0;
+            nv_ld_all_ff        <= 1'b1;
+            nv_ld_all_00        <= 1'b1;
+            nv_ld_was_runtime   <= 1'b0;
+            nv_load_pend        <= 1'b0;
+            nv_pend_was_runtime <= 1'b0;
+            nv_boot_hold        <= 1'b0;
+            nv_warm_rst_pulse   <= 1'b0;
+            nv_def_idx          <= 7'd0;
+            nv_pad_zero_q       <= 1'b0;
+        end else begin
+            nv_warm_rst_pulse <= 1'b0;
+            nv_prev_mnt       <= img_mounted[4];
+            nv_prev_ack       <= sd_ack[4];
+            nv_prev_ack_eff   <= sd_ack_eff[4];
+            nv_prev_save_btn  <= cfg_nvram_save;
+            nv_pad_zero_q     <= (sd_buff_addr[8:7] != 2'b00);
+
+            if (sd_ack[4] && !nv_prev_ack) begin
+                nv_sd_rd <= 1'b0;
+                nv_sd_wr <= 1'b0;
+            end
+
+            if (img_mounted[4] && !nv_prev_mnt) begin
+                nv_mounted  <= nv_size_ok;
+                nv_readonly <= img_readonly;
+                nv_dirty    <= 1'b0;
+                nv_save_req <= 1'b0;
+                nv_save_tmr <= 26'd0;
+                if (nv_size_ok) begin
+                    nv_load_pend        <= 1'b1;
+                    nv_pend_was_runtime <= !mach_rst;
+                    if (mach_rst)
+                        nv_boot_hold <= 1'b1;
+                end else begin
+                    nv_load_pend <= 1'b0;
+                end
+            end else begin
+                if (cfg_nvram_save && !nv_prev_save_btn && nv_mounted && !nv_readonly)
+                    nv_save_req <= 1'b1;
+
+                if (rtc_cmos_dirty_stb && nv_mounted && !nv_readonly) begin
+                    nv_dirty    <= 1'b1;
+                    nv_save_tmr <= NV_AUTOSAVE_TICKS;
+                end else if (nv_dirty && (nv_save_tmr != 26'd0)) begin
+                    nv_save_tmr <= nv_save_tmr - 26'd1;
+                end
+            end
+
+            unique case (nv_st)
+                NV_IDLE: begin
+                    if (nv_load_pend && !sd_ack_eff[4]) begin
+                        nv_st             <= NV_LOAD;
+                        nv_sd_rd          <= 1'b1;
+                        nv_load_pend      <= 1'b0;
+                        nv_ld_all_ff      <= 1'b1;
+                        nv_ld_all_00      <= 1'b1;
+                        nv_ld_was_runtime <= nv_pend_was_runtime;
+                    end else if (nv_mounted && !nv_readonly && !sd_ack_eff[4] &&
+                                 (nv_save_req || (nv_dirty && (nv_save_tmr == 26'd0)))) begin
+                        nv_st       <= NV_SAVE;
+                        nv_sd_wr    <= 1'b1;
+                        nv_save_req <= 1'b0;
+                        nv_dirty    <= 1'b0;
+                    end
+                end
+
+                NV_LOAD: begin
+                    if (nv_load_byte_wr) begin
+                        if (sd_buff_dout != 8'hFF) nv_ld_all_ff <= 1'b0;
+                        if (sd_buff_dout != 8'h00) nv_ld_all_00 <= 1'b0;
+                    end
+                    if (nv_prev_ack_eff && !sd_ack_eff[4]) begin
+                        if (nv_ld_all_ff || nv_ld_all_00) begin
+                            nv_st      <= NV_DEFAULT;
+                            nv_def_idx <= 7'd0;
+                        end else begin
+                            nv_st        <= NV_IDLE;
+                            nv_boot_hold <= 1'b0;
+                            if (nv_ld_was_runtime)
+                                nv_warm_rst_pulse <= 1'b1;
+                        end
+                    end
+                end
+
+                NV_DEFAULT: begin
+                    if (nv_def_idx == 7'd127) begin
+                        nv_st        <= NV_IDLE;
+                        nv_boot_hold <= 1'b0;
+                        if (nv_ld_was_runtime)
+                            nv_warm_rst_pulse <= 1'b1;
+                    end else begin
+                        nv_def_idx <= nv_def_idx + 7'd1;
+                    end
+                end
+
+                NV_SAVE: begin
+                    if (nv_prev_ack_eff && !sd_ack_eff[4])
+                        nv_st <= NV_IDLE;
+                end
+            endcase
+        end
+    end
 
     logic scsi_disk_act, superio_disk_act;
-    assign disk_activity = scsi_disk_act | superio_disk_act;
+    assign disk_activity = scsi_disk_act | superio_disk_act | nv_sd_rd | nv_sd_wr | sd_ack_eff[4];
 
     logic signed [15:0] scsi_cdda_l, scsi_cdda_r;
 
@@ -1366,15 +1533,23 @@ module bebox_top #(
     wire cs_rtc = isa_cs && (isa_port >= 16'h0070 && isa_port <= 16'h0077);
     logic [7:0] rdata_rtc;
     rtc_bq3285 #(.CLK_HZ(CLK_SYS_HZ)) u_rtc (
-        .clk     (clk_sys),
-        .rst     (mach_rst),
-        .cs      (cs_rtc),
-        .we      (isa_we),
-        .addr    (isa_port[2:0]),
-        .wdata   (isa_wdata[7:0]),
-        .rdata   (rdata_rtc),
-        .irq     (irq_rtc),
-        .rtc_hps (rtc_hps)
+        .clk            (clk_sys),
+        .pwr_rst        (pwr_rst),
+        .rst            (mach_rst),
+        .cs             (cs_rtc),
+        .we             (isa_we),
+        .addr           (isa_port[2:0]),
+        .wdata          (isa_wdata[7:0]),
+        .rdata          (rdata_rtc),
+        .irq            (irq_rtc),
+        .rtc_hps        (rtc_hps),
+        .nv_rd_en       (nv_st == NV_SAVE),
+        .nv_we          (nv_rtc_we),
+        .nv_clr_alrm    (nv_rtc_clr_alrm),
+        .nv_addr        (nv_rtc_addr),
+        .nv_wdata       (nv_rtc_wdata),
+        .nv_rdata       (nv_rtc_rdata),
+        .cmos_dirty_stb (rtc_cmos_dirty_stb)
     );
 
     // Filtered 8254 PIT2 PC speaker

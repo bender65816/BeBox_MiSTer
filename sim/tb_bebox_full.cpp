@@ -136,6 +136,7 @@ int main(int argc, char **argv) {
     // Optional virtual SCSI CD-ROM image (VD1) + synthetic 8 MB SCSI HDD (VD0)
     std::vector<uint8_t> vdisk0(8 * 1024 * 1024, 0);
     std::vector<uint8_t> vcd1;
+    std::vector<uint8_t> vnvram4(512, 0xFF); // Matches Main_MiSTer pre=1 uncreated saves/BeBox/nvram.sav
     if (cd_path) {
         FILE *fc = fopen(cd_path, "rb");
         if (fc) {
@@ -169,6 +170,7 @@ int main(int argc, char **argv) {
     top->cfg_enet_en   = 1;
     top->cfg_aud_out_mode = 0;
     top->cfg_cd_direct = 0;
+    top->cfg_nvram_save = 0;
     top->ext_line_in_l = 0; top->ext_line_in_r = 0;
     top->ext_mic_in_l  = 0; top->ext_mic_in_r  = 0;
     top->ioctl_download = 0;
@@ -411,9 +413,7 @@ int main(int argc, char **argv) {
     upload_rom_via_ioctl(top, 2, nub_path,  step_sys_basic);
     upload_rom_via_ioctl(top, 1, main_path, step_sys_basic);
 
-    top->rst = 0;
-
-    // Pulse img_mounted for VD0 (SCSI ID0 8MB HDD) and VD1 (SCSI ID3 CD-ROM) right after reset release
+    // Pulse img_mounted for VD0 (SCSI ID0 8MB HDD), VD1 (SCSI ID3 CD-ROM), and VD4 (RTC NVRAM)
     auto mount_vd = [&](int vd, uint64_t bytes, bool ro) {
         top->img_mounted  = (1U << vd);
         top->img_readonly = ro ? 1 : 0;
@@ -422,6 +422,18 @@ int main(int argc, char **argv) {
         top->img_mounted  = 0;
         top->eval();
     };
+    if (selftest_mode) {
+        // Mount blank 0xFF VD4 NVRAM while rst == 1 (matching Main_MiSTer bebox_init)
+        mount_vd(4, vnvram4.size(), false);
+    }
+    top->rst = 0;
+    top->eval();
+    if (selftest_mode && !top->mach_rst_out) {
+        fprintf(stderr, "\n[tb_bebox_full] NVRAM BOOT HOLD FAIL: mach_rst_out dropped before VD4 load!\n");
+        delete top;
+        return 1;
+    }
+
     mount_vd(0, vdisk0.size(), false);
     mount_vd(1, vcd1.size(),   true);
 
@@ -475,6 +487,12 @@ int main(int argc, char **argv) {
     bool     saw_osd_warm_rst     = false;
     bool     saw_osd_warm_rst_2   = false;
     bool     saw_soft_reboot_ms   = false;
+    bool     saw_nvram_autosave   = false;
+    bool     saw_nvram_cold_reload= false;
+    bool     nvram_manual_pending = false;
+    int      nvram_save_btn_hold  = 0;
+    uint32_t nvram_wr_count       = 0;
+    uint32_t nvram_wr_before_btn  = 0;
     int      warm_rst_transitions = 0;
     bool     prev_mach_rst        = (top->mach_rst_out != 0);
 
@@ -526,6 +544,12 @@ int main(int argc, char **argv) {
         }
 
         // OSD warm_rst pulse synchronously aligned to clk_sys
+        if (nvram_save_btn_hold > 0) {
+            nvram_save_btn_hold--;
+            if (nvram_save_btn_hold == 0)
+                top->cfg_nvram_save = 0;
+        }
+
         if (osd_warm_rst_hold > 0) {
             osd_warm_rst_hold--;
             if (osd_warm_rst_hold == 0) {
@@ -755,11 +779,24 @@ int main(int argc, char **argv) {
                             osd_warm_rst_trigger = false;
                             osd_warm_rst_seq     = 2;
                             osd_arm_cyc          = cyc;
+                        } else if (prev_blink == 0x76) {
+                            // Boot #4: pulse OSD R[13] Save RTC NVRAM while CPU0 continuously reads ISA 0x70/0x71
+                            if (nvram_wr_count == 0) {
+                                fprintf(stderr, "\n[tb_bebox_full] NVRAM AUTOSAVE FAIL: expected >=1 dirty auto-save before Boot #4!\n");
+                                delete top;
+                                return 1;
+                            }
+                            saw_nvram_autosave   = true;
+                            nvram_wr_before_btn  = nvram_wr_count;
+                            nvram_manual_pending = true;
+                            top->cfg_nvram_save  = 1;
+                            nvram_save_btn_hold  = 8;
                         } else if (prev_blink == 0xA5 || prev_blink == 0xEE) {
                             bool ok = (prev_blink == 0xA5) && (audio_nz_samples > 0) &&
                                       saw_pre_aud_ok && saw_post_aud_ok &&
                                       saw_soft_reset && saw_osd_warm_rst && saw_osd_warm_rst_2 &&
-                                      saw_soft_reboot_ms && (ddr_busy_stalls > 0);
+                                      saw_soft_reboot_ms && saw_nvram_autosave && saw_nvram_cold_reload &&
+                                      (ddr_busy_stalls > 0);
                             printf("[tb_bebox_full] SELFTEST %s (sys_cyc=%llu, cpu_cyc=%llu, audio_nz=%d, "
                                    "ddr_stalls=%llu, ddr_rd_beats=%llu/%llu, warm_rsts=%d, pre_aud=%d, post_aud=%d)\n",
                                    ok ? "PASSED" : "FAILED", (unsigned long long)cyc,
@@ -1109,7 +1146,7 @@ int main(int argc, char **argv) {
                 // Service MiSTer SD Virtual Block Transfers (512 bytes per sector, clk_sys domain)
                 top->sd_buff_wr = 0;
                 if (sd_active_vd < 0) {
-                    for (int vd = 0; vd < 4; vd++) {
+                    for (int vd = 0; vd < 5; vd++) {
                         if ((top->sd_rd & (1U << vd)) || (top->sd_wr & (1U << vd))) {
                             sd_active_vd = vd;
                             sd_is_wr     = ((top->sd_wr & (1U << vd)) != 0);
@@ -1119,7 +1156,7 @@ int main(int argc, char **argv) {
                             top->sd_buff_addr = 0;
                             top->sd_ack  = (1U << vd);
                             if (vd == 0 || vd == 1) scsi_reads++;
-                            if (scsi_reads <= 8 || (scsi_reads % 256ULL) == 0) {
+                            if (vd == 4 || scsi_reads <= 8 || (scsi_reads % 256ULL) == 0) {
                                 printf("[tb_bebox_full] [cyc %llu] *** BLOCK %s VD%d LBA=%u (total=%llu) ***\n",
                                        (unsigned long long)cyc, sd_is_wr ? "WRITE" : "READ", vd, sd_lba_lat,
                                        (unsigned long long)scsi_reads);
@@ -1129,8 +1166,9 @@ int main(int argc, char **argv) {
                         }
                     }
                 } else {
-                    std::vector<uint8_t> *img = (sd_active_vd == 0) ? &vdisk0 :
-                                                (sd_active_vd == 1) ? &vcd1   : nullptr;
+                    std::vector<uint8_t> *img = (sd_active_vd == 0) ? &vdisk0  :
+                                                (sd_active_vd == 1) ? &vcd1    :
+                                                (sd_active_vd == 4) ? &vnvram4 : nullptr;
                     size_t byte_off = (size_t)sd_lba_lat * 512 + sd_byte_idx;
                     if (!sd_is_wr) {
                         uint8_t out_b = 0;
@@ -1176,8 +1214,104 @@ int main(int argc, char **argv) {
                             sd_wr_phase = 0;
                             sd_byte_idx++;
                             if (sd_byte_idx >= 512) {
+                                int finished_vd = sd_active_vd;
                                 top->sd_ack  = 0;
                                 sd_active_vd = -1;
+                                if (finished_vd == 4) {
+                                    nvram_wr_count++;
+                                    if (nvram_manual_pending && nvram_wr_count > nvram_wr_before_btn && vnvram4[64] == 0x04U) {
+                                        nvram_manual_pending = false;
+                                        // Verify saved 512B sector layout in vnvram4
+                                        if (vnvram4[3] != 0x37U || vnvram4[6] != 0x05U || vnvram4[13] != 0xAAU ||
+                                            vnvram4[14] != 0x42U || vnvram4[50] != 0x42U || vnvram4[127] != 0xC9U) {
+                                            fprintf(stderr,
+                                                    "\n[tb_bebox_full] NVRAM SAVE DATA FAIL: [3]=0x%02x [6]=0x%02x [13]=0x%02x [14]=0x%02x [50]=0x%02x [127]=0x%02x\n",
+                                                    vnvram4[3], vnvram4[6], vnvram4[13], vnvram4[14], vnvram4[50], vnvram4[127]);
+                                            delete top;
+                                            return 1;
+                                        }
+                                        for (size_t pad = 128; pad < 512; pad++) {
+                                            if (vnvram4[pad] != 0x00U) {
+                                                fprintf(stderr, "\n[tb_bebox_full] NVRAM PAD FAIL at %zu: 0x%02x\n", pad, vnvram4[pad]);
+                                                delete top;
+                                                return 1;
+                                            }
+                                        }
+
+                                        // Simulate true cold power-off: first wipe M10K CMOS via blank 0x00 VD4 mount,
+                                        // then reload saved vnvram4 across cold pwr_rst + rst -> Boot #5!
+                                        std::vector<uint8_t> saved_copy = vnvram4;
+                                        std::fill(vnvram4.begin(), vnvram4.end(), 0x00U);
+
+                                        auto drive_vd4_load_while_reset = [&]() {
+                                            for (int k = 0; k < 4096; k++) {
+                                                if (top->sd_rd & (1U << 4)) {
+                                                    top->sd_ack = (1U << 4);
+                                                    for (uint32_t b = 0; b < 512; b++) {
+                                                        top->sd_buff_addr = b;
+                                                        top->sd_buff_dout = vnvram4[b];
+                                                        top->sd_buff_wr   = 1;
+                                                        step_sys_basic();
+                                                    }
+                                                    top->sd_buff_wr = 0;
+                                                    top->sd_ack     = 0;
+                                                    for (int w = 0; w < 200; w++) step_sys_basic();
+                                                    return true;
+                                                }
+                                                step_sys_basic();
+                                            }
+                                            return false;
+                                        };
+
+                                        ddr_rd_q.clear();
+                                        ddr_rd_beats_acc = ddr_rd_beats_ret;
+                                        next_ddr_busy    = 0;
+                                        next_ddr_rvalid  = 0;
+                                        ddr_force_bp     = false;
+
+                                        top->pwr_rst = 1;
+                                        top->rst     = 1;
+                                        for (int r = 0; r < 8; r++) step_sys_basic();
+                                        top->pwr_rst = 0;
+                                        for (int r = 0; r < 4; r++) step_sys_basic();
+                                        mount_vd(4, vnvram4.size(), false);
+                                        if (!drive_vd4_load_while_reset()) {
+                                            fprintf(stderr, "\n[tb_bebox_full] NVRAM WIPE LOAD FAIL!\n");
+                                            delete top;
+                                            return 1;
+                                        }
+
+                                        // Now cold power-cycle again and mount the saved vnvram4 image
+                                        vnvram4 = saved_copy;
+                                        top->pwr_rst = 1;
+                                        top->rst     = 1;
+                                        for (int r = 0; r < 8; r++) step_sys_basic();
+                                        top->pwr_rst = 0;
+                                        for (int r = 0; r < 4; r++) step_sys_basic();
+                                        mount_vd(4, vnvram4.size(), false);
+                                        top->rst = 0;
+                                        top->eval();
+                                        if (!top->mach_rst_out) {
+                                            fprintf(stderr, "\n[tb_bebox_full] NVRAM COLD RELOAD HOLD FAIL!\n");
+                                            delete top;
+                                            return 1;
+                                        }
+                                        if (!drive_vd4_load_while_reset() || top->mach_rst_out) {
+                                            fprintf(stderr, "\n[tb_bebox_full] NVRAM COLD RELOAD RELEASE FAIL (mr=%u)!\n",
+                                                    (unsigned)top->mach_rst_out);
+                                            delete top;
+                                            return 1;
+                                        }
+                                        mount_vd(0, vdisk0.size(), false);
+                                        mount_vd(1, vcd1.size(),   true);
+                                        prev_mach_rst         = false;
+                                        prev_blink            = 0xFF;
+                                        saw_nvram_cold_reload = true;
+                                        printf("[tb_bebox_full] [cyc %llu] *** COLD POWER-OFF + /saves VD4 RELOAD COMPLETE -> Boot #5 ***\n",
+                                               (unsigned long long)cyc);
+                                        fflush(stdout);
+                                    }
+                                }
                             } else {
                                 top->sd_buff_addr = sd_byte_idx;
                             }

@@ -28,11 +28,11 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
   - Crystal CS4231A codec (ISA 0x82C-0x833, DMA 6 playback, DMA 7 capture) with 64-byte FIFOs, 8/16-bit PCM, G.711 u-Law/A-Law, 4-bit IMA ADPCM, 16-bit programmable timer, 1.5 dB stereo mixer, BeBox XCTL0/1 internal speaker digital potentiometer, and 24.576 MHz fractional linear resampling over HDMI, SPDIF, and analog output.
   - Internal post-mix and digital loopback recording, optional MiSTer LTC2308 ADC Line-In / Mic-In capture, and filtered 8254 PIT2 PC speaker mixing.
   - SCSI CD-ROM Redbook CD-DA playback and 2352-byte Digital Audio Extraction routed through the CS4231A AUX1 stereo input.
-- **Input and RTC**: USB keyboard and 3-button mouse via PS/2, up to 4 USB gamepads / analog sticks mapped to the GeekPort joystick inputs, and automatic real-time clock initialization from MiSTer's host clock.
+- **Input and RTC NVRAM**: USB keyboard and 3-button mouse via PS/2, up to 4 USB gamepads / analog sticks mapped to the GeekPort joystick inputs, automatic real-time clock initialization from MiSTer's host clock, and persistent 128-byte CMOS NVRAM storage in `/media/fat/saves/BeBox/nvram.sav` (automatic 1-second dirty write-back plus manual OSD save).
 
 ## Current Limitations
 
-- **CMOS and Flash persistence**: Real-time clock CMOS settings and in-system Flash updates survive warm reboots during a session, but are not yet saved to the SD card across power cycles (Save RTC NVRAM in the OSD is currently a placeholder).
+- **Flash ROM persistence**: Real-time clock CMOS NVRAM persists across power cycles in `/media/fat/saves/BeBox/nvram.sav`, whereas in-system main Flash ROM writes survive warm reboots during a session without modifying `boot.rom` on the SD card.
 - **Additional SCSI IDs**: SCSI Disk ID 0 and SCSI CD-ROM ID 3 are implemented; extra SCSI target IDs are not implemented yet.
 - **Physical expansion pins**: GeekPort digital/DAC I/O, the LPT1 parallel port, and the onboard infrared port are modeled at the register level without physical GPIO pin breakout.
 - **Clock speed and FPU sharing**: Static 4-corner TimeQuest timing across Cyclone V's full -40 C to 100 C industrial range closes at 92.31 MHz (faster than an original 66 MHz Dual603-66, and roughly 69% of a 133.3 MHz Dual603-133), while 100 MHz, 120 MHz, and 133.3 MHz are provided as live OSD Turbo presets for room-temperature operation. Each core uses a 7-stage in-order scalar pipeline and shares a single pipelined 64-bit IEEE-754 FPU so the full dual-CPU workstation fits on Cyclone V SE.
@@ -40,7 +40,7 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 ## Upcoming Features
 
 - **100+ MHz 4-corner timing closure**: Reduce M10K block pressure and split the remaining L1 D-cache load-alignment path so 100+ MHz closes across all four Slow/Fast corners without Turbo margin caveats.
-- **Persistent RTC NVRAM and Flash**: Connect Save RTC NVRAM to MiSTer's SD backup mechanism so default boot volume and startup video preferences persist across power cycles.
+- **In-system Flash persistence**: Optionally persist guest Flash ROM updates across power cycles alongside CMOS NVRAM.
 - **Broader guest OS coverage**: Validate and fix hardware edge cases across BeOS DR8, R4, R4.5, and R5 PowerPC, Linux/PPC, and NetBSD/bebox.
 - **Secondary SCSI targets**: Add additional SCSI hard disk IDs alongside ID 0 and ID 3.
 
@@ -77,6 +77,7 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 | Floppy Disk (1.44M) | .img, .ima, .flp | 3.5-inch 1.44 MB HD floppy drive |
 | Load Boot Main ROM | .rom, .image, .bin | Manually load main Flash ROM (0xFFF04000+) |
 | Load Boot Nub (16K) | .rom, .bin | Manually load 16 KB Boot Nub (0xFFF00000) |
+| RTC NVRAM | .sav | Persistent 128-byte CMOS NVRAM image (/media/fat/saves/BeBox/nvram.sav) |
 | Model | Dual603e-133, Dual603-66 | PowerPC processor version (603e vs 603) |
 | CPU Clock | 92.3 MHz, 66.7 MHz, 100 MHz (Turbo), 120 MHz (Turbo), 133.3 MHz (Turbo) | Live glitch-free fPLL CPU clock (92.3 MHz default) |
 | Memory | 32MB, 64MB, 128MB, 256MB, 16MB | Installed RAM size in HPS DDR3 |
@@ -90,7 +91,7 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 | PCI Slot 2 NIC | DEC 21040, Disabled | Toggle PCI Slot 2 DECchip 21040 presence |
 | Ethernet Link | Shared (eth0), Off, Dedicated (eth1), MACVLAN, TAP | Host Linux Ethernet bridge mode |
 | Reset BeBox | Trigger | Warm-resets the system while keeping drives mounted |
-| Save RTC NVRAM | Trigger | Placeholder for SD card CMOS NVRAM persistence |
+| Save RTC NVRAM | Trigger | Immediately writes CMOS NVRAM to the mounted /media/fat/saves/BeBox/ image |
 
 ## Hardware Architecture
 
@@ -109,14 +110,14 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
   - Real MPC603e silicon is dual-issue superscalar with rename buffers and a dedicated FPU per core. To fit two full CPUs, MMUs, 64 KB total L1, 128 KB coherent L2, PCI/ISA bridges, SCSI, SVGA BitBLT, Ethernet, and CS4231A audio inside 41,910 ALMs, each CPU uses a 7-stage in-order scalar VIPT pipeline (1.298 CPI on Dhrystone) and arbitrates a shared pipelined 64-bit IEEE-754 FPU.
   - Main DRAM, 4 MB SVGA VRAM, 2 MB Flash, and the 64 KB Ethernet ring share the DE10-Nano's 64-bit 100 MHz HPS DDR3 bus rather than separate SIMM and EDO VRAM buses, with the 128 KB on-chip L2 absorbing most SMP memory traffic on-die.
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
-  - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD-backed NVRAM persistence across power-off are stubbed at the register level.
+  - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD write-back of in-system Flash ROM updates are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 3)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 6)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 37,770 | 41,910 | 90% |
-| Total Registers | 39,402 | — | — |
+| Logic Utilization (ALMs) | 38,150 | 41,910 | 91% |
+| Total Registers | 39,546 | — | — |
 | Block Memory (M10K Blocks) | 505 | 553 | 91% |
 | Block Memory Bits | 2,752,676 | 5,662,720 | 49% |
 | DSP Blocks | 35 | 112 | 31% |
@@ -126,15 +127,15 @@ Recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in SystemVerilog
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.478 ns (Slow 100C) | +0.102 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.302 ns (Slow -40C) | +0.085 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.649 ns (Slow -40C) | +0.159 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +0.959 ns (Slow 100C) | +0.153 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +8.285 ns (Slow 100C) | +0.115 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +7.666 ns (Slow -40C) | +0.116 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.393 ns (Slow -40C) | +0.116 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 128 KB L2 | +0.178 ns (Slow 100C) | +0.114 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.283 ns (Slow -40C) | +0.115 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.657 ns (Slow -40C) | +0.169 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.122 ns (Slow 100C) | +0.164 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +9.583 ns (Slow 100C) | +0.120 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 50.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +8.865 ns (Slow -40C) | +0.122 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +14.518 ns (Slow -40C) | +0.129 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +3.434 ns, Removal slack is +0.504 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +3.449 ns, Removal slack is +0.426 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 

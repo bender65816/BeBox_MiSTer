@@ -14,6 +14,7 @@ module rtc_bq3285 #(
     parameter int CLK_HZ = 33_333_333
 )(
     input  logic        clk,
+    input  logic        pwr_rst,
     input  logic        rst,
 
     // ISA I/O Interface (0x70..0x77)
@@ -26,7 +27,16 @@ module rtc_bq3285 #(
     output logic        irq,
 
     // MiSTer HPS Real-Time Clock Seed (MSM6242B BCD format, bit 64 toggles on update)
-    input  logic [64:0] rtc_hps
+    input  logic [64:0] rtc_hps,
+
+    // Persistent 128-byte CMOS NVRAM backup interface
+    input  logic        nv_rd_en,
+    input  logic        nv_we,
+    input  logic        nv_clr_alrm,
+    input  logic  [6:0] nv_addr,
+    input  logic  [7:0] nv_wdata,
+    output logic  [7:0] nv_rdata,
+    output logic        cmos_dirty_stb
 );
 
     logic [6:0] idx;
@@ -43,6 +53,14 @@ module rtc_bq3285 #(
     logic [7:0] cmos_q;
     logic       cmos_byp_v;
     logic [7:0] cmos_byp_d;
+    logic [7:0] isa_cmos_hold_q;
+    logic       nv_pend_we;
+    logic [6:0] nv_pend_addr;
+    logic [7:0] nv_pend_data;
+    logic [6:0] nv_addr_q;
+    logic       nv_hold_v;
+    logic [7:0] nv_hold_q;
+    logic       nv_refetch_q;
 
     initial begin
         for (int i = 0; i < 128; i++) cmos_ram[i] = 8'h00;
@@ -61,15 +79,24 @@ module rtc_bq3285 #(
     wire idx_in_cmos   = (idx >= 7'd14) || idx_is_alrm;
     wire [1:0] alrm_slot = (idx == 7'd1) ? 2'd0 : (idx == 7'd3) ? 2'd1 : (idx == 7'd5) ? 2'd2 : 2'd3;
 
-    wire       cmos_wr    = !rst && cs && we && !is_index_port && idx_in_cmos;
-    wire [6:0] cmos_waddr = idx;
-    wire [7:0] cmos_wdata = wdata;
-    wire [6:0] cmos_raddr = (cs && we && is_index_port) ? wdata[6:0] : idx;
+    wire       isa_cmos_wr = !rst && cs && we && !is_index_port && idx_in_cmos;
+    wire       isa_idx_wr  = !rst && cs && we && is_index_port;
+    wire       do_nv_wr    = !isa_cmos_wr && (nv_we || nv_pend_we);
+    wire [6:0] nv_wr_addr  = nv_we ? nv_addr  : nv_pend_addr;
+    wire [7:0] nv_wr_data  = nv_we ? nv_wdata : nv_pend_data;
+
+    wire       mem_wr    = isa_cmos_wr | do_nv_wr;
+    wire [6:0] mem_waddr = isa_cmos_wr ? idx   : nv_wr_addr;
+    wire [7:0] mem_wdata = isa_cmos_wr ? wdata : nv_wr_data;
+    wire [6:0] isa_raddr = (cs && we && is_index_port) ? wdata[6:0] : idx;
+    wire [6:0] mem_raddr = (nv_rd_en && !isa_idx_wr) ? nv_addr : isa_raddr;
+
+    assign cmos_dirty_stb = isa_cmos_wr;
 
     always_ff @(posedge clk) begin
-        if (cmos_wr)
-            cmos_ram[cmos_waddr] <= cmos_wdata;
-        cmos_q <= cmos_ram[cmos_raddr];
+        if (mem_wr)
+            cmos_ram[mem_waddr] <= mem_wdata;
+        cmos_q <= cmos_ram[mem_raddr];
     end
 
     // Single shared BCD/binary incrementer stepped over 3 cycles at 1 Hz
@@ -83,7 +110,9 @@ module rtc_bq3285 #(
 
     assign irq = rtc_reg_c[3];
 
-    wire [7:0] cmos_val = cmos_byp_v ? cmos_byp_d : cmos_q;
+    wire [7:0] cmos_live = cmos_byp_v ? cmos_byp_d : cmos_q;
+    wire [7:0] cmos_val  = nv_rd_en ? isa_cmos_hold_q : cmos_live;
+    assign     nv_rdata  = (nv_addr_q == 7'd13) ? {4'hA, rtc_alrm_v} : (nv_hold_v ? nv_hold_q : cmos_q);
 
     always_comb begin
         if (is_index_port) begin
@@ -108,15 +137,62 @@ module rtc_bq3285 #(
     end
 
     always_ff @(posedge clk) begin
-        if (rst) begin
-            idx          <= 7'd0;
-            nco_32k      <= 26'd0;
-            tick_cnt     <= 15'd0;
-            prev_hps_tog <= rtc_hps[64];
-            cmos_byp_v   <= 1'b0;
-            cmos_byp_d   <= 8'h00;
+        if (pwr_rst) begin
             rtc_alrm_v   <= 4'b0000;
-            rtc_inc_st   <= 2'd0;
+            nv_pend_we   <= 1'b0;
+            nv_pend_addr <= 7'd0;
+            nv_pend_data <= 8'h00;
+            nv_addr_q    <= 7'd0;
+            nv_hold_v    <= 1'b0;
+            nv_hold_q    <= 8'h00;
+            nv_refetch_q <= 1'b0;
+        end else begin
+            nv_addr_q <= nv_addr;
+
+            if (isa_cmos_wr && nv_we) begin
+                nv_pend_we   <= 1'b1;
+                nv_pend_addr <= nv_addr;
+                nv_pend_data <= nv_wdata;
+            end else if (do_nv_wr) begin
+                nv_pend_we <= 1'b0;
+            end
+
+            if (nv_clr_alrm) begin
+                rtc_alrm_v <= 4'b0000;
+            end else begin
+                if (isa_cmos_wr && idx_is_alrm)
+                    rtc_alrm_v[alrm_slot] <= 1'b1;
+                if (do_nv_wr && (nv_wr_addr == 7'd13))
+                    rtc_alrm_v <= (nv_wr_data[7:4] == 4'hA) ? nv_wr_data[3:0] : 4'b0000;
+            end
+
+            if (!nv_rd_en) begin
+                nv_hold_v    <= 1'b0;
+                nv_refetch_q <= 1'b0;
+            end else if (isa_idx_wr) begin
+                if (nv_addr == nv_addr_q && !nv_refetch_q) begin
+                    nv_hold_q <= nv_hold_v ? nv_hold_q : cmos_q;
+                    nv_hold_v <= 1'b1;
+                end else begin
+                    nv_refetch_q <= 1'b1;
+                end
+            end else if (nv_addr != nv_addr_q || nv_refetch_q) begin
+                nv_hold_v    <= 1'b0;
+                nv_refetch_q <= 1'b0;
+            end
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            idx             <= 7'd0;
+            nco_32k         <= 26'd0;
+            tick_cnt        <= 15'd0;
+            prev_hps_tog    <= rtc_hps[64];
+            cmos_byp_v      <= 1'b0;
+            cmos_byp_d      <= 8'h00;
+            isa_cmos_hold_q <= 8'h00;
+            rtc_inc_st      <= 2'd0;
             // Default date/time: 1996-12-16 12:00:00, 24h BCD mode
             rtc_sec      <= 8'h00;
             rtc_min      <= 8'h00;
@@ -128,9 +204,16 @@ module rtc_bq3285 #(
             rtc_reg_b    <= 8'h02; // 24-hour BCD mode
             rtc_reg_c    <= 4'h0;
         end else begin
-            cmos_byp_v <= (cs && we && !is_index_port && idx_in_cmos);
-            if (cs && we && !is_index_port && idx_in_cmos)
+            cmos_byp_v <= isa_cmos_wr || (!nv_rd_en && do_nv_wr && (nv_wr_addr == idx));
+            if (isa_cmos_wr)
                 cmos_byp_d <= wdata;
+            else if (do_nv_wr && (nv_wr_addr == idx))
+                cmos_byp_d <= nv_wr_data;
+
+            if (isa_cmos_wr)
+                isa_cmos_hold_q <= wdata;
+            else if (!nv_rd_en || nv_refetch_q)
+                isa_cmos_hold_q <= cmos_live;
 
             // Seed from MiSTer HPS RTC when updated
             if (rtc_hps[64] != prev_hps_tog) begin
@@ -165,7 +248,6 @@ module rtc_bq3285 #(
                             rtc_reg_b    <= wdata;
                             rtc_reg_c[3] <= (rtc_reg_c[2] & wdata[6]) | (rtc_reg_c[1] & wdata[5]) | (rtc_reg_c[0] & wdata[4]);
                         end
-                        7'd1, 7'd3, 7'd5, 7'd6: rtc_alrm_v[alrm_slot] <= 1'b1;
                         default: ;
                     endcase
                 end

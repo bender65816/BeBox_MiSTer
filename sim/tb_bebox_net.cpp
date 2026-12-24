@@ -150,6 +150,7 @@ int main(int argc, char **argv) {
     top->cfg_enet_en      = 1;
     top->cfg_aud_out_mode = 0;
     top->cfg_cd_direct    = 0;
+    top->cfg_nvram_save   = 0;
     top->ext_line_in_l    = 0; top->ext_line_in_r = 0;
     top->ext_mic_in_l     = 0; top->ext_mic_in_r  = 0;
     top->ioctl_download = 0; top->ioctl_index = 0; top->ioctl_wr = 0;
