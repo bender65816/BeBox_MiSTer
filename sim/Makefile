@@ -107,7 +107,7 @@ SIM_CLK_HZ ?= 33333333
 
 $(BUILD_DIR)/tb_bebox_full: $(FULL_RTL) tb_bebox_full.cpp
 	@mkdir -p $(BUILD_DIR)
-	$(VERILATOR) $(VFLAGS) -GCLK_SYS_HZ=$(SIM_CLK_HZ) --Mdir $(BUILD_DIR)/obj_full --top-module bebox_top $(FULL_RTL) tb_bebox_full.cpp -o $(abspath $(BUILD_DIR)/tb_bebox_full)
+	$(VERILATOR) $(VFLAGS) -GCLK_SYS_HZ=$(SIM_CLK_HZ) -GNVRAM_AUTOSAVE_CYC=4096 --Mdir $(BUILD_DIR)/obj_full --top-module bebox_top $(FULL_RTL) tb_bebox_full.cpp -o $(abspath $(BUILD_DIR)/tb_bebox_full)
 
 $(BUILD_DIR)/test_bebox_io.bin: tests/ppc603e_rom.ld tests/test_bebox_io.c
 	@mkdir -p $(BUILD_DIR)

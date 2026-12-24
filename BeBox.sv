@@ -49,6 +49,7 @@ localparam CONF_STR = {
     "-;",
     "F1,ROMIMAGEBIN,Load Boot Main ROM;",
     "F2,ROMBIN,Load Boot Nub (16K);",
+    "SC4,SAV,RTC NVRAM;",
     "-;",
     "O[2:1],Model,Dual603e-133,Dual603-66;",
     "O[26:24],CPU Clock,92.3 MHz,66.7 MHz,100 MHz (Turbo),120 MHz (Turbo),133.3 MHz (Turbo);",
@@ -111,7 +112,7 @@ pll_vid pllv
     .locked   (pll_vid_locked)
 );
 
-localparam int VDNUM = 4;
+localparam int VDNUM = 5;
 
 wire [127:0] status;
 wire   [1:0] buttons;
@@ -265,7 +266,7 @@ wire         [3:0] wss_rate_sel;
 wire               wss_sample_tog;
 wire        [15:0] wss_spkr_mono, spkr_pit_ext, cdda_l, cdda_r;
 
-bebox_top #(.CLK_SYS_HZ(33_333_333)) u_bebox
+bebox_top #(.CLK_SYS_HZ(33_333_333), .VDNUM(VDNUM)) u_bebox
 (
     .clk_sys          (clk_sys),
     .clk_cpu          (clk_cpu),
@@ -286,6 +287,7 @@ bebox_top #(.CLK_SYS_HZ(33_333_333)) u_bebox
     .cfg_enet_en      (~status[12]),
     .cfg_aud_out_mode (status[15:14]),
     .cfg_cd_direct    (status[18]),
+    .cfg_nvram_save   (status[13]),
 
     .ext_line_in_l    (ext_line_l),
     .ext_line_in_r    (ext_line_r),

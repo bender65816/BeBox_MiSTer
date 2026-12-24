@@ -709,9 +709,40 @@ __attribute__((minsize)) void c_io_main(void) {
         verify_l2_sentinels(0x22220002U, 0, 0x9D0);
         puts_com4("OK\n");
 
+        puts_com4("  Boot #4: programming alarm + upper CMOS & triggering OSD Save RTC NVRAM...\n");
+        cmos_write(3,   0x37U); // Minutes alarm (M10K + rtc_alrm_v[1])
+        cmos_write(6,   0x05U); // Day-of-week   (M10K + rtc_alrm_v[3])
+        cmos_write(127, 0xC9U); // Top byte of 128-byte bq3285 CMOS RAM
+        cmos_write(64,  0x04U); // Stage 4 -> Boot #5 after cold power-cycle reload
+        out8(0x0C00, 0x76);
+
+        // Continuously read CMOS over ISA 0x70/0x71 while VD4 SD sector save streams in background
+        for (;;) {
+            verify_cmos_block(0x9E0);
+            if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U || cmos_read(127) != 0xC9U)
+                fail_io(0x9E4, ((uint32_t)cmos_read(3) << 16) | ((uint32_t)cmos_read(6) << 8) | cmos_read(127));
+        }
+    }
+
+    if (boot_stage == 4U) {
+        puts_com4("[IO_TEST] Boot #5 (post-cold power-off + SD /saves NVRAM reload): verifying CMOS... ");
+        verify_cmos_block(0x9F0);
+        if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U ||
+            cmos_read(1) != 0x00U || cmos_read(5) != 0x00U ||
+            cmos_read(64) != 0x04U || cmos_read(127) != 0xC9U) {
+            fail_io(0x9F4, ((uint32_t)cmos_read(3) << 16) | ((uint32_t)cmos_read(6) << 8) | cmos_read(127));
+        }
+        puts_com4("OK\n");
+
         puts_com4("[IO_TEST] ALL FULL-SYSTEM BEBOX I/O TESTS PASSED!\n");
         out8(0x0C00, 0xA5);
         for (;;) {}
+    }
+
+    // Boot #1: Verify blank 0xFF (pre=1) VD4 mount restored factory default CMOS (0x00 + CMOS[50]=0x19)
+    if (cmos_read(50) != 0x19U || cmos_read(14) != 0x00U || cmos_read(63) != 0x00U || cmos_read(6) != 0x02U) {
+        fail_io(0x1F0, ((uint32_t)cmos_read(50) << 24) | ((uint32_t)cmos_read(14) << 16) |
+                       ((uint32_t)cmos_read(63) << 8)  | cmos_read(6));
     }
 
     puts_com4("[IO_TEST] Starting full-system BeBox I/O regression...\n");
