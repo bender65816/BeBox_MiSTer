@@ -244,6 +244,30 @@ module pci_fabric (
                            ((io_idx == 2'd0 && pci_io_be[3:2] == 2'b11) ||
                             (io_idx == 2'd2 && pci_io_be[1:0] == 2'b11));
 
+    function automatic logic [1:0] first_io_idx(input logic [3:0] be);
+        if      (be[3]) return 2'd0;
+        else if (be[2]) return 2'd1;
+        else if (be[1]) return 2'd2;
+        else            return 2'd3;
+    endfunction
+
+    function automatic logic has_more_io_lanes(input logic [3:0] be, input logic [1:0] idx);
+        unique case (idx)
+            2'd0: return |be[2:0];
+            2'd1: return |be[1:0];
+            2'd2: return be[0];
+            2'd3: return 1'b0;
+        endcase
+    endfunction
+
+    function automatic logic [1:0] next_io_idx(input logic [3:0] be, input logic [1:0] idx);
+        unique case (idx)
+            2'd0: return be[2] ? 2'd1 : (be[1] ? 2'd2 : 2'd3);
+            2'd1: return be[1] ? 2'd2 : 2'd3;
+            default: return 2'd3;
+        endcase
+    endfunction
+
     always_comb begin
         isa_cs     = 1'b0;
         isa_we     = pci_io_we;
@@ -288,13 +312,12 @@ module pci_fabric (
                 IO_IDLE: begin
                     io_step_rdy <= 1'b0;
                     if (pci_io_req && !hit_scsi_io && !hit_enet_io) begin
-                        if (pci_io_addr >= 32'h0001_0000) begin
-                            io_rd_accum <= 32'hFFFF_FFFF;
-                            io_st       <= IO_DONE;
+                        io_rd_accum <= 32'hFFFF_FFFF;
+                        if ((pci_io_addr >= 32'h0001_0000) || (pci_io_be == 4'b0000)) begin
+                            io_st <= IO_DONE;
                         end else begin
-                            io_idx      <= 2'd0;
-                            io_rd_accum <= 32'hFFFF_FFFF;
-                            io_st       <= IO_STEP;
+                            io_idx <= first_io_idx(pci_io_be);
+                            io_st  <= IO_STEP;
                         end
                     end
                 end
@@ -315,14 +338,18 @@ module pci_fabric (
                                 end
                             end else begin
                                 io_rd_accum[{3'd0, (2'd3 - io_idx)}*8 +: 8] <= isa_rdata[7:0];
-                                if (io_idx == 2'd3) io_st <= IO_DONE;
-                                else                io_idx <= io_idx + 2'd1;
+                                if (!has_more_io_lanes(pci_io_be, io_idx))
+                                    io_st  <= IO_DONE;
+                                else
+                                    io_idx <= next_io_idx(pci_io_be, io_idx);
                             end
                         end
                     end else begin
                         io_step_rdy <= 1'b0;
-                        if (io_idx == 2'd3) io_st <= IO_DONE;
-                        else                io_idx <= io_idx + 2'd1;
+                        if (!has_more_io_lanes(pci_io_be, io_idx))
+                            io_st  <= IO_DONE;
+                        else
+                            io_idx <= next_io_idx(pci_io_be, io_idx);
                     end
                 end
 
