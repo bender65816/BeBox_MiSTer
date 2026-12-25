@@ -21,6 +21,7 @@ module mpc105_eagle (
     // CPU 0 64-bit 60x Bus Master
     input  logic        c0_req,
     input  logic        c0_we,
+    input  logic        c0_dcbz,
     input  logic [31:0] c0_paddr,
     input  logic        c0_burst4,
     input  logic  [7:0] c0_be,
@@ -35,6 +36,7 @@ module mpc105_eagle (
     // CPU 1 64-bit 60x Bus Master
     input  logic        c1_req,
     input  logic        c1_we,
+    input  logic        c1_dcbz,
     input  logic [31:0] c1_paddr,
     input  logic        c1_burst4,
     input  logic  [7:0] c1_be,
@@ -59,6 +61,7 @@ module mpc105_eagle (
     // Coherent L2 / Main DRAM Master Port
     output logic        ram_req,
     output logic        ram_we,
+    output logic        ram_dcbz,
     output logic [27:0] ram_addr,
     output logic        ram_burst4,
     output logic  [7:0] ram_be,
@@ -122,13 +125,10 @@ module mpc105_eagle (
 
     // -----------------------------------------------------------------------
     // MPC105 PCI Configuration Registers (Bus 0, Dev 0, Func 0)
-    // 64-dword readback image stored in 4 x 64x8 M10Ks; only live hardware
+    // 64-dword readback image packed in 1 x 64x32 byte-enabled M10K; only live
     // decode fields (SIMM banks 0..3 bounds, MEMGO, XIO_MODE) use FFs.
     // -----------------------------------------------------------------------
-    (* ramstyle = "M10K" *) logic [7:0] cfg_b0 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] cfg_b1 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] cfg_b2 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] cfg_b3 [0:63];
+    (* ramstyle = "M10K" *) logic [3:0][7:0] cfg_ram [0:63];
     logic [31:0] cfg_rd;
     logic        cfg_clr_busy;
     logic        cfg_rd_rdy;
@@ -164,12 +164,13 @@ module mpc105_eagle (
     endfunction
 
     always_ff @(posedge clk) begin
-        if (cfg_ram_we[0]) cfg_b0[cfg_ram_wa] <= cfg_ram_wd[7:0];
-        if (cfg_ram_we[1]) cfg_b1[cfg_ram_wa] <= cfg_ram_wd[15:8];
-        if (cfg_ram_we[2]) cfg_b2[cfg_ram_wa] <= cfg_ram_wd[23:16];
-        if (cfg_ram_we[3]) cfg_b3[cfg_ram_wa] <= cfg_ram_wd[31:24];
-        cfg_rd <= {cfg_b3[config_address[7:2]], cfg_b2[config_address[7:2]],
-                   cfg_b1[config_address[7:2]], cfg_b0[config_address[7:2]]};
+        if (|cfg_ram_we) begin
+            if (cfg_ram_we[0]) cfg_ram[cfg_ram_wa][0] <= cfg_ram_wd[7:0];
+            if (cfg_ram_we[1]) cfg_ram[cfg_ram_wa][1] <= cfg_ram_wd[15:8];
+            if (cfg_ram_we[2]) cfg_ram[cfg_ram_wa][2] <= cfg_ram_wd[23:16];
+            if (cfg_ram_we[3]) cfg_ram[cfg_ram_wa][3] <= cfg_ram_wd[31:24];
+        end
+        cfg_rd <= cfg_ram[config_address[7:2]];
     end
 
     // Physical SIMM Socket Pair Capacities (BeBox 4 x 64-bit banks, MPC105UM/AD Table 3-3):
@@ -283,6 +284,7 @@ module mpc105_eagle (
     logic  [7:0] io_be_r;
     logic [63:0] io_wdata_r;
     logic        io_burst4_r;
+    logic        io_dcbz_r;
     logic        io_dma_oob_r;
     io_kind_t    io_reg_kind_r;
     logic        io_d_found_r;
@@ -364,6 +366,7 @@ module mpc105_eagle (
     (* keep = 1 *) wire sel_m_c1_pa = !dma_req && c1_req && (!c0_req || rr_cpu);
     (* keep = 1 *) wire sel_m_c1_wd = !dma_req && c1_req && (!c0_req || rr_cpu);
     wire        m_we     = dma_req ? dma_we                         : (sel_m_c1_wd ? c1_we     : c0_we);
+    wire        m_dcbz   = dma_req ? 1'b0                           : (sel_m_c1_wd ? c1_dcbz   : c0_dcbz);
     wire [31:0] m_paddr  = dma_req ? {2'b00, dma_pci_addr[29:0]}    : (sel_m_c1_pa ? c1_paddr  : c0_paddr);
     wire        m_burst4 = dma_req ? 1'b0                           : (sel_m_c1_wd ? c1_burst4 : c0_burst4);
     wire  [7:0] m_be     = dma_req ? (dma_pci_addr[2] ? {4'b0000, dma_be}       : {dma_be, 4'b0000})       : (sel_m_c1_wd ? c1_be    : c0_be);
@@ -378,7 +381,8 @@ module mpc105_eagle (
     endfunction
 
     // Response routing back to winning master
-    wire         tx_ack    = (st == B_RAM) ? ram_ack    : ((st == B_DONE_1CYC) && resp_is_write);
+    wire         tx_ack    = (st == B_RAM) ? ram_ack :
+                             (((st == B_PCI_MEM) && resp_is_write) ? pci_mem_ack : ((st == B_DONE_1CYC) && resp_is_write));
     wire         tx_rvalid = (st == B_RAM) ? ram_rvalid : nr_rvalid_r;
     wire  [63:0] tx_rdata  = (st == B_RAM) ? ram_rdata  : nr_rdata_r;
 
@@ -437,6 +441,7 @@ module mpc105_eagle (
             beats_rem      <= 2'd0;
             resp_is_write  <= 1'b0;
             io_burst4_r    <= 1'b0;
+            io_dcbz_r      <= 1'b0;
             io_dma_oob_r   <= 1'b0;
             io_reg_kind_r  <= IOK_UNMAP;
             io_d_found_r   <= 1'b0;
@@ -470,6 +475,7 @@ module mpc105_eagle (
 
             ram_req        <= 1'b0;
             ram_we         <= 1'b0;
+            ram_dcbz       <= 1'b0;
             ram_addr       <= 28'd0;
             ram_burst4     <= 1'b0;
             glue_req       <= 1'b0;
@@ -505,6 +511,7 @@ module mpc105_eagle (
                         owner         <= next_owner;
                         resp_is_write <= m_we;
                         io_burst4_r   <= m_burst4;
+                        io_dcbz_r     <= m_we && m_dcbz;
                         io_dma_oob_r  <= next_dma_oob;
                         if (next_owner == M_CPU0) rr_cpu <= 1'b1;
                         if (next_owner == M_CPU1) rr_cpu <= 1'b0;
@@ -530,7 +537,8 @@ module mpc105_eagle (
                         if (m_dram_dec[8]) begin
                             ram_req    <= 1'b1;
                             ram_we     <= resp_is_write;
-                            ram_addr   <= {m_dram_dec[7:0], io_paddr_r[19:5], (io_burst4_r ? 2'b00 : io_paddr_r[4:3]), 3'b000};
+                            ram_dcbz   <= resp_is_write && io_dcbz_r;
+                            ram_addr   <= {m_dram_dec[7:0], io_paddr_r[19:5], ((io_burst4_r || io_dcbz_r) ? 2'b00 : io_paddr_r[4:3]), 3'b000};
                             ram_burst4 <= io_burst4_r && !resp_is_write;
                             beats_rem  <= (io_burst4_r && !resp_is_write) ? 2'd3 : 2'd0;
                             st         <= B_RAM;
@@ -764,9 +772,10 @@ module mpc105_eagle (
                 B_RAM: begin
                     if (resp_is_write) begin
                         if (ram_ack) begin
-                            ram_req <= 1'b0;
-                            ram_we  <= 1'b0;
-                            st      <= B_IDLE;
+                            ram_req  <= 1'b0;
+                            ram_we   <= 1'b0;
+                            ram_dcbz <= 1'b0;
+                            st       <= B_IDLE;
                         end
                     end else if (ram_rvalid) begin
                         ram_req <= 1'b0;
@@ -837,7 +846,7 @@ module mpc105_eagle (
                         if (pci_mem_ack) begin
                             pci_mem_req <= 1'b0;
                             pci_mem_we  <= 1'b0;
-                            st          <= B_DONE_1CYC;
+                            st          <= B_IDLE;
                         end
                     end else if (pci_mem_rvalid) begin
                         nr_rvalid_r <= 1'b1;
