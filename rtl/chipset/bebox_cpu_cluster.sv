@@ -243,15 +243,175 @@ module bebox_cpu_cluster #(
     end
 
     // 60x Bus Wires
-    logic        c0_req, c0_we, c0_burst4, c0_ack, c0_rvalid;
+    logic        c0_req, c0_we, c0_dcbz, c0_burst4, c0_ack, c0_rvalid;
     logic [31:0] c0_paddr;
     logic  [7:0] c0_be;
     logic [63:0] c0_wdata, c0_rdata;
 
-    logic        c1_req, c1_we, c1_burst4, c1_ack, c1_rvalid;
+    logic        c1_req, c1_we, c1_dcbz, c1_burst4, c1_ack, c1_rvalid;
     logic [31:0] c1_paddr;
     logic  [7:0] c1_be;
     logic [63:0] c1_wdata, c1_rdata;
+
+    // Shared True Dual-Port M10K Decode & Rotator Mask ROMs (-8 M10Ks across Dual 603e)
+    function automatic logic [39:0] build_shared_op31_uop_entry(input logic [9:0] x10);
+        logic [8:0] x9;
+        logic       oe_b;
+        logic [3:0] lut4;
+        logic [2:0] nrot_sel;
+        logic [1:0] ca_mode;
+        logic       add_a_inv, add_use_rb, is_srawi;
+        logic [1:0] add_bmode, add_cin_mode;
+        logic [2:0] rot_op;
+        logic       alu_gpr_we, alu_wa_is_ra;
+        logic       is_md, is_mtcrf, cmp_1c, rc_1c_cand;
+        logic [3:0] lsu_sz;
+        logic       is_sgn, is_brev, is_lwx, is_stx, is_dcbz, is_dcbi, is_dcbf, is_dcbst, is_icbi, is_hint;
+        logic       op19_alu, op31_alu;
+
+        x9           = x10[8:0];
+        oe_b         = x10[9];
+        lut4         = 4'b0000;
+        nrot_sel     = 3'd0;
+        ca_mode      = 2'd0;
+        add_a_inv    = 1'b0;
+        add_use_rb   = 1'b1;
+        add_bmode    = 2'd0;
+        add_cin_mode = 2'd0;
+        is_srawi     = 1'b0;
+
+        unique case (x9)
+            9'd8:   begin ca_mode = 2'd2; add_a_inv = 1'b1; add_cin_mode = 2'd1; end
+            9'd10:  begin ca_mode = 2'd2; end
+            9'd40:  begin add_a_inv = 1'b1; add_cin_mode = 2'd1; end
+            9'd104: begin add_a_inv = 1'b1; add_use_rb = 1'b0; add_bmode = 2'd2; add_cin_mode = 2'd1; end
+            9'd136: begin ca_mode = 2'd2; add_a_inv = 1'b1; add_cin_mode = 2'd2; end
+            9'd138: begin ca_mode = 2'd2; add_cin_mode = 2'd2; end
+            9'd200: begin ca_mode = 2'd2; add_a_inv = 1'b1; add_use_rb = 1'b0; add_bmode = 2'd2; add_cin_mode = 2'd2; end
+            9'd202: begin ca_mode = 2'd2; add_use_rb = 1'b0; add_bmode = 2'd2; add_cin_mode = 2'd2; end
+            9'd232: begin ca_mode = 2'd2; add_a_inv = 1'b1; add_use_rb = 1'b0; add_bmode = 2'd3; add_cin_mode = 2'd2; end
+            9'd234: begin ca_mode = 2'd2; add_use_rb = 1'b0; add_bmode = 2'd3; add_cin_mode = 2'd2; end
+            9'd266: begin nrot_sel = 3'd0; end
+            default: begin
+                unique case (x10)
+                    10'd19:  nrot_sel = 3'd4;
+                    10'd28:  begin lut4 = 4'b1000; nrot_sel = 3'd1; end
+                    10'd60:  begin lut4 = 4'b0100; nrot_sel = 3'd1; end
+                    10'd124: begin lut4 = 4'b0001; nrot_sel = 3'd1; end
+                    10'd284: begin lut4 = 4'b1001; nrot_sel = 3'd1; end
+                    10'd316: begin lut4 = 4'b0110; nrot_sel = 3'd1; end
+                    10'd412: begin lut4 = 4'b1101; nrot_sel = 3'd1; end
+                    10'd444: begin lut4 = 4'b1110; nrot_sel = 3'd1; end
+                    10'd476: begin lut4 = 4'b0111; nrot_sel = 3'd1; end
+                    10'd512: ca_mode = 2'd1;
+                    10'd792: ca_mode = 2'd3;
+                    10'd824: begin ca_mode = 2'd3; is_srawi = 1'b1; end
+                    10'd922: nrot_sel = 3'd2;
+                    10'd954: nrot_sel = 3'd3;
+                    default: ;
+                endcase
+            end
+        endcase
+
+        op31_alu = ((x9 == 9'd11 && !oe_b) || (x9 == 9'd75 && !oe_b) ||
+                    x9 == 9'd235 || x9 == 9'd459 || x9 == 9'd491 ||
+                    x9 == 9'd8   || x9 == 9'd10  || x9 == 9'd40  || x9 == 9'd104 ||
+                    x9 == 9'd136 || x9 == 9'd138 || x9 == 9'd200 || x9 == 9'd202 ||
+                    x9 == 9'd232 || x9 == 9'd234 || x9 == 9'd266) ||
+                   (x10 == 10'd0   || x10 == 10'd4   || x10 == 10'd19  || x10 == 10'd24  ||
+                    x10 == 10'd26  || x10 == 10'd28  || x10 == 10'd32  || x10 == 10'd60  ||
+                    x10 == 10'd124 || x10 == 10'd144 || x10 == 10'd284 || x10 == 10'd316 ||
+                    x10 == 10'd412 || x10 == 10'd444 || x10 == 10'd476 || x10 == 10'd512 ||
+                    x10 == 10'd536 || x10 == 10'd792 || x10 == 10'd824 || x10 == 10'd922 ||
+                    x10 == 10'd954);
+
+        rot_op       = 3'd0;
+        alu_gpr_we   = 1'b0;
+        alu_wa_is_ra = 1'b0;
+        if (op31_alu) begin
+            if (x9 == 9'd11  || x9 == 9'd75  || x9 == 9'd235 || x9 == 9'd459 || x9 == 9'd491 ||
+                x9 == 9'd8   || x9 == 9'd10  || x9 == 9'd40  || x9 == 9'd136 || x9 == 9'd138 ||
+                x9 == 9'd266 || x9 == 9'd104 || x9 == 9'd200 || x9 == 9'd202 || x9 == 9'd232 ||
+                x9 == 9'd234) begin
+                alu_gpr_we = 1'b1;
+            end else begin
+                if      (x10 == 10'd24)  rot_op = 3'd4;
+                else if (x10 == 10'd536) rot_op = 3'd5;
+                else if (x10 == 10'd792) rot_op = 3'd6;
+                else if (x10 == 10'd824) rot_op = 3'd7;
+                unique case (x10)
+                    10'd0, 10'd4, 10'd32, 10'd144, 10'd512: ;
+                    10'd19: alu_gpr_we = 1'b1;
+                    default: begin
+                        alu_gpr_we   = 1'b1;
+                        alu_wa_is_ra = 1'b1;
+                    end
+                endcase
+            end
+        end
+
+        is_md      = (x9 == 9'd11 && !oe_b) || (x9 == 9'd75 && !oe_b) ||
+                     (x9 == 9'd235) || (x9 == 9'd459) || (x9 == 9'd491) || (x10 == 10'd26);
+        is_mtcrf   = (x10 == 10'd144) || (x10 == 10'd512);
+        cmp_1c     = (x10 == 10'd0)   || (x10 == 10'd32);
+        rc_1c_cand = !is_md && (x10 != 10'd0) && (x10 != 10'd4) && (x10 != 10'd19) &&
+                     (x10 != 10'd32) && (x10 != 10'd144) && (x10 != 10'd150) && (x10 != 10'd512);
+
+        lsu_sz = 4'd4;
+        unique case (x10)
+            10'd87, 10'd119, 10'd533, 10'd597,
+            10'd215, 10'd247, 10'd661, 10'd725: lsu_sz = 4'd1;
+            10'd279, 10'd311, 10'd343, 10'd375, 10'd790,
+            10'd407, 10'd439, 10'd918:          lsu_sz = 4'd2;
+            10'd599, 10'd631, 10'd727, 10'd759: lsu_sz = 4'd8;
+            default:                            lsu_sz = 4'd4;
+        endcase
+        if (x10 == 10'd54 || x10 == 10'd86 || x10 == 10'd246 || x10 == 10'd278 ||
+            x10 == 10'd470 || x10 == 10'd982 || x10 == 10'd1014)
+            lsu_sz = 4'd4;
+
+        is_sgn   = (x10 == 10'd343 || x10 == 10'd375);
+        is_brev  = (x10 == 10'd534 || x10 == 10'd662 || x10 == 10'd790 || x10 == 10'd918);
+        is_lwx   = (x10 == 10'd20);
+        is_stx   = (x10 == 10'd150);
+        is_dcbz  = (x10 == 10'd1014);
+        is_dcbi  = (x10 == 10'd470);
+        is_dcbf  = (x10 == 10'd86);
+        is_dcbst = (x10 == 10'd54);
+        is_icbi  = (x10 == 10'd982);
+        is_hint  = (x10 == 10'd246 || x10 == 10'd278);
+        op19_alu = (x10 == 10'd0   || x10 == 10'd33  || x10 == 10'd129 ||
+                    x10 == 10'd193 || x10 == 10'd225 || x10 == 10'd257 ||
+                    x10 == 10'd289 || x10 == 10'd417 || x10 == 10'd449);
+
+        return {op19_alu, is_hint, is_icbi, is_dcbst, is_dcbf, is_dcbi, is_dcbz, is_stx, is_lwx, is_brev, is_sgn,
+                lsu_sz, rc_1c_cand, cmp_1c, is_mtcrf, is_md, alu_wa_is_ra, alu_gpr_we, rot_op,
+                is_srawi, add_cin_mode, add_bmode, add_use_rb, add_a_inv, ca_mode, nrot_sel, lut4};
+    endfunction
+
+    (* ramstyle = "M10K" *) logic [39:0] shared_op31_uop_rom [0:1023];
+    (* ramstyle = "M10K" *) logic [31:0] shared_rot_mask_rom [0:1023];
+    logic  [9:0] c0_op31_uop_addr, c1_op31_uop_addr;
+    logic [39:0] c0_op31_uop_q,    c1_op31_uop_q;
+    logic  [9:0] c0_rot_mask_addr, c1_rot_mask_addr;
+    logic [31:0] c0_rot_mask_q,    c1_rot_mask_q;
+
+    initial begin
+        for (int i = 0; i < 1024; i++) begin
+            shared_op31_uop_rom[i] = build_shared_op31_uop_entry(10'(i));
+            shared_rot_mask_rom[i] = ppc603e_pkg::ppc_mask32(5'(i >> 5), 5'(i & 31));
+        end
+    end
+
+    always_ff @(posedge clk) begin
+        c0_op31_uop_q <= shared_op31_uop_rom[c0_op31_uop_addr];
+        c1_op31_uop_q <= shared_op31_uop_rom[c1_op31_uop_addr];
+    end
+
+    always_ff @(posedge clk) begin
+        c0_rot_mask_q <= shared_rot_mask_rom[c0_rot_mask_addr];
+        c1_rot_mask_q <= shared_rot_mask_rom[c1_rot_mask_addr];
+    end
 
     // Shared FPU Wires
     logic        f0_want, f0_start, f0_ack, f0_is_op, f0_busy, f0_valid, f0_fpr_we, f0_fpscr_we, f0_cr_we;
@@ -268,9 +428,11 @@ module bebox_cpu_cluster #(
     // CPU 0 & CPU 1
     // -----------------------------------------------------------------------
     ppc603e_core #(
-        .CACHE_WAYS    (CACHE_WAYS),
-        .INTERNAL_FPU  (!SHARED_FPU),
-        .USE_SNOOP_PRE (1'b1)
+        .CACHE_WAYS      (CACHE_WAYS),
+        .INTERNAL_FPU    (!SHARED_FPU),
+        .USE_SNOOP_PRE   (1'b1),
+        .FAST_DCBZ       (1'b1),
+        .EXT_DECODE_ROMS (1'b1)
     ) u_cpu0 (
         .clk               (clk),
         .rst               (rst),
@@ -294,6 +456,7 @@ module bebox_cpu_cluster #(
         .bcast_tlbie_set   (c0_tlbie_set),
         .bus_req           (c0_req),
         .bus_we            (c0_we),
+        .bus_dcbz          (c0_dcbz),
         .bus_paddr         (c0_paddr),
         .bus_burst4        (c0_burst4),
         .bus_be            (c0_be),
@@ -301,6 +464,10 @@ module bebox_cpu_cluster #(
         .bus_ack           (c0_ack),
         .bus_rvalid        (c0_rvalid),
         .bus_rdata         (c0_rdata),
+        .ext_op31_uop_addr (c0_op31_uop_addr),
+        .ext_op31_uop_q    (c0_op31_uop_q),
+        .ext_rot_mask_addr (c0_rot_mask_addr),
+        .ext_rot_mask_q    (c0_rot_mask_q),
         .ext_fpu_want      (f0_want),
         .ext_fpu_start     (f0_start),
         .ext_fpu_ack       (f0_ack),
@@ -332,9 +499,11 @@ module bebox_cpu_cluster #(
     );
 
     ppc603e_core #(
-        .CACHE_WAYS    (CACHE_WAYS),
-        .INTERNAL_FPU  (!SHARED_FPU),
-        .USE_SNOOP_PRE (1'b1)
+        .CACHE_WAYS      (CACHE_WAYS),
+        .INTERNAL_FPU    (!SHARED_FPU),
+        .USE_SNOOP_PRE   (1'b1),
+        .FAST_DCBZ       (1'b1),
+        .EXT_DECODE_ROMS (1'b1)
     ) u_cpu1 (
         .clk               (clk),
         .rst               (rst),
@@ -358,6 +527,7 @@ module bebox_cpu_cluster #(
         .bcast_tlbie_set   (c1_tlbie_set),
         .bus_req           (c1_req),
         .bus_we            (c1_we),
+        .bus_dcbz          (c1_dcbz),
         .bus_paddr         (c1_paddr),
         .bus_burst4        (c1_burst4),
         .bus_be            (c1_be),
@@ -365,6 +535,10 @@ module bebox_cpu_cluster #(
         .bus_ack           (c1_ack),
         .bus_rvalid        (c1_rvalid),
         .bus_rdata         (c1_rdata),
+        .ext_op31_uop_addr (c1_op31_uop_addr),
+        .ext_op31_uop_q    (c1_op31_uop_q),
+        .ext_rot_mask_addr (c1_rot_mask_addr),
+        .ext_rot_mask_q    (c1_rot_mask_q),
         .ext_fpu_want      (f1_want),
         .ext_fpu_start     (f1_start),
         .ext_fpu_ack       (f1_ack),
@@ -448,7 +622,8 @@ module bebox_cpu_cluster #(
     // -----------------------------------------------------------------------
     // MPC105 ("Eagle") + Coherent L2 + BeBox Glue + Boot Nub/Flash
     // -----------------------------------------------------------------------
-    logic        ram_req, ram_we, ram_burst4, ram_ack, ram_rvalid;
+    logic        ram_req, ram_we, ram_dcbz, ram_burst4, ram_ack, ram_rvalid;
+    logic        l2_active;
     logic [27:0] ram_addr;
     logic  [7:0] ram_be;
     logic [63:0] ram_wdata, ram_rdata;
@@ -468,6 +643,7 @@ module bebox_cpu_cluster #(
         .cfg_mem_sel    (cfg_mem_sel),
         .c0_req         (c0_req),
         .c0_we          (c0_we),
+        .c0_dcbz        (c0_dcbz),
         .c0_paddr       (c0_paddr),
         .c0_burst4      (c0_burst4),
         .c0_be          (c0_be),
@@ -480,6 +656,7 @@ module bebox_cpu_cluster #(
         .c0_snoop_icbi  (c0_snoop_icbi),
         .c1_req         (c1_req),
         .c1_we          (c1_we),
+        .c1_dcbz        (c1_dcbz),
         .c1_paddr       (c1_paddr),
         .c1_burst4      (c1_burst4),
         .c1_be          (c1_be),
@@ -500,6 +677,7 @@ module bebox_cpu_cluster #(
         .dma_rdata_be   (dma_rdata_be),
         .ram_req        (ram_req),
         .ram_we         (ram_we),
+        .ram_dcbz       (ram_dcbz),
         .ram_addr       (ram_addr),
         .ram_burst4     (ram_burst4),
         .ram_be         (ram_be),
@@ -586,18 +764,20 @@ module bebox_cpu_cluster #(
     logic [63:0] fl_ext_wdata, fl_ext_rdata;
 
     coherent_l2_cache #(.LINES_LOG2(L2_LOG2)) u_l2 (
-        .clk          (clk),
-        .rst          (rst),
-        .req          (ram_req),
-        .we           (ram_we),
-        .addr         (ram_addr),
-        .burst4       (ram_burst4),
-        .be           (ram_be),
-        .wdata        (ram_wdata),
-        .ack          (ram_ack),
-        .rvalid       (ram_rvalid),
-        .rdata        (ram_rdata),
-        .mem_busy     (l2_mem_busy),
+        .clk             (clk),
+        .rst             (rst),
+        .req             (ram_req),
+        .we              (ram_we),
+        .dcbz            (ram_dcbz),
+        .addr            (ram_addr),
+        .burst4          (ram_burst4),
+        .be              (ram_be),
+        .wdata           (ram_wdata),
+        .ack             (ram_ack),
+        .rvalid          (ram_rvalid),
+        .rdata           (ram_rdata),
+        .active          (l2_active),
+        .mem_busy        (l2_mem_busy),
         .mem_rd       (l2_mem_rd),
         .mem_we       (l2_mem_we),
         .mem_burstcnt (l2_mem_burstcnt),
@@ -648,7 +828,7 @@ module bebox_cpu_cluster #(
     logic [7:0] l2_rd_rem;
     logic [1:0] fl_rd_rem;
 
-    wire l2_busy_flight = l2_mem_rd | l2_mem_we | (l2_rd_rem != 8'd0);
+    wire l2_busy_flight = l2_active | l2_mem_rd | l2_mem_we | (l2_rd_rem != 8'd0);
     wire fl_owns        = (darb != D_L2);
 
     assign pause_ack    = pause_req_sync && pause_req_c0_r && pause_req_c1_r &&

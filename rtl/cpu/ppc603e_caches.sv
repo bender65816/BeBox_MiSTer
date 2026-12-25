@@ -130,10 +130,9 @@ module ppc603e_icache #(
                         rpn_fast_ci, rpn_tlb0_ci, rpn_tlb1_ci};
 
     // 128 sets (addr[11:5]), 4 doublewords per 32B line (addr[4:3]), tag = paddr[31:12] (20 bits)
-    (* ramstyle = "M10K" *) logic [63:0] data_ram [WAYS][0:511];
+    (* ramstyle = "M10K" *) logic [63:0]     data_ram    [WAYS][0:511];
+    (* ramstyle = "M10K" *) logic [WAYS+1:0] ic_meta_ram [0:127]; // {repl_rr[1:0], valid[WAYS-1:0]}
 
-    (* ramstyle = "M10K" *) logic [WAYS-1:0] valid_ram   [0:127];
-    (* ramstyle = "M10K" *) logic      [1:0] repl_rr_ram [0:127];
     logic [WAYS-1:0] valid_q;
     logic [WAYS-1:0] fill_orig_valid;
     logic      [1:0] repl_rr_q;
@@ -149,10 +148,8 @@ module ppc603e_icache #(
     logic            ic_held_snp_r;
 
     initial begin
-        for (int s = 0; s < 128; s++) begin
-            valid_ram[s]   = '0;
-            repl_rr_ram[s] = 2'd0;
-        end
+        for (int s = 0; s < 128; s++)
+            ic_meta_ram[s] = '0;
     end
 
     typedef enum logic [3:0] {
@@ -213,7 +210,6 @@ module ppc603e_icache #(
     logic        way_data_we [WAYS];
     wire  [6:0]  wr_set   = req_paddr_r[11:5];
     wire  [8:0]  wr_didx  = {req_paddr_r[11:5], fill_beat};
-    wire         ic_rr_we = !rst && (state == IC_FILL) && fill_rv_r && (fill_beat == 2'd3);
     wire  [1:0]  ic_rr_wd = (WAYS == 2) ? {1'b0, ~fill_way[0]} : (fill_way + 2'd1);
 
     wire         ic_snp_eq_paddr   = (inv_paddr[11:5] == paddr[11:5]);
@@ -224,40 +220,38 @@ module ppc603e_icache #(
     wire         ic_snoop_hit_set = flash_inv || (inv_req && ic_snp_eq_req);
     wire         ic_fill_vwr_req  = (((state == IC_FILL) && fill_rv_r && (fill_beat == 2'd3)) || (state == IC_WAIT_VWR)) &&
                                     !fill_snooped && !ic_snoop_hit_set;
-    logic            ic_val_we;
-    logic      [6:0] ic_val_wa;
-    logic [WAYS-1:0] ic_val_wd;
+    logic            ic_meta_we;
+    logic      [6:0] ic_meta_wa;
+    logic [WAYS+1:0] ic_meta_wd;
+    logic [WAYS+1:0] ic_meta_q;
 
     always_comb begin
-        ic_val_we = 1'b0;
-        ic_val_wa = wr_set;
-        ic_val_wd = '0;
+        ic_meta_we = 1'b0;
+        ic_meta_wa = wr_set;
+        ic_meta_wd = '0;
         if (!rst) begin
             if (inv_req) begin
-                ic_val_we = 1'b1;
-                ic_val_wa = inv_paddr[11:5];
-                ic_val_wd = '0;
+                ic_meta_we = 1'b1;
+                ic_meta_wa = inv_paddr[11:5];
+                ic_meta_wd = '0;
             end else if (ic_clr_busy) begin
-                ic_val_we = 1'b1;
-                ic_val_wa = ic_clr_idx;
-                ic_val_wd = '0;
+                ic_meta_we = 1'b1;
+                ic_meta_wa = ic_clr_idx;
+                ic_meta_wd = '0;
             end else if (ic_fill_vwr_req) begin
-                ic_val_we = 1'b1;
-                ic_val_wa = wr_set;
-                ic_val_wd = fill_orig_valid | (WAYS'(1) << fill_way);
+                ic_meta_we = 1'b1;
+                ic_meta_wa = wr_set;
+                ic_meta_wd = {ic_rr_wd, (fill_orig_valid | (WAYS'(1) << fill_way))};
             end
         end
     end
 
     always_ff @(posedge clk) begin
-        if (ic_rr_we)
-            repl_rr_ram[wr_set] <= ic_rr_wd;
-        repl_rr_q <= repl_rr_ram[rd_set];
-
-        if (ic_val_we)
-            valid_ram[ic_val_wa] <= ic_val_wd;
-        valid_q <= valid_ram[rd_set];
+        if (ic_meta_we)
+            ic_meta_ram[ic_meta_wa] <= ic_meta_wd;
+        ic_meta_q <= ic_meta_ram[rd_set];
     end
+    assign {repl_rr_q, valid_q} = ic_meta_q;
 
     wire             in_idle       = (state == IC_IDLE);
     (* keep = 1 *) wire ic_done_st_w = (state == IC_DONE);
@@ -755,10 +749,12 @@ endmodule
 
 module ppc603e_dcache #(
     parameter int WAYS             = 4,
+    parameter int SB_LOG2          = 2,
     parameter bit PIPELINED_VIPT   = 1'b0,
     parameter bit PARALLEL_MMU     = 1'b0,
     parameter bit USE_M2_SNOOP_IN  = 1'b0,
-    parameter bit MERGED_REAL_BAT0 = 1'b0
+    parameter bit MERGED_REAL_BAT0 = 1'b0,
+    parameter bit FAST_DCBZ        = 1'b0
 )(
     input  logic        clk,
     input  logic        rst,
@@ -790,8 +786,9 @@ module ppc603e_dcache #(
     // 64-bit 60x Bus Read/Write Master
     output logic        bus_req,
     output logic        bus_we,
+    output logic        bus_dcbz,      // 1 = single-handshake 32B cache-block zero to coherent L2
     output logic [31:0] bus_paddr,
-    output logic        bus_burst4,    // 1 = 4x64b 32-byte burst (line fill or dcbz)
+    output logic        bus_burst4,    // 1 = 4x64b 32-byte burst (line fill)
     output logic  [7:0] bus_be,
     output logic [63:0] bus_wdata,
     input  logic        bus_ack,       // Write beat accepted
@@ -840,11 +837,15 @@ module ppc603e_dcache #(
     output logic        fast_vipt_done,// Fast 1-cycle VIPT completion (parallel with MMU fault check)
     output logic        inflight_done, // Non-IDLE completion (independent of req / paddr / MMU fault)
     output logic        ready,
-    output logic        sb_empty
+    output logic        sb_empty,
+    input  logic [31:5] ic_line_paddr, // I-cache miss line address for fine-grained SB hazard check
+    output logic        sb_hit_ic_line,// 1 = valid SB entry targets ic_line_paddr[31:5]
+    output logic        sb_bg_only     // 1 = bus_req is purely background SB drain while D$ is idle & !sb_full
 );
 
+    localparam int SB_DEPTH = 1 << SB_LOG2;
+
     wire _unused_ok = &{1'b0, paddr[2:0], snoop_inv_paddr[4:0], m1_paddr[2:0],
-                        (PARALLEL_MMU ? m1_paddr[31:12] : 20'd0),
                         m1_clear_m2, m1_use_real, m1_use_fast, m1_use_fast_w, m1_bat_m, m1_use_tlb, m1_tlb_hit1,
                         m1_tlb_hit1_lo, m1_tlb_hit1_hi, m1_tlb_hit1_w,
                         m1_rpn_fast, m1_rpn_fast_w, m1_rpn_real, m1_rpn_bat0, m1_rpn_bat1, m1_rpn_bat2, m1_rpn_bat3,
@@ -853,8 +854,8 @@ module ppc603e_dcache #(
                         m1_use_alt_gpr_wd, m1_alt_gpr_wd,
                         m2_fast_rd_cand, m2_fast_wr_cand, m2_set, m2_snoop_hit_in};
 
-    (* ramstyle = "M10K" *) logic [19:0] tag_ram  [WAYS][0:127];
-    (* ramstyle = "M10K" *) logic [63:0] data_ram [WAYS][0:511];
+    (* ramstyle = "M10K" *) logic     [19:0] tag_ram     [WAYS][0:127];
+    (* ramstyle = "M10K" *) logic [WAYS+1:0] dc_meta_ram [0:127]; // {repl_rr[1:0], valid[WAYS-1:0]}
 `ifdef VERILATOR
     initial begin
         for (int w = 0; w < WAYS; w++)
@@ -863,8 +864,6 @@ module ppc603e_dcache #(
     end
 `endif
 
-    (* ramstyle = "M10K" *) logic [WAYS-1:0] valid_ram   [0:127];
-    (* ramstyle = "M10K" *) logic      [1:0] repl_rr_ram [0:127];
     logic [WAYS-1:0] valid_q;
     logic [WAYS-1:0] fill_orig_valid;
     logic      [1:0] repl_rr_q;
@@ -887,52 +886,57 @@ module ppc603e_dcache #(
     logic [WAYS-1:0] m2_orig_valid_r;
 
     initial begin
-        for (int s = 0; s < 128; s++) begin
-            valid_ram[s]   = '0;
-            repl_rr_ram[s] = 2'd0;
-        end
+        for (int s = 0; s < 128; s++)
+            dc_meta_ram[s] = '0;
     end
 
     // lwarx / stwcx. reservation register (32-byte granule)
     logic        resv_valid;
     logic [31:5] resv_line;
 
-    // 4-entry coherent write-through Store Buffer:
-    // - 12-bit coherency/snoop metadata ({paddr_lo[11:3], wt_hit, wt_way}) in FFs
-    // - 92-bit bus payload ({paddr_hi[31:12], be[7:0], wdata[63:0]}) in 1-read-port show-ahead M10K + 1-entry RDW bypass
+    // Coherent write-through 64-bit coalescing Store Buffer (8 entries in core, SB_DEPTH parameterized):
+    // - 32-bit coherency/address metadata ({paddr_hi[31:12], paddr_lo[11:3], wt_hit, wt_way}) in FFs
+    // - 72-bit bus payload ({be[7:0], wdata[63:0]}) in dedicated 1D MLAB + 1-entry RDW bypass
     typedef struct packed {
-        logic [11:3] paddr_lo;
-        logic        wt_hit;
-        logic  [1:0] wt_way;
+        logic [31:12] paddr_hi;
+        logic  [11:3] paddr_lo;
+        logic         wt_hit;
+        logic   [1:0] wt_way;
     } sb_meta_t;
 
-    sb_meta_t   sb_q [4];
-    (* ramstyle = "M10K, no_rw_check" *) logic [91:0] sb_pay_ram [0:3];
-    logic [91:0] sb_pay_q;
-    logic        sb_byp_v;
-    logic [91:0] sb_byp_d;
-    logic [3:0] sb_valid;
-    logic [1:0] sb_head;
-    logic [1:0] sb_tail;
-    logic [2:0] sb_count;
-    logic       sb_bus_active;
-    logic       sb_push;
-    logic       sb_full_r;
-    logic       sb_empty_r;
+    sb_meta_t   sb_q [SB_DEPTH];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [71:0] sb_pay_ram [0:SB_DEPTH-1];
+    (* preserve, dont_merge *) logic [71:0] sb_pay_q;
+    logic                  sb_byp_v;
+    logic           [71:0] sb_byp_d;
+    logic   [SB_DEPTH-1:0] sb_valid;
+    logic    [SB_LOG2-1:0] sb_head;
+    logic    [SB_LOG2-1:0] sb_tail;
+    logic      [SB_LOG2:0] sb_count;
+    logic                  sb_bus_active;
+    logic                  sb_push;
+    logic                  sb_full_r;
+    logic                  sb_empty_r;
+    logic           [31:3] sb_last_paddr_r;
+    logic            [7:0] sb_last_be_r;
+    logic           [63:0] sb_last_wdata_r;
 
+`ifdef VERILATOR
     initial begin
-        for (int i = 0; i < 4; i++)
-            sb_pay_ram[i] = 92'd0;
+        for (int i = 0; i < SB_DEPTH; i++)
+            sb_pay_ram[i] = 72'd0;
     end
+`endif
 
     // 1-cycle registered write-through hit update into data_ram (decouples bus_ack from M10Ks)
-    logic        wt_wb_valid_r;
-    logic  [1:0] wt_wb_way_r;
-    logic  [8:0] wt_wb_didx_r;
-    logic  [7:0] wt_wb_be_r;
-    logic [63:0] wt_wb_wdata_r;
-    logic        wt_rdw_valid_r;
-    logic  [8:0] wt_rdw_didx_r;
+    logic         wt_wb_valid_r;
+    logic   [1:0] wt_wb_way_r;
+    logic [31:12] wt_wb_tag_r;
+    logic   [8:0] wt_wb_didx_r;
+    logic   [7:0] wt_wb_be_r;
+    logic  [63:0] wt_wb_wdata_r;
+    logic         wt_rdw_valid_r;
+    logic   [8:0] wt_rdw_didx_r;
 
     wire sb_full  = sb_full_r;
     assign sb_empty = sb_empty_r;
@@ -972,7 +976,17 @@ module ppc603e_dcache #(
     // VIPT M10K read address steering (depends only on registered state/didx and invariant EA/PA[11:3])
     wire       in_idle            = (state == DC_IDLE);
 
-    // Store Buffer 8-byte doubleword hazard: pre-registered 9-bit didx match in MEM1 when PIPELINED_VIPT == 1
+    // Store Buffer full [31:3] physical 8-byte doubleword hazard + I-cache line snoop check
+    assign sb_bg_only = sb_bus_active && in_idle && !sb_full;
+    always_comb begin
+        sb_hit_ic_line = in_idle ? ((lookup_req || req) && we && (paddr[31:5] == ic_line_paddr))
+                                 : (req_we_r && (req_paddr_r[31:5] == ic_line_paddr));
+        for (int i = 0; i < SB_DEPTH; i++) begin
+            if (sb_valid[i] && ({sb_q[i].paddr_hi, sb_q[i].paddr_lo[11:5]} == ic_line_paddr))
+                sb_hit_ic_line = 1'b1;
+        end
+    end
+
     logic eff_sb_hit_dw;
     logic unprimed_rd_sb_ok;
     generate
@@ -980,11 +994,11 @@ module ppc603e_dcache #(
             logic m1_sb_hit_any;
             logic m2_sb_hit_dw_r;
             always_comb begin
-                m1_sb_hit_any = (wt_wb_valid_r && (wt_wb_didx_r == m1_paddr[11:3])) ||
-                                (in_idle ? ((lookup_req || req) && we && (paddr[11:3] == m1_paddr[11:3]))
-                                         : (req_we_r && (req_paddr_r[11:3] == m1_paddr[11:3])));
-                for (int i = 0; i < 4; i++) begin
-                    if (sb_valid[i] && (sb_q[i].paddr_lo == m1_paddr[11:3]))
+                m1_sb_hit_any = (wt_wb_valid_r && ({wt_wb_tag_r, wt_wb_didx_r} == m1_paddr[31:3])) ||
+                                (in_idle ? ((lookup_req || req) && we && (paddr[31:3] == m1_paddr[31:3]))
+                                         : (req_we_r && (req_paddr_r[31:3] == m1_paddr[31:3])));
+                for (int i = 0; i < SB_DEPTH; i++) begin
+                    if (sb_valid[i] && ({sb_q[i].paddr_hi, sb_q[i].paddr_lo} == m1_paddr[31:3]))
                         m1_sb_hit_any = 1'b1;
                 end
             end
@@ -1000,16 +1014,11 @@ module ppc603e_dcache #(
             assign eff_sb_hit_dw     = m2_sb_hit_dw_r;
             assign unprimed_rd_sb_ok = !m2_sb_hit_dw_r && sb_empty_r;
         end else begin : g_comb_sb_hit
-            logic [31:12] sb_tag_q [4];
             logic sb_hit_dw_cur;
-            always_ff @(posedge clk) begin
-                if (sb_push)
-                    sb_tag_q[sb_tail] <= in_idle ? paddr[31:12] : req_paddr_r[31:12];
-            end
             always_comb begin
-                sb_hit_dw_cur = wt_wb_valid_r && (wt_wb_didx_r == paddr[11:3]);
-                for (int i = 0; i < 4; i++) begin
-                    if (sb_valid[i] && ({sb_tag_q[i], sb_q[i].paddr_lo} == paddr[31:3]))
+                sb_hit_dw_cur = wt_wb_valid_r && ({wt_wb_tag_r, wt_wb_didx_r} == paddr[31:3]);
+                for (int i = 0; i < SB_DEPTH; i++) begin
+                    if (sb_valid[i] && ({sb_q[i].paddr_hi, sb_q[i].paddr_lo} == paddr[31:3]))
                         sb_hit_dw_cur = 1'b1;
                 end
             end
@@ -1042,7 +1051,6 @@ module ppc603e_dcache #(
                                             : req_paddr_r[11:3];
     wire [6:0] rd_set             = rd_use_idx_ea ? idx_ea[11:5] : rd_alt_didx[8:2];
 
-    wire       dc_rr_we = !rst && (state == DC_FILL) && fill_rv_r && (fill_beat == 2'd3);
     wire [1:0] dc_rr_wd = (WAYS == 2) ? {1'b0, ~fill_way[0]} : (fill_way + 2'd1);
 
     wire       dc_snoop_hit_set = flash_inv || (snoop_inv_valid && dc_snp_eq_req);
@@ -1057,48 +1065,46 @@ module ppc603e_dcache #(
 
     wire       dc_fill_vwr_req  = (((state == DC_FILL) && fill_rv_r && (fill_beat == 2'd3)) || (state == DC_WAIT_VWR)) &&
                                   !fill_snooped && !dc_snoop_hit_set;
-    logic            dc_val_we;
-    logic      [6:0] dc_val_wa;
-    logic [WAYS-1:0] dc_val_wd;
+    logic            dc_meta_we;
+    logic      [6:0] dc_meta_wa;
+    logic [WAYS+1:0] dc_meta_wd;
+    logic [WAYS+1:0] dc_meta_q;
 
     always_comb begin
-        dc_val_we = 1'b0;
-        dc_val_wa = req_paddr_r[11:5];
-        dc_val_wd = '0;
+        dc_meta_we = 1'b0;
+        dc_meta_wa = req_paddr_r[11:5];
+        dc_meta_wd = '0;
         if (!rst) begin
             if (snoop_inv_valid) begin
-                dc_val_we = 1'b1;
-                dc_val_wa = snoop_inv_paddr[11:5];
-                dc_val_wd = '0;
+                dc_meta_we = 1'b1;
+                dc_meta_wa = snoop_inv_paddr[11:5];
+                dc_meta_wd = '0;
             end else if (dc_clr_busy) begin
-                dc_val_we = 1'b1;
-                dc_val_wa = dc_clr_idx;
-                dc_val_wd = '0;
+                dc_meta_we = 1'b1;
+                dc_meta_wa = dc_clr_idx;
+                dc_meta_wd = '0;
             end else if (dc_idle_inv_fire) begin
-                dc_val_we = 1'b1;
-                dc_val_wa = paddr[11:5];
-                dc_val_wd = '0;
+                dc_meta_we = 1'b1;
+                dc_meta_wa = paddr[11:5];
+                dc_meta_wd = '0;
             end else if (dc_wait_inv_fire) begin
-                dc_val_we = 1'b1;
-                dc_val_wa = req_paddr_r[11:5];
-                dc_val_wd = '0;
+                dc_meta_we = 1'b1;
+                dc_meta_wa = req_paddr_r[11:5];
+                dc_meta_wd = '0;
             end else if (dc_fill_vwr_req) begin
-                dc_val_we = 1'b1;
-                dc_val_wa = req_paddr_r[11:5];
-                dc_val_wd = fill_orig_valid | (WAYS'(1) << fill_way);
+                dc_meta_we = 1'b1;
+                dc_meta_wa = req_paddr_r[11:5];
+                dc_meta_wd = {dc_rr_wd, (fill_orig_valid | (WAYS'(1) << fill_way))};
             end
         end
     end
 
     always_ff @(posedge clk) begin
-        if (dc_rr_we)
-            repl_rr_ram[req_paddr_r[11:5]] <= dc_rr_wd;
-        repl_rr_q <= repl_rr_ram[rd_set];
-
-        if (dc_val_we)
-            valid_ram[dc_val_wa] <= dc_val_wd;
-        valid_q <= valid_ram[rd_set];
+        if (dc_meta_we)
+            dc_meta_ram[dc_meta_wa] <= dc_meta_wd;
+        dc_meta_q <= dc_meta_ram[rd_set];
     end
+    assign {repl_rr_q, valid_q} = dc_meta_q;
 
     // Shared 4-way tag comparator for DC_LOOKUP (and DC_IDLE when PIPELINED_VIPT == 0)
     wire [19:0] cmp_tag       = (!PIPELINED_VIPT && in_idle) ? paddr[31:12] : req_paddr_r[31:12];
@@ -1445,26 +1451,38 @@ module ppc603e_dcache #(
     assign sb_push = vipt_store_push || lookup_store_push;
     wire   sb_pop  = sb_bus_active && bus_ack;
 
-    wire [1:0]  sb_next_head    = sb_head + 2'd1;
-    wire [1:0]  next_sb_head_w  = rst ? 2'd0 : (sb_pop ? sb_next_head : sb_head);
-    wire        next_sb_act_w   = rst ? 1'b0 :
-                                  (sb_pop ? (sb_count > 3'd1) :
-                                  ((!sb_bus_active && (sb_count != 3'd0)) ? 1'b1 : sb_bus_active));
-    wire [1:0]  next_sb_raddr   = next_sb_act_w ? (next_sb_head_w + 2'd1) : next_sb_head_w;
-    wire [91:0] sb_push_pay     = in_idle ? {paddr[31:12], be, wdata}
-                                          : {req_paddr_r[31:12], req_be_r, req_wdata_r};
-    wire [91:0] sb_pay_eff      = sb_byp_v ? sb_byp_d : sb_pay_q;
-    wire [19:0] sb_pay_paddr_hi = sb_pay_eff[91:72];
-    wire  [7:0] sb_pay_be       = sb_pay_eff[71:64];
-    wire [63:0] sb_pay_wdata    = sb_pay_eff[63:0];
+    wire           [31:3] sb_store_paddr  = in_idle ? paddr[31:3] : req_paddr_r[31:3];
+    wire            [7:0] sb_store_be     = in_idle ? be          : req_be_r;
+    wire           [63:0] sb_store_wdata  = in_idle ? wdata       : req_wdata_r;
+    wire    [SB_LOG2-1:0] sb_tail_m1      = sb_tail - SB_LOG2'(1);
+    wire                  sb_slot_uniss   = sb_pop ? (sb_count >= (SB_LOG2+1)'(3))
+                                                   : (sb_count >= (SB_LOG2+1)'(2));
+    wire                  sb_do_coalesce  = sb_push && sb_slot_uniss && (sb_store_paddr == sb_last_paddr_r);
+    wire                  sb_alloc        = sb_push && !sb_do_coalesce;
+    wire    [SB_LOG2-1:0] sb_wr_idx       = sb_do_coalesce ? sb_tail_m1 : sb_tail;
+    wire            [7:0] sb_merged_be    = sb_last_be_r | sb_store_be;
+    logic          [63:0] sb_merged_wdata;
+    always_comb begin
+        for (int b = 0; b < 8; b++)
+            sb_merged_wdata[b*8 +: 8] = sb_store_be[b] ? sb_store_wdata[b*8 +: 8] : sb_last_wdata_r[b*8 +: 8];
+    end
+    wire           [71:0] sb_wr_pay       = sb_do_coalesce ? {sb_merged_be, sb_merged_wdata}
+                                                           : {sb_store_be,  sb_store_wdata};
+
+    wire    [SB_LOG2-1:0] sb_next_head    = sb_head + SB_LOG2'(1);
+    wire    [SB_LOG2-1:0] next_sb_head_w  = rst ? '0 : (sb_pop ? sb_next_head : sb_head);
+    wire                  next_sb_act_w   = rst ? 1'b0 :
+                                            (sb_pop ? (sb_count > (SB_LOG2+1)'(1)) :
+                                            ((!sb_bus_active && (sb_count != '0)) ? 1'b1 : sb_bus_active));
+    wire    [SB_LOG2-1:0] next_sb_raddr   = next_sb_act_w ? (next_sb_head_w + SB_LOG2'(1)) : next_sb_head_w;
+    wire           [71:0] sb_pay_eff      = sb_byp_v ? sb_byp_d : sb_pay_q;
+    wire            [7:0] sb_pay_be       = sb_pay_eff[71:64];
+    wire           [63:0] sb_pay_wdata    = sb_pay_eff[63:0];
 
     always_ff @(posedge clk) begin
         if (!rst && sb_push)
-            sb_pay_ram[sb_tail] <= sb_push_pay;
+            sb_pay_ram[sb_wr_idx] <= sb_wr_pay;
         sb_pay_q <= sb_pay_ram[next_sb_raddr];
-
-        if (sb_push)
-            sb_byp_d <= sb_push_pay;
     end
 
     sb_meta_t sb_head_e, sb_next_e;
@@ -1481,7 +1499,8 @@ module ppc603e_dcache #(
     wire wt_wb_fire        = wt_wb_valid_r && (state != DC_FILL) && !wt_wb_snoop_now;
 
     logic        way_tag_we  [WAYS];
-    logic  [7:0] way_data_be [WAYS];
+    logic        way_data_we [WAYS];
+    logic  [7:0] way_data_be;
     logic [63:0] way_data_wd;
     logic  [8:0] way_data_wa;
     logic  [6:0] way_tag_wa;
@@ -1490,16 +1509,17 @@ module ppc603e_dcache #(
     always_comb begin
         way_data_wd = (state == DC_FILL) ? fill_rd_r : wt_wb_wdata_r;
         way_data_wa = (state == DC_FILL) ? {req_paddr_r[11:5], fill_beat} : wt_wb_didx_r;
+        way_data_be = (state == DC_FILL) ? 8'hFF : wt_wb_be_r;
         way_tag_wa  = req_paddr_r[11:5];
         way_tag_wd  = req_paddr_r[31:12];
         for (int w = 0; w < WAYS; w++) begin
             way_tag_we[w]  = 1'b0;
-            way_data_be[w] = 8'h00;
+            way_data_we[w] = 1'b0;
             if (state == DC_FILL && fill_rv_r && (int'(fill_way) == w)) begin
-                way_data_be[w] = 8'hFF;
+                way_data_we[w] = 1'b1;
                 if (fill_beat == 2'd3) way_tag_we[w] = 1'b1;
             end else if (wt_wb_fire && (int'(wt_wb_way_r) == w)) begin
-                way_data_be[w] = wt_wb_be_r;
+                way_data_we[w] = 1'b1;
             end
         end
     end
@@ -1508,20 +1528,91 @@ module ppc603e_dcache #(
     wire sb_rdw_paddr = wt_wb_fire && (wt_wb_didx_r == paddr[11:3]);
     wire sb_rdw_req   = wt_wb_fire && (wt_wb_didx_r == req_paddr_r[11:3]);
 
+    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w0 [0:511];
+    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w1 [0:511];
+    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w2 [0:511];
+    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w3 [0:511];
+    (* keep = 1 *) wire [8:0] rd_didx_w0 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
+    (* keep = 1 *) wire [8:0] rd_didx_w1 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
+    (* keep = 1 *) wire [8:0] rd_didx_w2 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
+    (* keep = 1 *) wire [8:0] rd_didx_w3 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
+    logic [63:0] dc_data_q0, dc_data_q1, dc_data_q2, dc_data_q3;
+    wire         dc_dwe2 = (WAYS > 2) ? way_data_we[WAYS > 2 ? 2 : 0] : 1'b0;
+    wire         dc_dwe3 = (WAYS > 3) ? way_data_we[WAYS > 3 ? 3 : 0] : 1'b0;
+    wire         _unused_dc_q23 = &{1'b0, (WAYS <= 2 ? dc_data_q2 : 64'd0), (WAYS <= 3 ? dc_data_q3 : 64'd0)};
+
+    always_ff @(posedge clk) begin
+        if (way_data_we[0]) begin
+            if (way_data_be[0]) dc_data_w0[way_data_wa][0] <= way_data_wd[7:0];
+            if (way_data_be[1]) dc_data_w0[way_data_wa][1] <= way_data_wd[15:8];
+            if (way_data_be[2]) dc_data_w0[way_data_wa][2] <= way_data_wd[23:16];
+            if (way_data_be[3]) dc_data_w0[way_data_wa][3] <= way_data_wd[31:24];
+            if (way_data_be[4]) dc_data_w0[way_data_wa][4] <= way_data_wd[39:32];
+            if (way_data_be[5]) dc_data_w0[way_data_wa][5] <= way_data_wd[47:40];
+            if (way_data_be[6]) dc_data_w0[way_data_wa][6] <= way_data_wd[55:48];
+            if (way_data_be[7]) dc_data_w0[way_data_wa][7] <= way_data_wd[63:56];
+        end
+        dc_data_q0 <= dc_data_w0[rd_didx_w0];
+    end
+
+    always_ff @(posedge clk) begin
+        if (way_data_we[1]) begin
+            if (way_data_be[0]) dc_data_w1[way_data_wa][0] <= way_data_wd[7:0];
+            if (way_data_be[1]) dc_data_w1[way_data_wa][1] <= way_data_wd[15:8];
+            if (way_data_be[2]) dc_data_w1[way_data_wa][2] <= way_data_wd[23:16];
+            if (way_data_be[3]) dc_data_w1[way_data_wa][3] <= way_data_wd[31:24];
+            if (way_data_be[4]) dc_data_w1[way_data_wa][4] <= way_data_wd[39:32];
+            if (way_data_be[5]) dc_data_w1[way_data_wa][5] <= way_data_wd[47:40];
+            if (way_data_be[6]) dc_data_w1[way_data_wa][6] <= way_data_wd[55:48];
+            if (way_data_be[7]) dc_data_w1[way_data_wa][7] <= way_data_wd[63:56];
+        end
+        dc_data_q1 <= dc_data_w1[rd_didx_w1];
+    end
+
+    always_ff @(posedge clk) begin
+        if (dc_dwe2) begin
+            if (way_data_be[0]) dc_data_w2[way_data_wa][0] <= way_data_wd[7:0];
+            if (way_data_be[1]) dc_data_w2[way_data_wa][1] <= way_data_wd[15:8];
+            if (way_data_be[2]) dc_data_w2[way_data_wa][2] <= way_data_wd[23:16];
+            if (way_data_be[3]) dc_data_w2[way_data_wa][3] <= way_data_wd[31:24];
+            if (way_data_be[4]) dc_data_w2[way_data_wa][4] <= way_data_wd[39:32];
+            if (way_data_be[5]) dc_data_w2[way_data_wa][5] <= way_data_wd[47:40];
+            if (way_data_be[6]) dc_data_w2[way_data_wa][6] <= way_data_wd[55:48];
+            if (way_data_be[7]) dc_data_w2[way_data_wa][7] <= way_data_wd[63:56];
+        end
+        dc_data_q2 <= dc_data_w2[rd_didx_w2];
+    end
+
+    always_ff @(posedge clk) begin
+        if (dc_dwe3) begin
+            if (way_data_be[0]) dc_data_w3[way_data_wa][0] <= way_data_wd[7:0];
+            if (way_data_be[1]) dc_data_w3[way_data_wa][1] <= way_data_wd[15:8];
+            if (way_data_be[2]) dc_data_w3[way_data_wa][2] <= way_data_wd[23:16];
+            if (way_data_be[3]) dc_data_w3[way_data_wa][3] <= way_data_wd[31:24];
+            if (way_data_be[4]) dc_data_w3[way_data_wa][4] <= way_data_wd[39:32];
+            if (way_data_be[5]) dc_data_w3[way_data_wa][5] <= way_data_wd[47:40];
+            if (way_data_be[6]) dc_data_w3[way_data_wa][6] <= way_data_wd[55:48];
+            if (way_data_be[7]) dc_data_w3[way_data_wa][7] <= way_data_wd[63:56];
+        end
+        dc_data_q3 <= dc_data_w3[rd_didx_w3];
+    end
+
+    assign data_rd[0] = dc_data_q0;
+    assign data_rd[1] = dc_data_q1;
+
     genvar gw;
     generate
+        if (WAYS > 2) begin : g_dc_rd2
+            assign data_rd[2] = dc_data_q2;
+        end
+        if (WAYS > 3) begin : g_dc_rd3
+            assign data_rd[3] = dc_data_q3;
+        end
         for (gw = 0; gw < WAYS; gw++) begin : g_dc_ways
-            (* keep = 1 *) wire [8:0] rd_didx_w = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
             always_ff @(posedge clk) begin
                 if (way_tag_we[gw])
                     tag_ram[gw][way_tag_wa] <= way_tag_wd;
                 tag_rd[gw] <= tag_ram[gw][rd_set];
-
-                for (int b = 0; b < 8; b++) begin
-                    if (way_data_be[gw][b])
-                        data_ram[gw][way_data_wa][b*8 +: 8] <= way_data_wd[b*8 +: 8];
-                end
-                data_rd[gw] <= data_ram[gw][rd_didx_w];
             end
         end
     endgenerate
@@ -1538,12 +1629,12 @@ module ppc603e_dcache #(
                           !(snoop_inv_valid && (snoop_inv_paddr[31:5] == resv_line));
     wire rdata_lat_fill = (state == DC_FILL) && fill_rv_r && (fill_beat == req_paddr_r[4:3]);
     wire rdata_lat_ci   = (state == DC_CI_RD) && bus_rvalid;
-    wire bus_load_zero  = (in_idle && !sb_bus_active && (sb_count == 3'd0)) ||
+    wire bus_load_zero  = (in_idle && !sb_bus_active && (sb_count == '0)) ||
                           (dc_wait_inv_fire && (req_dcbi_r || req_dcbz_r));
     wire bus_load_req   = ((state == DC_MISS_REQ) && req_we_r) ||
                           (!PIPELINED_VIPT && (state == DC_LOOKUP) && req_we_r &&
                            (req_stwcx_r ? stwcx_resv_ok : (!lookup_store_push && sb_empty)));
-    wire        sb_idle_load          = !sb_bus_active && (sb_count != 3'd0);
+    wire        sb_idle_load          = !sb_bus_active && (sb_count != '0);
     wire        pre_bus_wdata_idle_en = sb_idle_load || bus_load_zero || bus_load_req;
     wire [63:0] pre_bus_wdata_idle    = sb_idle_load ? sb_pay_wdata : (bus_load_zero ? 64'd0 : req_wdata_r);
     wire        _unused_sb_next_wt    = &{1'b0, sb_next_e.wt_hit, sb_next_e.wt_way};
@@ -1566,11 +1657,11 @@ module ppc603e_dcache #(
         end
     endgenerate
 
-    logic [3:0] sb_base_wth;
-    logic [3:0] sb_lkp_we_slot;
-    wire  [3:0] next_sb_wth_w;
+    logic [SB_DEPTH-1:0] sb_base_wth;
+    logic [SB_DEPTH-1:0] sb_lkp_we_slot;
+    wire  [SB_DEPTH-1:0] next_sb_wth_w;
     always_comb begin
-        for (int i = 0; i < 4; i++) begin
+        for (int i = 0; i < SB_DEPTH; i++) begin
             logic wth_c;
             wth_c = sb_q[i].wt_hit;
             if (snoop_inv_valid && sb_valid[i] && (sb_q[i].paddr_lo[11:5] == snoop_inv_paddr[11:5]))
@@ -1579,15 +1670,15 @@ module ppc603e_dcache #(
                 wth_c = 1'b0;
             if ((state == DC_FILL) && sb_valid[i] && (sb_q[i].paddr_lo[11:5] == req_paddr_r[11:5]) && (sb_q[i].wt_way == fill_way))
                 wth_c = 1'b0;
-            if (vipt_store_push && (sb_tail == 2'(i)))
+            if (vipt_store_push && !sb_do_coalesce && (sb_tail == SB_LOG2'(i)))
                 wth_c = idle_vipt_hit;
             sb_base_wth[i]    = !rst && wth_c;
-            sb_lkp_we_slot[i] = !rst && lookup_store_push && (sb_tail == 2'(i));
+            sb_lkp_we_slot[i] = !rst && lookup_store_push && !sb_do_coalesce && (sb_tail == SB_LOG2'(i));
         end
     end
     genvar gsbi;
     generate
-        for (gsbi = 0; gsbi < 4; gsbi++) begin : g_sb_wth_mux
+        for (gsbi = 0; gsbi < SB_DEPTH; gsbi++) begin : g_sb_wth_mux
             (* keep = 1 *) wire wth_b = sb_lkp_we_slot[gsbi] ? (sb_lkp_h01 | sb_lkp_h23) : sb_base_wth[gsbi];
             assign next_sb_wth_w[gsbi] = wth_b;
         end
@@ -1641,27 +1732,35 @@ module ppc603e_dcache #(
             vipt_didx_r <= (in_idle && !req && dc_need_lookup_rd) ? paddr[11:3] : idx_ea[11:3];
 
         rdata_latch <= next_rdata_latch_w;
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < SB_DEPTH; i++)
             sb_q[i].wt_hit <= next_sb_wth_w[i];
 
-        if (!wt_wb_valid_r || (state != DC_FILL)) begin
-            wt_wb_way_r   <= (state == DC_WT_BUS) ? wt_way_r          : sb_head_e.wt_way;
-            wt_wb_didx_r  <= (state == DC_WT_BUS) ? req_paddr_r[11:3] : sb_head_e.paddr_lo;
-            wt_wb_be_r    <= (state == DC_WT_BUS) ? req_be_r          : bus_be;
-            wt_wb_wdata_r <= (state == DC_WT_BUS) ? req_wdata_r       : bus_wdata;
+        if (sb_push) begin
+            sb_byp_d        <= sb_wr_pay;
+            sb_last_paddr_r <= sb_store_paddr;
+            sb_last_be_r    <= sb_wr_pay[71:64];
+            sb_last_wdata_r <= sb_wr_pay[63:0];
         end
 
-        if (sb_pop && (sb_count > 3'd1))
+        if (!wt_wb_valid_r || (state != DC_FILL)) begin
+            wt_wb_way_r   <= (state == DC_WT_BUS) ? wt_way_r           : sb_head_e.wt_way;
+            wt_wb_tag_r   <= (state == DC_WT_BUS) ? req_paddr_r[31:12] : sb_head_e.paddr_hi;
+            wt_wb_didx_r  <= (state == DC_WT_BUS) ? req_paddr_r[11:3]  : sb_head_e.paddr_lo;
+            wt_wb_be_r    <= (state == DC_WT_BUS) ? req_be_r           : bus_be;
+            wt_wb_wdata_r <= (state == DC_WT_BUS) ? req_wdata_r        : bus_wdata;
+        end
+
+        if (sb_pop && (sb_count > (SB_LOG2+1)'(1)))
             bus_wdata <= sb_pay_wdata;
         else if (!sb_pop && pre_bus_wdata_idle_en)
             bus_wdata <= pre_bus_wdata_idle;
 
         if (sb_pop) begin
-            bus_paddr  <= {sb_pay_paddr_hi, sb_next_e.paddr_lo, 3'b000};
+            bus_paddr  <= {sb_next_e.paddr_hi, sb_next_e.paddr_lo, 3'b000};
             bus_burst4 <= 1'b0;
             bus_be     <= sb_pay_be;
         end else if (sb_idle_load) begin
-            bus_paddr  <= {sb_pay_paddr_hi, sb_head_e.paddr_lo, 3'b000};
+            bus_paddr  <= {sb_head_e.paddr_hi, sb_head_e.paddr_lo, 3'b000};
             bus_burst4 <= 1'b0;
             bus_be     <= sb_pay_be;
         end else begin
@@ -1729,7 +1828,7 @@ module ppc603e_dcache #(
                     end
                 end
                 DC_DCBZ_BUS: begin
-                    if (bus_ack && (fill_beat != 2'd3))
+                    if (bus_ack && !bus_dcbz && (fill_beat != 2'd3))
                         bus_paddr <= {req_paddr_r[31:5], fill_beat + 2'd1, 3'b000};
                 end
                 default: ;
@@ -1743,6 +1842,7 @@ module ppc603e_dcache #(
             state           <= DC_IDLE;
             bus_req         <= 1'b0;
             bus_we          <= 1'b0;
+            bus_dcbz        <= 1'b0;
             req_we_r        <= 1'b0;
             req_ci_r        <= 1'b0;
             req_lwarx_r     <= 1'b0;
@@ -1767,10 +1867,10 @@ module ppc603e_dcache #(
             dc_held_snp_r   <= 1'b0;
             m2_primed_ok_r  <= 1'b0;
             m2_orig_valid_r <= '0;
-            sb_valid        <= 4'b0000;
-            sb_head         <= 2'd0;
-            sb_tail         <= 2'd0;
-            sb_count        <= 3'd0;
+            sb_valid        <= '0;
+            sb_head         <= '0;
+            sb_tail         <= '0;
+            sb_count        <= '0;
             sb_bus_active   <= 1'b0;
             sb_byp_v        <= 1'b0;
             sb_full_r       <= 1'b0;
@@ -1778,9 +1878,9 @@ module ppc603e_dcache #(
             wt_wb_valid_r   <= 1'b0;
             wt_rdw_valid_r  <= 1'b0;
         end else begin
-            logic [2:0] next_sb_count;
-            logic       next_sb_bus_active;
-            logic       next_wt_wb_valid;
+            logic [SB_LOG2:0] next_sb_count;
+            logic             next_sb_bus_active;
+            logic             next_wt_wb_valid;
 
             dc_prev_snp_v_r <= !flash_inv && snoop_inv_valid;
             if (flash_inv || dc_prime_we)
@@ -1845,44 +1945,47 @@ module ppc603e_dcache #(
                 next_wt_wb_valid = 1'b1;
             wt_wb_valid_r <= next_wt_wb_valid;
 
-            // Store Buffer FIFO enqueue / dequeue & background 60x bus drain engine
+            // Store Buffer FIFO enqueue / coalesce / dequeue & background 60x bus drain engine
             next_sb_bus_active = sb_bus_active;
             if (sb_pop) begin
                 sb_valid[sb_head] <= 1'b0;
                 sb_head           <= sb_next_head;
-                if (sb_count > 3'd1) begin
+                if (sb_count > (SB_LOG2+1)'(1)) begin
                     next_sb_bus_active = 1'b1;
                     bus_req           <= 1'b1;
                     bus_we            <= 1'b1;
+                    bus_dcbz          <= 1'b0;
                 end else begin
                     next_sb_bus_active = 1'b0;
                     bus_req           <= 1'b0;
                     bus_we            <= 1'b0;
+                    bus_dcbz          <= 1'b0;
                 end
-            end else if (!sb_bus_active && (sb_count != 3'd0)) begin
+            end else if (!sb_bus_active && (sb_count != '0)) begin
                 next_sb_bus_active = 1'b1;
                 bus_req           <= 1'b1;
                 bus_we            <= 1'b1;
+                bus_dcbz          <= 1'b0;
             end
             sb_bus_active <= next_sb_bus_active;
-            sb_byp_v      <= sb_push && (sb_tail == next_sb_raddr);
+            sb_byp_v      <= sb_push && (sb_wr_idx == next_sb_raddr);
 
-            if (sb_push) begin
-                sb_q[sb_tail].paddr_lo <= in_idle ? paddr[11:3]   : req_paddr_r[11:3];
+            if (sb_alloc) begin
+                sb_q[sb_tail].paddr_hi <= sb_store_paddr[31:12];
+                sb_q[sb_tail].paddr_lo <= sb_store_paddr[11:3];
                 sb_q[sb_tail].wt_way   <= in_idle ? idle_vipt_way : hit_way_idx;
                 sb_valid[sb_tail]      <= 1'b1;
-                sb_tail                <= sb_tail + 2'd1;
+                sb_tail                <= sb_tail + SB_LOG2'(1);
             end
 
-            unique case ({sb_push, sb_pop})
-                2'b10:   next_sb_count = sb_count + 3'd1;
-                2'b01:   next_sb_count = sb_count - 3'd1;
+            unique case ({sb_alloc, sb_pop})
+                2'b10:   next_sb_count = sb_count + (SB_LOG2+1)'(1);
+                2'b01:   next_sb_count = sb_count - (SB_LOG2+1)'(1);
                 default: next_sb_count = sb_count;
             endcase
             sb_count   <= next_sb_count;
-            sb_full_r  <= (sb_push && !sb_pop) ? (sb_count == 3'd3) :
-                          ((!sb_push && sb_pop) ? 1'b0 : (sb_count == 3'd4));
-            sb_empty_r <= !sb_push && (sb_pop ? (sb_count == 3'd1) : (sb_count == 3'd0)) &&
+            sb_full_r  <= (next_sb_count == (SB_LOG2+1)'(SB_DEPTH));
+            sb_empty_r <= !sb_push && (next_sb_count == '0) &&
                           !next_sb_bus_active && !next_wt_wb_valid;
 
             if ((state != DC_FILL) && (state != DC_DCBZ_BUS))
@@ -1922,9 +2025,10 @@ module ppc603e_dcache #(
                                 end
                             end else if (dcbz_op) begin
                                 if (!snoop_inv_valid && sb_empty) begin
-                                    bus_req <= 1'b1;
-                                    bus_we  <= 1'b1;
-                                    state   <= DC_DCBZ_BUS;
+                                    bus_req  <= 1'b1;
+                                    bus_we   <= 1'b1;
+                                    bus_dcbz <= FAST_DCBZ && (paddr[31:30] == 2'b00);
+                                    state    <= DC_DCBZ_BUS;
                                 end else begin
                                     state <= DC_WAIT_SB;
                                 end
@@ -1938,7 +2042,7 @@ module ppc603e_dcache #(
                                 end
                             end else if (we && (!cache_en || ci || is_stwcx)) begin
                                 if (sb_empty)
-                                    state <= DC_LOOKUP;
+                                    state <= (PIPELINED_VIPT && !is_stwcx) ? DC_MISS_REQ : DC_LOOKUP;
                                 else
                                     state <= DC_WAIT_SB;
                             end else if (we) begin
@@ -1998,13 +2102,16 @@ module ppc603e_dcache #(
                                 bus_we  <= 1'b1;
                                 state   <= DC_WT_BUS;
                             end else if (req_dcbz_r) begin
-                                bus_req <= 1'b1;
-                                bus_we  <= 1'b1;
-                                state   <= DC_DCBZ_BUS;
+                                bus_req  <= 1'b1;
+                                bus_we   <= 1'b1;
+                                bus_dcbz <= FAST_DCBZ && (req_paddr_r[31:30] == 2'b00);
+                                state    <= DC_DCBZ_BUS;
                             end else if (!req_we_r && (!cache_en || req_ci_r || req_lwarx_r)) begin
                                 bus_req <= 1'b1;
                                 bus_we  <= 1'b0;
                                 state   <= DC_CI_RD;
+                            end else if (PIPELINED_VIPT && req_we_r && !req_stwcx_r && (!cache_en || req_ci_r)) begin
+                                state   <= DC_MISS_REQ;
                             end else begin
                                 state <= DC_LOOKUP;
                             end
@@ -2158,10 +2265,11 @@ module ppc603e_dcache #(
 
                 DC_DCBZ_BUS: begin
                     if (bus_ack) begin
-                        if (fill_beat == 2'd3) begin
-                            bus_req <= 1'b0;
-                            bus_we  <= 1'b0;
-                            state   <= DC_DONE;
+                        if (bus_dcbz || (fill_beat == 2'd3)) begin
+                            bus_req  <= 1'b0;
+                            bus_we   <= 1'b0;
+                            bus_dcbz <= 1'b0;
+                            state    <= DC_DONE;
                         end else begin
                             fill_beat <= fill_beat + 2'd1;
                         end
