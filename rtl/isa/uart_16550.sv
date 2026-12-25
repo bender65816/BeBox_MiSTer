@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 //============================================================================
-//  uart_16550.sv -- 16550A Compatible UART with Show-Ahead M10K TX/RX FIFOs
+//  uart_16550.sv -- 16550A Compatible UART with Show-Ahead MLAB TX/RX FIFOs
 //
 //  Implements full bidirectional PC16550D / TL16C554 serial engine:
 //    - 24-bit fractional DDS baud reference + 16x oversampling RX deserializer
 //    - 5/6/7/8-bit data, even/odd/stick parity, framing & break detection
-//    - Reset-free M10K 16-byte show-ahead TX/RX FIFOs with FCR triggers
+//    - Reset-free MLAB 16-byte show-ahead TX/RX FIFOs with FCR triggers
 //    - Character Timeout (CTI, IIR=0xC) & Receiver Line Status (IIR=0x6) IRQs
 //    - 2-FF synchronized RTS/CTS/DTR/DSR/DCD handshake & FIFO RTS backpressure
 //    - Optional high-speed 230400/460800 host baud multiplier (DLL=1)
@@ -56,7 +56,7 @@ module uart_16550 #(
 );
 
     // -----------------------------------------------------------------------
-    // 1. Registers & Reset-Free Show-Ahead M10K 16-Byte FIFOs
+    // 1. Registers & Reset-Free Show-Ahead MLAB 16-Byte FIFOs
     // -----------------------------------------------------------------------
     logic [7:0] dll, dlm;
     logic [3:0] ier;
@@ -65,30 +65,47 @@ module uart_16550 #(
     logic [4:0] mcr;
 
     // rx_fifo packs {bi, fe, pe, data[7:0]} per entry; same-addr RDW masked by rx_byp_valid
-    (* ramstyle = "M10K, no_rw_check" *) logic [10:0] rx_fifo [0:15];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [10:0] rx_fifo [0:15];
     logic        rx_ram_we;
     logic  [3:0] rx_ram_waddr, rx_ram_raddr;
-    logic [10:0] rx_ram_wdata, rx_ram_q;
+    logic [10:0] rx_ram_wdata;
+    (* preserve, dont_merge *) logic [10:0] rx_ram_q;
     logic        rx_byp_valid;
     logic [10:0] rx_byp_data;
 
     always_ff @(posedge clk) begin
         if (rx_ram_we) rx_fifo[rx_ram_waddr] <= rx_ram_wdata;
+    end
+
+    always_ff @(posedge clk) begin
         rx_ram_q <= rx_fifo[rx_ram_raddr];
     end
 
     // Same-addr RDW masked by tx_byp_valid
-    (* ramstyle = "M10K, no_rw_check" *) logic [7:0] tx_fifo [0:15];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] tx_fifo [0:15];
     logic       tx_ram_we;
     logic [3:0] tx_ram_waddr, tx_ram_raddr;
-    logic [7:0] tx_ram_wdata, tx_ram_q;
+    logic [7:0] tx_ram_wdata;
+    (* preserve, dont_merge *) logic [7:0] tx_ram_q;
     logic       tx_byp_valid;
     logic [7:0] tx_byp_data;
 
     always_ff @(posedge clk) begin
         if (tx_ram_we) tx_fifo[tx_ram_waddr] <= tx_ram_wdata;
+    end
+
+    always_ff @(posedge clk) begin
         tx_ram_q <= tx_fifo[tx_ram_raddr];
     end
+
+`ifdef VERILATOR
+    initial begin
+        for (int i = 0; i < 16; i++) begin
+            rx_fifo[i] = 11'd0;
+            tx_fifo[i] = 8'd0;
+        end
+    end
+`endif
 
     logic [3:0] rx_wr_ptr, rx_rd_ptr;
     logic [4:0] rx_count;

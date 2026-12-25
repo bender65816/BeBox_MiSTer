@@ -73,34 +73,26 @@ module i82378zb_sio #(
     logic       cfg_rd_rdy;
     logic [5:0] cfg_rst_idx;
 
-    (* ramstyle = "M10K" *) logic [7:0] pci_cfg_b0 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] pci_cfg_b1 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] pci_cfg_b2 [0:63];
-    (* ramstyle = "M10K" *) logic [7:0] pci_cfg_b3 [0:63];
-    logic [7:0] pci_cfg_q0, pci_cfg_q1, pci_cfg_q2, pci_cfg_q3;
+    (* ramstyle = "M10K" *) logic [3:0][7:0] cfg_ram [0:63];
+    logic [3:0][7:0] cfg_ram_q;
 
     initial begin
-        for (int i = 0; i < 64; i++) begin
-            pci_cfg_b0[i] = 8'h00;
-            pci_cfg_b1[i] = 8'h00;
-            pci_cfg_b2[i] = 8'h00;
-            pci_cfg_b3[i] = 8'h00;
-        end
+        for (int i = 0; i < 64; i++)
+            cfg_ram[i] = 32'h0000_0000;
     end
 
-    wire       pci_ext_hit = (cfg_reg[7:2] >= 6'd16) && (cfg_reg[7:2] <= 6'd35);
-    wire       pci_ext_wr  = cfg_req && cfg_we && pci_ext_hit;
-    wire [5:0] pci_ram_wa  = rst ? ((cfg_rst_idx < 6'd16) ? 6'd16 : cfg_rst_idx) : cfg_reg[7:2];
+    wire            pci_ext_hit = (cfg_reg[7:2] >= 6'd16) && (cfg_reg[7:2] <= 6'd35);
+    wire            pci_ext_wr  = cfg_req && cfg_we && pci_ext_hit;
+    wire      [5:0] pci_ram_wa  = rst ? ((cfg_rst_idx < 6'd16) ? 6'd16 : cfg_rst_idx) : cfg_reg[7:2];
+    wire      [3:0] pci_ram_be  = rst ? 4'b1111 : (pci_ext_wr ? cfg_be : 4'b0000);
+    wire [3:0][7:0] pci_ram_wd  = rst ? 32'h0000_0000 : cfg_wdata;
 
     always_ff @(posedge clk) begin
-        if (rst || (pci_ext_wr && cfg_be[0])) pci_cfg_b0[pci_ram_wa] <= rst ? 8'h00 : cfg_wdata[7:0];
-        if (rst || (pci_ext_wr && cfg_be[1])) pci_cfg_b1[pci_ram_wa] <= rst ? 8'h00 : cfg_wdata[15:8];
-        if (rst || (pci_ext_wr && cfg_be[2])) pci_cfg_b2[pci_ram_wa] <= rst ? 8'h00 : cfg_wdata[23:16];
-        if (rst || (pci_ext_wr && cfg_be[3])) pci_cfg_b3[pci_ram_wa] <= rst ? 8'h00 : cfg_wdata[31:24];
-        pci_cfg_q0 <= pci_cfg_b0[cfg_reg[7:2]];
-        pci_cfg_q1 <= pci_cfg_b1[cfg_reg[7:2]];
-        pci_cfg_q2 <= pci_cfg_b2[cfg_reg[7:2]];
-        pci_cfg_q3 <= pci_cfg_b3[cfg_reg[7:2]];
+        if (pci_ram_be[0]) cfg_ram[pci_ram_wa][0] <= pci_ram_wd[0];
+        if (pci_ram_be[1]) cfg_ram[pci_ram_wa][1] <= pci_ram_wd[1];
+        if (pci_ram_be[2]) cfg_ram[pci_ram_wa][2] <= pci_ram_wd[2];
+        if (pci_ram_be[3]) cfg_ram[pci_ram_wa][3] <= pci_ram_wd[3];
+        cfg_ram_q <= cfg_ram[cfg_reg[7:2]];
     end
 
     assign cfg_ack = cfg_req && (cfg_we || !pci_ext_hit || cfg_rd_rdy);
@@ -111,20 +103,22 @@ module i82378zb_sio #(
             6'd1: cfg_rdata = {16'h0200, 13'd0, pci_cmd_lo};
             6'd2: cfg_rdata = 32'h0601_0003;
             6'd3: cfg_rdata = {16'h0000, pci_lat_timer, 8'h00};
-            default: cfg_rdata = pci_ext_hit ? {pci_cfg_q3, pci_cfg_q2, pci_cfg_q1, pci_cfg_q0} : 32'd0;
+            default: cfg_rdata = pci_ext_hit ? cfg_ram_q : 32'd0;
         endcase
     end
 
     // -----------------------------------------------------------------------
-    // 2. 8254 Programmable Interval Timer (1.193182 MHz, 0-ppm fractional NCO + M10K reload)
+    // 2. 8254 Programmable Interval Timer (1.193182 MHz, 0-ppm fractional NCO + MLAB reload)
     // -----------------------------------------------------------------------
     localparam bit          PIT_FAST = (CLK_HZ <= 1_193_182);
     localparam logic [25:0] PIT_HZ   = 26'd1_193_182;
     localparam logic [25:0] PIT_THR  = PIT_FAST ? 26'd1 : (26'(CLK_HZ) - PIT_HZ);
     logic [25:0] pit_nco;
-    (* ramstyle = "M10K" *) logic [15:0] pit_rld_ram [0:3];
-    logic [15:0] pit_rld_q, pit_rld_byp_d;
+    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] pit_rld_ram [0:3];
+    (* preserve, dont_merge *) logic [15:0] pit_rld_q;
+    logic [15:0] pit_rld_byp_d;
     logic        pit_rld_byp_v;
+    logic  [3:0] pit_rld_v;
     logic [15:0] pit_count  [3];
     logic [15:0] pit_latch_0, pit_latch_1, pit_latch_2;
     logic        pit_latched[3];
@@ -189,20 +183,25 @@ module i82378zb_sio #(
     // -----------------------------------------------------------------------
     // 4. 7-Channel 32-bit Scatter-Gather / High-Page 8237A DMA Controller
     // -----------------------------------------------------------------------
-    // Base addr/cnt live in 4 reset-free byte-lane M10Ks (only read at DMA TC auto-init!)
-    (* ramstyle = "M10K" *) logic [7:0] base_addr_lo_ram [0:7];
-    (* ramstyle = "M10K" *) logic [7:0] base_addr_hi_ram [0:7];
-    (* ramstyle = "M10K" *) logic [7:0] base_cnt_lo_ram  [0:7];
-    (* ramstyle = "M10K" *) logic [7:0] base_cnt_hi_ram  [0:7];
-    logic [7:0] base_addr_lo_q, base_addr_hi_q, base_cnt_lo_q, base_cnt_hi_q;
+    // Base addr/cnt live in 4 reset-free byte-lane MLABs (only read at DMA TC auto-init)
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] base_addr_lo_ram [0:7];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] base_addr_hi_ram [0:7];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] base_cnt_lo_ram  [0:7];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] base_cnt_hi_ram  [0:7];
+    (* preserve, dont_merge *) logic [7:0] base_addr_lo_q, base_addr_hi_q, base_cnt_lo_q, base_cnt_hi_q;
+    logic [3:0] base_byp_v;
+    logic [7:0] base_byp_d;
 
-    // Current addr/cnt & page regs live in synchronous reset-free M10Ks
-    (* ramstyle = "M10K" *) logic [15:0] dma_cur_addr_ram [0:7];
-    (* ramstyle = "M10K" *) logic [15:0] dma_cur_cnt_ram  [0:7];
-    (* ramstyle = "M10K" *) logic  [7:0] page_low_ram     [0:15];
-    (* ramstyle = "M10K" *) logic  [7:0] dma_hi_page_ram  [0:7];
-    logic [15:0] dma_cur_addr_q, dma_cur_cnt_q;
-    logic  [7:0] page_low_q, dma_hi_page_q;
+    // Current addr/cnt & page regs live in reset-free MLABs with 1-cycle registered read + RDW bypass
+    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dma_cur_addr_ram [0:7];
+    (* ramstyle = "MLAB, no_rw_check" *) logic [15:0] dma_cur_cnt_ram  [0:7];
+    (* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] page_low_ram     [0:15];
+    (* ramstyle = "MLAB, no_rw_check" *) logic  [7:0] dma_hi_page_ram  [0:7];
+    (* preserve, dont_merge *) logic [15:0] dma_cur_addr_q, dma_cur_cnt_q;
+    (* preserve, dont_merge *) logic  [7:0] page_low_q, dma_hi_page_q;
+    logic        cur_addr_byp_v, cur_cnt_byp_v, pglo_byp_v, pghi_byp_v;
+    logic [15:0] cur_addr_byp_d, cur_cnt_byp_d;
+    logic  [7:0] pglo_byp_d, pghi_byp_d;
     logic [15:0] page_low_v;
     logic  [7:0] dma_hi_page_v;
     logic  [1:0] ch67_addr_lsb, ch67_cnt_nz;
@@ -312,23 +311,25 @@ module i82378zb_sio #(
         else                     dma_win_ch = 3'd7;
     end
 
-    // Single shared synchronous M10K read port (prefetched on pci_fabric IO_STEP prep cycle or DMA_IDLE)
+    // Single shared synchronous MLAB read port (prefetched on pci_fabric IO_STEP prep cycle or DMA_IDLE)
     wire        io_sio_mem    = io_hit_dma0 || io_hit_dma1 || io_hit_pglo || io_hit_pghi;
     wire  [2:0] dma_sel_ch    = (dma_st == DMA_IDLE) ? dma_win_ch : dma_act_ch;
     wire  [2:0] dma_rd_ch     = io_sio_mem ? io_dma_ch        : dma_sel_ch;
-    wire [15:0] rd_cur_addr   = dma_cur_addr_q;
-    wire [15:0] rd_cur_cnt    = dma_cur_cnt_q;
+    wire [15:0] rd_cur_addr   = cur_addr_byp_v ? cur_addr_byp_d : dma_cur_addr_q;
+    wire [15:0] rd_cur_cnt    = cur_cnt_byp_v  ? cur_cnt_byp_d  : dma_cur_cnt_q;
     wire  [5:0] win_mode      = dma_mode[dma_win_ch];
     wire  [1:0] win_ext_w     = dma_ext_width[dma_win_ch];
     wire        prep_is_16b   = ch_xfer_is_16b(act_ext_w, rd_cur_addr, rd_cur_cnt);
 
     wire  [3:0] act_page_off  = ch_to_page_off(dma_act_ch);
     wire  [3:0] pglo_raddr    = io_sio_mem ? io_port[3:0]     : ch_to_page_off(dma_sel_ch);
-    wire  [7:0] pglo_rdata    = page_low_v[io_port[3:0]]      ? page_low_q    : 8'h00;
-    wire  [7:0] pglo_dma_val  = page_low_v[act_page_off]      ? page_low_q    : 8'h00;
+    wire  [7:0] page_low_eff  = pglo_byp_v ? pglo_byp_d       : page_low_q;
+    wire  [7:0] pglo_rdata    = page_low_v[io_port[3:0]]      ? page_low_eff  : 8'h00;
+    wire  [7:0] pglo_dma_val  = page_low_v[act_page_off]      ? page_low_eff  : 8'h00;
     wire  [2:0] pghi_raddr    = io_sio_mem ? io_pghi_dec[2:0] : dma_sel_ch;
-    wire  [7:0] pghi_rdata    = dma_hi_page_v[io_pghi_dec[2:0]] ? dma_hi_page_q : 8'h80;
-    wire  [7:0] pghi_dma_val  = dma_hi_page_v[dma_act_ch]     ? dma_hi_page_q : 8'h80;
+    wire  [7:0] dma_hi_pg_eff = pghi_byp_v ? pghi_byp_d       : dma_hi_page_q;
+    wire  [7:0] pghi_rdata    = dma_hi_page_v[io_pghi_dec[2:0]] ? dma_hi_pg_eff : 8'h80;
+    wire  [7:0] pghi_dma_val  = dma_hi_page_v[dma_act_ch]     ? dma_hi_pg_eff : 8'h80;
 
     wire [15:0] io_dma_word   = io_dma_cnt ? rd_cur_cnt : rd_cur_addr;
     wire  [7:0] io_dma_byte   = io_dma_ff  ? io_dma_word[15:8] : io_dma_word[7:0];
@@ -349,19 +350,34 @@ module i82378zb_sio #(
     wire        act_step_is_2 = (act_ext_w == 2'b11) && act_is_16b;
     wire [15:0] act_step_u    = act_step_is_2 ? 16'd2 : 16'd1;
     wire        act_tc_hit    = (act_cur_cnt[15:1] == 15'd0) && (!act_cur_cnt[0] || act_step_is_2);
-    wire [15:0] base_addr_q   = {base_addr_hi_q, base_addr_lo_q};
-    wire [15:0] base_cnt_q    = {base_cnt_hi_q,  base_cnt_lo_q};
+    wire [15:0] base_addr_q   = {base_byp_v[1] ? base_byp_d : base_addr_hi_q,
+                                 base_byp_v[0] ? base_byp_d : base_addr_lo_q};
+    wire [15:0] base_cnt_q    = {base_byp_v[3] ? base_byp_d : base_cnt_hi_q,
+                                 base_byp_v[2] ? base_byp_d : base_cnt_lo_q};
     wire [15:0] next_cur_cnt  = act_tc_hit ? base_cnt_q  : (act_cur_cnt - act_step_u);
     wire [15:0] next_cur_addr = act_tc_hit ? base_addr_q :
                                 (act_mode[3] ? (act_cur_addr - act_step_u) : (act_cur_addr + act_step_u));
 
-    // Base address/count M10K access (read address prefetched during DMA_IDLE / held in DMA_MEM_*)
-    wire [2:0] base_raddr = (dma_st == DMA_IDLE) ? dma_win_ch : dma_act_ch;
+    // Base address/count MLAB access (dedicated write-only MLAB blocks + preserved output FFs)
+    wire [2:0] base_raddr   = (dma_st == DMA_IDLE) ? dma_win_ch : dma_act_ch;
+    wire       base_alo_we  = io_dma_cur_w && !io_dma_cnt && !io_dma_ff;
+    wire       base_ahi_we  = io_dma_cur_w && !io_dma_cnt &&  io_dma_ff;
+    wire       base_clo_we  = io_dma_cur_w &&  io_dma_cnt && !io_dma_ff;
+    wire       base_chi_we  = io_dma_cur_w &&  io_dma_cnt &&  io_dma_ff;
+
     always_ff @(posedge clk) begin
-        if (io_dma_cur_w && !io_dma_cnt && !io_dma_ff) base_addr_lo_ram[io_dma_ch] <= io_wdata;
-        if (io_dma_cur_w && !io_dma_cnt &&  io_dma_ff) base_addr_hi_ram[io_dma_ch] <= io_wdata;
-        if (io_dma_cur_w &&  io_dma_cnt && !io_dma_ff) base_cnt_lo_ram[io_dma_ch]  <= io_wdata;
-        if (io_dma_cur_w &&  io_dma_cnt &&  io_dma_ff) base_cnt_hi_ram[io_dma_ch]  <= io_wdata;
+        if (base_alo_we) base_addr_lo_ram[io_dma_ch] <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
+        if (base_ahi_we) base_addr_hi_ram[io_dma_ch] <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
+        if (base_clo_we) base_cnt_lo_ram[io_dma_ch]  <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
+        if (base_chi_we) base_cnt_hi_ram[io_dma_ch]  <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
         base_addr_lo_q <= base_addr_lo_ram[base_raddr];
         base_addr_hi_q <= base_addr_hi_ram[base_raddr];
         base_cnt_lo_q  <= base_cnt_lo_ram[base_raddr];
@@ -446,7 +462,8 @@ module i82378zb_sio #(
                                                                   {io_wdata, pit_wr_low_cur};
     wire  [1:0] pit_rld_raddr = pit_step_en ? ((pit_step_c == 2'd2) ? 2'd0 : (pit_step_c + 2'd1)) : 2'd0;
 
-    // Reset-free DMA & PIT RAMs and Datapath Payload Registers (no SCLR)
+    // Reset-free DMA & PIT MLABs and Datapath Payload Registers (no SCLR)
+`ifdef VERILATOR
     initial begin
         for (int c = 0; c < 4; c++)
             pit_rld_ram[c] = (c == 1) ? 16'd18 : 16'h0000;
@@ -462,23 +479,42 @@ module i82378zb_sio #(
             dma_hi_page_ram[ch]  = 8'h80;
         end
     end
+`endif
+
+    wire pglo_we = io_wr_en && io_hit_pglo;
+    wire pghi_we = io_wr_en && io_hit_pghi && io_pghi_dec[3];
 
     always_ff @(posedge clk) begin
-        if (cur_addr_we)                         dma_cur_addr_ram[cur_wr_ch]        <= cur_addr_wd;
-        if (cur_cnt_we)                          dma_cur_cnt_ram[cur_wr_ch]         <= cur_cnt_wd;
-        if (io_wr_en && io_hit_pglo)             page_low_ram[io_port[3:0]]         <= io_wdata;
-        if (io_wr_en && io_hit_pghi && io_pghi_dec[3]) dma_hi_page_ram[io_pghi_dec[2:0]] <= io_wdata;
+        if (cur_addr_we) dma_cur_addr_ram[cur_wr_ch] <= cur_addr_wd;
+    end
+    always_ff @(posedge clk) begin
+        if (cur_cnt_we) dma_cur_cnt_ram[cur_wr_ch] <= cur_cnt_wd;
+    end
+    always_ff @(posedge clk) begin
+        if (pglo_we) page_low_ram[io_port[3:0]] <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
+        if (pghi_we) dma_hi_page_ram[io_pghi_dec[2:0]] <= io_wdata;
+    end
+    always_ff @(posedge clk) begin
+        if (pit_rld_we) pit_rld_ram[pit_io_c] <= pit_rld_wdata;
+    end
+
+    always_ff @(posedge clk) begin
         dma_cur_addr_q <= dma_cur_addr_ram[dma_rd_ch];
         dma_cur_cnt_q  <= dma_cur_cnt_ram[dma_rd_ch];
         page_low_q     <= page_low_ram[pglo_raddr];
         dma_hi_page_q  <= dma_hi_page_ram[pghi_raddr];
+        pit_rld_q      <= pit_rld_ram[pit_rld_raddr];
+    end
 
-        // 8254 PIT Reload M10K + Latch / Low-Byte Write Staging
-        if (pit_rld_we) begin
-            pit_rld_ram[pit_io_c] <= pit_rld_wdata;
-            pit_rld_byp_d         <= pit_rld_wdata;
-        end
-        pit_rld_q <= pit_rld_ram[pit_rld_raddr];
+    always_ff @(posedge clk) begin
+        if (io_dma_cur_w) base_byp_d     <= io_wdata;
+        if (cur_addr_we)  cur_addr_byp_d <= cur_addr_wd;
+        if (cur_cnt_we)   cur_cnt_byp_d  <= cur_cnt_wd;
+        if (pglo_we)      pglo_byp_d     <= io_wdata;
+        if (pghi_we)      pghi_byp_d     <= io_wdata;
+        if (pit_rld_we)   pit_rld_byp_d  <= pit_rld_wdata;
 
         if (io_wr_en && io_hit_pit) begin
             if (io_port[1:0] == 2'd3) begin
@@ -532,7 +568,8 @@ module i82378zb_sio #(
 
     // Shared 1-channel PIT tick arithmetic (steps ch 0 -> 1 -> 2 over 3 clk_sys cycles per 1.193 MHz tick)
     wire [15:0] pit_cur_cnt_v = (pit_step_c == 2'd0) ? pit_count[0]  : (pit_step_c == 2'd1) ? pit_count[1]  : pit_count[2];
-    wire [15:0] pit_cur_rld_v = pit_rld_byp_v ? pit_rld_byp_d : pit_rld_q;
+    wire [15:0] pit_cur_rld_v = pit_rld_byp_v ? pit_rld_byp_d :
+                                (pit_rld_v[pit_step_c] ? pit_rld_q : ((pit_step_c == 2'd1) ? 16'd18 : 16'h0000));
     wire  [2:0] pit_cur_mod_v = (pit_step_c == 2'd0) ? pit_mode[0]   : (pit_step_c == 2'd1) ? pit_mode[1]   : pit_mode[2];
     wire        pit_cnt_le1   = (pit_cur_cnt_v <= 16'd1);
     wire [15:0] pit_cnt_next  = pit_cnt_le1 ? ((pit_cur_rld_v == 16'd0) ? ((pit_step_c == 2'd1) ? 16'd18 : 16'hFFFF) : pit_cur_rld_v)
@@ -551,6 +588,12 @@ module i82378zb_sio #(
 
             pit_nco       <= 26'd0;
             pit_rld_byp_v <= 1'b0;
+            pit_rld_v     <= 4'd0;
+            base_byp_v    <= 4'd0;
+            cur_addr_byp_v <= 1'b0;
+            cur_cnt_byp_v  <= 1'b0;
+            pglo_byp_v    <= 1'b0;
+            pghi_byp_v    <= 1'b0;
             pit_step_en   <= 1'b0;
             pit_step_c    <= 2'd0;
             for (int c = 0; c < 3; c++) begin
@@ -607,8 +650,14 @@ module i82378zb_sio #(
                 end
             end
 
-            // Ch 6/7 16-bit shadow flags & PIT reload bypass strobe
-            pit_rld_byp_v <= pit_rld_we && (pit_io_c == pit_rld_raddr);
+            // Ch 6/7 16-bit shadow flags & MLAB 1-cycle RDW bypass strobes
+            pit_rld_byp_v  <= pit_rld_we && (pit_io_c == pit_rld_raddr);
+            if (pit_rld_we) pit_rld_v[pit_io_c] <= 1'b1;
+            base_byp_v     <= {base_chi_we, base_clo_we, base_ahi_we, base_alo_we} & {4{io_dma_ch == base_raddr}};
+            cur_addr_byp_v <= cur_addr_we && (cur_wr_ch == dma_rd_ch);
+            cur_cnt_byp_v  <= cur_cnt_we  && (cur_wr_ch == dma_rd_ch);
+            pglo_byp_v     <= pglo_we     && (io_port[3:0] == pglo_raddr);
+            pghi_byp_v     <= pghi_we     && (io_pghi_dec[2:0] == pghi_raddr);
             if (cur_addr_we && (cur_wr_ch[2:1] == 2'b11))
                 ch67_addr_lsb[cur_wr_ch[0]] <= cur_addr_wd[0];
             if (cur_cnt_we && (cur_wr_ch[2:1] == 2'b11))
