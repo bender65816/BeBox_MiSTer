@@ -9,7 +9,7 @@
 //    1. bebox_tb_irq_cdc      : clk_sys -> clk_cpu timebase toggle, IRQ & reset sync
 //    2. bebox_cpu_to_pci_cdc  : clk_cpu -> clk_sys 64-bit LFB write-combining
 //                               coalescer, 8-entry posted PCI-Mem write FIFO,
-//                               32-byte LFB burst read cache & non-posted CDC
+//                               16-byte LFB burst read cache & non-posted CDC
 //    3. bebox_dma_to_cpu_cdc  : clk_sys -> clk_cpu PCI/ISA DMA toggle bridge
 //    4. bebox_cluster_ddr_cdc : clk_cpu <-> clk_ddr dual-clock command/return FIFOs
 //
@@ -105,7 +105,7 @@ endmodule
 
 // ---------------------------------------------------------------------------
 // 2. CPU-to-PCI/ISA Bridge with 64-Bit LFB Write-Combining Coalescer,
-//    8-Entry Posted PCI-Memory Write FIFO, 32-Byte LFB Burst Read Cache,
+//    8-Entry Posted PCI-Memory Write FIFO, 16-Byte LFB Burst Read Cache,
 //    and Strictly Ordered Non-Posted Toggle Handshake
 //    clk_cpu (master) -> clk_sys (PCI/ISA slave)
 // ---------------------------------------------------------------------------
@@ -228,21 +228,6 @@ module bebox_cpu_to_pci_cdc #(
         return r;
     endfunction
 
-    function automatic logic [63:0] sel_dw4(
-        input logic  [1:0] idx,
-        input logic [63:0] d0,
-        input logic [63:0] d1,
-        input logic [63:0] d2,
-        input logic [63:0] d3
-    );
-        unique case (idx)
-            2'd0: return d0;
-            2'd1: return d1;
-            2'd2: return d2;
-            2'd3: return d3;
-        endcase
-    endfunction
-
     // -----------------------------------------------------------------------
     // 8 x 104b Posted PCI-Memory Write FIFO (reset-free dual-clock M10K)
     // -----------------------------------------------------------------------
@@ -269,10 +254,10 @@ module bebox_cpu_to_pci_cdc #(
     logic [63:0] wc_wdata;
     logic  [3:0] wc_idle_cnt;
 
-    // 32-byte (4 x 64-bit) Prefetching LFB Read Line Cache (clk_cpu, scalar FFs -> 0 M10Ks)
+    // 16-byte (2 x 64-bit) Prefetching LFB Read Line Cache (clk_cpu, scalar FFs -> 0 M10Ks)
     logic        lfb_rc_valid;
-    logic [31:5] lfb_rc_tag;
-    logic [63:0] lfb_rc_data0, lfb_rc_data1, lfb_rc_data2, lfb_rc_data3;
+    logic [31:4] lfb_rc_tag;
+    logic [63:0] lfb_rc_data0, lfb_rc_data1;
     logic        np_lfb_fill_hold;
     logic        np_fill_inv_r;
 
@@ -290,7 +275,7 @@ module bebox_cpu_to_pci_cdc #(
     logic        np_req_tog_sync;
 
     logic        np_ack_tog;
-    logic [63:0] np_line_hold0, np_line_hold1, np_line_hold2, np_line_hold3;
+    logic [63:0] np_line_hold0, np_line_hold1;
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic        np_ack_tog_meta;
@@ -317,7 +302,7 @@ module bebox_cpu_to_pci_cdc #(
     wire np_is_lfb_rd = np_mem_req && !cpu_pci_mem_we && pw_req_lfb;
     wire lfb_rc_hit   = (np_st == NP_IDLE) && !cpu_pci_cfg_req && !cpu_pci_io_req &&
                         !cpu_pci_iack_req && np_is_lfb_rd && !cpu_sync_drain_req &&
-                        lfb_rc_valid && (cpu_pci_mem_addr[31:5] == lfb_rc_tag);
+                        lfb_rc_valid && (cpu_pci_mem_addr[31:4] == lfb_rc_tag);
 
     // 1-cycle posted write acceptance gated directly on live + registered drain barriers
     wire pw_can_gate = pw_req_raw && !pw_ack_r && (np_st == NP_IDLE) && !any_np_req &&
@@ -366,17 +351,16 @@ module bebox_cpu_to_pci_cdc #(
                              cpu_sync_drain_req || cpu_sync_drain_r;
     wire lfb_rc_inv_mem_wr = cpu_pci_mem_req && cpu_pci_mem_we &&
                              (!POSTED_MEM_WR || !pw_req_lfb ||
-                              (lfb_rc_valid && (cpu_pci_mem_addr[12:5] == lfb_rc_tag[12:5]) &&
+                              (lfb_rc_valid && (cpu_pci_mem_addr[12:4] == lfb_rc_tag[12:4]) &&
                                (cpu_pci_mem_addr[31:13] != lfb_rc_tag[31:13])));
     wire lfb_rc_inv_now    = lfb_rc_inv_io_cfg || lfb_rc_inv_mem_wr;
     wire lfb_rc_snoop_we   = pw_accept && pw_req_lfb && lfb_rc_valid &&
-                             (cpu_pci_mem_addr[31:5] == lfb_rc_tag);
+                             (cpu_pci_mem_addr[31:4] == lfb_rc_tag);
     wire lfb_rc_fill_done  = (np_st == NP_WAIT) && (np_ack_tog_sync == np_req_tog) &&
                              np_lfb_fill_hold && !np_fill_inv_r && !lfb_rc_inv_now;
 
-    // Shared 4:1 LFB line doubleword mux (used for both cache-hit readout and store byte-merge)
-    wire [63:0] lfb_rc_sel_dw       = sel_dw4(cpu_pci_mem_addr[4:3],
-                                              lfb_rc_data0, lfb_rc_data1, lfb_rc_data2, lfb_rc_data3);
+    // Shared 2:1 LFB line doubleword mux (used for both cache-hit readout and store byte-merge)
+    wire [63:0] lfb_rc_sel_dw       = cpu_pci_mem_addr[3] ? lfb_rc_data1 : lfb_rc_data0;
     wire [63:0] lfb_rc_snoop_merged = merge_be64(lfb_rc_sel_dw, cpu_pci_mem_wdata, cpu_pci_mem_be);
 
     // Reset-free M10K write port, WC payload FFs, and LFB read cache line FFs
@@ -394,16 +378,12 @@ module bebox_cpu_to_pci_cdc #(
         end
 
         if (lfb_rc_fill_done) begin
-            lfb_rc_tag   <= np_addr_hold[31:5];
+            lfb_rc_tag   <= np_addr_hold[31:4];
             lfb_rc_data0 <= np_line_hold0;
             lfb_rc_data1 <= np_line_hold1;
-            lfb_rc_data2 <= np_line_hold2;
-            lfb_rc_data3 <= np_line_hold3;
         end else if (lfb_rc_snoop_we) begin
-            if (cpu_pci_mem_addr[4:3] == 2'd0) lfb_rc_data0 <= lfb_rc_snoop_merged;
-            if (cpu_pci_mem_addr[4:3] == 2'd1) lfb_rc_data1 <= lfb_rc_snoop_merged;
-            if (cpu_pci_mem_addr[4:3] == 2'd2) lfb_rc_data2 <= lfb_rc_snoop_merged;
-            if (cpu_pci_mem_addr[4:3] == 2'd3) lfb_rc_data3 <= lfb_rc_snoop_merged;
+            if (!cpu_pci_mem_addr[3]) lfb_rc_data0 <= lfb_rc_snoop_merged;
+            else                      lfb_rc_data1 <= lfb_rc_snoop_merged;
         end
     end
 
@@ -506,9 +486,8 @@ module bebox_cpu_to_pci_cdc #(
                     if (lfb_rc_inv_now)
                         np_fill_inv_r <= 1'b1;
                     if (np_ack_tog_sync == np_req_tog) begin
-                        cpu_rdata_r <= np_lfb_fill_hold
-                                     ? sel_dw4(np_addr_hold[4:3],
-                                               np_line_hold0, np_line_hold1, np_line_hold2, np_line_hold3)
+                        cpu_rdata_r <= (np_lfb_fill_hold && np_addr_hold[3])
+                                     ? np_line_hold1
                                      : np_line_hold0;
                         np_st       <= NP_DONE;
                     end
@@ -549,7 +528,7 @@ module bebox_cpu_to_pci_cdc #(
     logic  [7:0] sys_be_r;
     logic [63:0] sys_wdata_r;
     logic        sys_lfb_fill_r;
-    logic  [1:0] sys_lfb_beat_r;
+    logic        sys_lfb_beat_r;
 
     wire       pw_empty_sys    = (pw_rptr_gray == pw_wptr_gray_sync);
     wire [3:0] pw_rptr_bin_p1  = pw_rptr_bin + 4'd1;
@@ -570,15 +549,13 @@ module bebox_cpu_to_pci_cdc #(
         endcase
     end
 
-    wire [1:0] sys_hold_idx = sys_lfb_fill_r ? sys_lfb_beat_r : 2'd0;
+    wire sys_hold_idx = sys_lfb_fill_r && sys_lfb_beat_r;
 
     always_ff @(posedge clk_sys) begin
         pw_m10k_q <= pw_mem[pw_rd_idx];
         if ((sys_st == SYS_NP_WAIT) && sys_np_done) begin
-            if (sys_hold_idx == 2'd0) np_line_hold0 <= sys_np_rdata_mux;
-            if (sys_hold_idx == 2'd1) np_line_hold1 <= sys_np_rdata_mux;
-            if (sys_hold_idx == 2'd2) np_line_hold2 <= sys_np_rdata_mux;
-            if (sys_hold_idx == 2'd3) np_line_hold3 <= sys_np_rdata_mux;
+            if (!sys_hold_idx) np_line_hold0 <= sys_np_rdata_mux;
+            else               np_line_hold1 <= sys_np_rdata_mux;
         end
     end
 
@@ -602,7 +579,7 @@ module bebox_cpu_to_pci_cdc #(
             sys_be_r          <= 8'h00;
             sys_wdata_r       <= 64'd0;
             sys_lfb_fill_r    <= 1'b0;
-            sys_lfb_beat_r    <= 2'd0;
+            sys_lfb_beat_r    <= 1'b0;
         end else begin
             pw_wptr_gray_meta <= pw_wptr_gray;
             pw_wptr_gray_sync <= pw_wptr_gray_meta;
@@ -618,9 +595,9 @@ module bebox_cpu_to_pci_cdc #(
                         sys_np_op      <= np_op_hold;
                         sys_we_r       <= np_we_hold;
                         sys_lfb_fill_r <= np_lfb_fill_hold;
-                        sys_lfb_beat_r <= 2'd0;
+                        sys_lfb_beat_r <= 1'b0;
                         if (np_lfb_fill_hold) begin
-                            sys_addr_r <= {np_addr_hold[31:5], 2'd0, 3'b000};
+                            sys_addr_r <= {np_addr_hold[31:4], 1'b0, 3'b000};
                             sys_be_r   <= 8'hFF;
                         end else begin
                             sys_addr_r <= np_addr_hold;
@@ -659,9 +636,9 @@ module bebox_cpu_to_pci_cdc #(
 
                 SYS_NP_WAIT: begin
                     if (sys_np_done) begin
-                        if (sys_lfb_fill_r && (sys_lfb_beat_r != 2'd3)) begin
-                            sys_lfb_beat_r  <= sys_lfb_beat_r + 2'd1;
-                            sys_addr_r[4:3] <= sys_lfb_beat_r + 2'd1;
+                        if (sys_lfb_fill_r && !sys_lfb_beat_r) begin
+                            sys_lfb_beat_r <= 1'b1;
+                            sys_addr_r[3]  <= 1'b1;
                         end else begin
                             sys_pci_cfg_req  <= 1'b0;
                             sys_pci_io_req   <= 1'b0;

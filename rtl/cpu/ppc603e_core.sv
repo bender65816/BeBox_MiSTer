@@ -1554,7 +1554,7 @@ module ppc603e_core
 
     ppc603e_dcache #(
         .WAYS             (CACHE_WAYS),
-        .SB_LOG2          (3),
+        .SB_LOG2          (2),
         .PIPELINED_VIPT   (1'b1),
         .PARALLEL_MMU     (1'b1),
         .USE_M2_SNOOP_IN  (USE_SNOOP_PRE),

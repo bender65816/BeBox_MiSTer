@@ -125,7 +125,15 @@ module coherent_l2_cache #(
     logic  [1:0] beat_cnt;
     logic  [1:0] vic_wr_cnt;
     logic [TAG_BITS-1:0] victim_tag_r;
-    logic [63:0] vic_buf [0:3];
+    (* ramstyle = "M10K, no_rw_check" *) logic [63:0] vic_buf [0:3];
+    logic [63:0] vic_buf_q;
+
+`ifdef VERILATOR
+    initial begin
+        for (int i = 0; i < 4; i++)
+            vic_buf[i] = 64'd0;
+    end
+`endif
 
     wire [SETS_LOG2-1:0] addr_set = addr[5 +: SETS_LOG2];
     wire [SETS_LOG2-1:0] req_set  = req_addr_r[5 +: SETS_LOG2];
@@ -273,6 +281,11 @@ module coherent_l2_cache #(
             mru_mlab[mru_waddr] <= mru_wdata;
     end
 
+    wire [1:0] vic_raddr = (state == L2_WB_DRAIN)
+                         ? ((!mem_we || !mem_busy) ? (mem_we ? (beat_cnt + 2'd2) : 2'd1)
+                                                   : (beat_cnt + 2'd1))
+                         : 2'd0;
+
     always_ff @(posedge clk) begin
         if (tag_we_w0)
             tag_ram_w0[tag_waddr] <= tag_wd;
@@ -291,6 +304,7 @@ module coherent_l2_cache #(
 
         if (state == L2_VIC_COPY)
             vic_buf[vic_wr_cnt] <= data_q;
+        vic_buf_q <= vic_buf[vic_raddr];
     end
 
     assign stream_fill_rv = (state == L2_FILL_WAIT) && mem_rvalid && !req_we_r &&
@@ -505,7 +519,7 @@ module coherent_l2_cache #(
                                 mem_burstcnt <= 8'd1;
                                 mem_addr     <= {4'b0011, victim_tag_r, req_set, wb_idx};
                                 mem_be       <= 8'hFF;
-                                mem_wdata    <= vic_buf[wb_idx];
+                                mem_wdata    <= vic_buf_q;
                                 beat_cnt     <= wb_idx;
                             end
                         end

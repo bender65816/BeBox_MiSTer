@@ -564,7 +564,7 @@ public:
     }
 
     // Directed multi-clock verification of 64-bit LFB write-combining (2x32b, 4x16b, 8x8b,
-    // overlapping-lane & non-LFB non-collapse, idle drain timeout) and 32-byte LFB read-cache
+    // overlapping-lane & non-LFB non-collapse, idle drain timeout) and 16-byte LFB read-cache
     // (32-byte software lbz -> xori -> stb RMW loop coherence + PCI I/O write invalidation).
     void run_wc_and_lfb_cache_test() {
         active_    = false;
@@ -759,7 +759,7 @@ public:
             fail("WC/LFB test: trailing partial LFB write failed to auto-drain via wc_idle_cnt");
         }
 
-        // 5. 32-byte LFB Read-Cache software invert_rect (32 x [lbz -> xori -> stb])
+        // 5. 16-byte LFB Read-Cache software invert_rect (32 x [lbz -> xori -> stb] across 2 lines)
         const uint32_t line_addr = 0x00000200U;
         const uint32_t line_idx  = line_addr >> 3;
         uint64_t orig_line[4];
@@ -778,7 +778,7 @@ public:
             const uint32_t sh      = (7U - (b & 7U)) * 8U;
             uint32_t rd_cyc = 0;
             uint64_t rd_dw  = issue_mem_rd(dw_addr, &rd_cyc);
-            if (b > 0 && rd_cyc == 2) hit_2cyc_cnt++;
+            if ((b & 15U) != 0 && rd_cyc == 2) hit_2cyc_cnt++;
 
             uint8_t got_byte = static_cast<uint8_t>((rd_dw >> sh) & 0xFFU);
             uint8_t exp_byte = static_cast<uint8_t>((orig_line[b >> 3] >> sh) & 0xFFU);
@@ -790,9 +790,9 @@ public:
                             static_cast<uint64_t>(inv_byte) << sh, false);
         }
 
-        // Expect 1 burst fill (4 clk_sys read beats on b=0) and 31 consecutive clk_cpu cache hits!
-        if ((sys_mem_rd_hs_count_ - rd_hs_before) != 4 || hit_2cyc_cnt != 31) {
-            std::fprintf(stderr, "FAIL [%s]: LFB read cache expected 4 sys reads & 31 fast hits, got sys_rd=%llu hits=%u\n",
+        // Expect 2 burst fills (2 x 2 = 4 clk_sys read beats on b=0,16) and 30 clk_cpu cache hits!
+        if ((sys_mem_rd_hs_count_ - rd_hs_before) != 4 || hit_2cyc_cnt != 30) {
+            std::fprintf(stderr, "FAIL [%s]: LFB read cache expected 4 sys reads & 30 fast hits, got sys_rd=%llu hits=%u\n",
                          cfg_.name,
                          static_cast<unsigned long long>(sys_mem_rd_hs_count_ - rd_hs_before),
                          hit_2cyc_cnt);
@@ -809,15 +809,15 @@ public:
             }
         }
 
-        // 6. PCI I/O write invalidation (e.g. 0x3CF GR31 BitBLT start mutating VRAM behind CPU)
+        // 6. PCI I/O write invalidation (e.g. 0x3CF GR31 BitBLT start mutating resident 16B line behind CPU)
         issue_io_wr(0x000003CCU, 0x1U, 0x00000002U);
         const uint64_t blt_val = 0xDEADBEEFCAFEBABEULL;
-        lfb_ram_[line_idx]  = blt_val;
-        lfb_gold_[line_idx] = blt_val;
+        lfb_ram_[line_idx + 2]  = blt_val;
+        lfb_gold_[line_idx + 2] = blt_val;
 
         const uint64_t rd_hs_pre_inv = sys_mem_rd_hs_count_;
-        uint64_t post_blt = issue_mem_rd(line_addr);
-        if ((sys_mem_rd_hs_count_ - rd_hs_pre_inv) != 4 || post_blt != blt_val) {
+        uint64_t post_blt = issue_mem_rd(line_addr + 16U);
+        if ((sys_mem_rd_hs_count_ - rd_hs_pre_inv) != 2 || post_blt != blt_val) {
             fail("WC/LFB test: PCI I/O write failed to invalidate cached LFB read line");
         }
         wait_pci_quiesced();
@@ -2289,12 +2289,12 @@ int main(int argc, char** argv) {
         {"wc_100.0MHz_p1337_arb",  100.0000000, 1337.0, 3117.0, false},
         {"wc_133.33MHz_p3749_pipe",133.3333333, 3749.0, 2801.0, true},
     };
-    std::printf("=== BeBox Directed 64-Bit Write-Combining & 32-Byte LFB Read-Cache Verification ===\n");
+    std::printf("=== BeBox Directed 64-Bit Write-Combining & 16-Byte LFB Read-Cache Verification ===\n");
     for (const auto& sc : wc_lfb_sweeps) {
         MultiClockHarness harness(sc, seed);
         seed += 0x0123456789ABCDEFULL;
         harness.run_wc_and_lfb_cache_test();
-        std::printf("PASS %-22s | 2x32b=2->1 | 4x16b=4->1 | 8x8b=8->1 | non-LFB/overlap safe | 32B RMW: 31/32 LFB$ hits + 32->4 WC writes + I/O inv\n",
+        std::printf("PASS %-22s | 2x32b=2->1 | 4x16b=4->1 | 8x8b=8->1 | non-LFB/overlap safe | 32B RMW: 30/32 LFB$ hits + 32->4 WC writes + I/O inv\n",
                     sc.name);
     }
     std::printf("=== ALL %zu DIRECTED WC + LFB CACHE MULTI-CLOCK RUNS PASSED (random sweep WC merges=%llu) ===\n",

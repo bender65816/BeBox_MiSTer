@@ -894,9 +894,9 @@ module ppc603e_dcache #(
     logic        resv_valid;
     logic [31:5] resv_line;
 
-    // Coherent write-through 64-bit coalescing Store Buffer (8 entries in core, SB_DEPTH parameterized):
+    // Coherent write-through 64-bit coalescing Store Buffer (4 entries in core, SB_DEPTH parameterized):
     // - 32-bit coherency/address metadata ({paddr_hi[31:12], paddr_lo[11:3], wt_hit, wt_way}) in FFs
-    // - 72-bit bus payload ({be[7:0], wdata[63:0]}) in dedicated 1D MLAB + 1-entry RDW bypass
+    // - 72-bit bus payload ({be[7:0], wdata[63:0]}) in reset-free M10K + 1-entry RDW bypass
     typedef struct packed {
         logic [31:12] paddr_hi;
         logic  [11:3] paddr_lo;
@@ -905,8 +905,8 @@ module ppc603e_dcache #(
     } sb_meta_t;
 
     sb_meta_t   sb_q [SB_DEPTH];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [71:0] sb_pay_ram [0:SB_DEPTH-1];
-    (* preserve, dont_merge *) logic [71:0] sb_pay_q;
+    (* ramstyle = "M10K, no_rw_check" *) logic [71:0] sb_pay_ram [0:SB_DEPTH-1];
+    logic           [71:0] sb_pay_q;
     logic                  sb_byp_v;
     logic           [71:0] sb_byp_d;
     logic   [SB_DEPTH-1:0] sb_valid;

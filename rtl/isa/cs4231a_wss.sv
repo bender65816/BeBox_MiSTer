@@ -7,7 +7,7 @@
 //
 //  Implements:
 //    - Full Mode 1 (AD1848/CS4248) & Mode 2 (CS4231A) 32-register set
-//    - MLAB-backed 64-byte (16-sample) Playback & Capture FIFOs
+//    - M10K-backed 64-byte (16-sample) Playback & Capture FIFOs
 //    - All 6 hardware formats: 8-bit unsigned PCM, G.711 u-Law, G.711 A-Law,
 //      16-bit LE signed PCM, 16-bit BE signed PCM, and 4-bit IMA ADPCM
 //    - Crystal-exact XTAL1 (24.576 MHz) & XTAL2 (16.9344 MHz) NCO + 16-bit Timer
@@ -148,10 +148,10 @@ module cs4231a_wss
         endcase
     endfunction
 
-    // Dual replicated reset-free MLABs: Port A = Host 0x831 readback, Port B = Sequential Mixer
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] ireg_ram_host [0:31];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] ireg_ram_mix  [0:31];
-    (* preserve, dont_merge *) logic [7:0] ireg_host_q, ireg_mix_q;
+    // Dual replicated reset-free M10Ks: Port A = Host 0x831 readback, Port B = Sequential Mixer
+    (* ramstyle = "M10K" *) logic [7:0] ireg_ram_host [0:31];
+    (* ramstyle = "M10K" *) logic [7:0] ireg_ram_mix  [0:31];
+    logic [7:0] ireg_host_q, ireg_mix_q;
 
     logic       ireg_wr_en;
     logic [7:0] ireg_wr_data;
@@ -224,14 +224,10 @@ module cs4231a_wss
     end
 
     always_ff @(posedge clk) begin
-        if (ireg_wr_en) ireg_ram_host[idx] <= ireg_wr_data;
-    end
-
-    always_ff @(posedge clk) begin
-        if (ireg_wr_en) ireg_ram_mix[idx] <= ireg_wr_data;
-    end
-
-    always_ff @(posedge clk) begin
+        if (ireg_wr_en) begin
+            ireg_ram_host[idx] <= ireg_wr_data;
+            ireg_ram_mix[idx]  <= ireg_wr_data;
+        end
         ireg_host_q <= ireg_ram_host[ireg_host_raddr];
         ireg_mix_q  <= ireg_ram_mix[ireg_mix_raddr];
     end
@@ -265,10 +261,11 @@ module cs4231a_wss
         endcase
     endfunction
 
+    (* ramstyle = "M10K" *) logic [23:0] phase_inc_rom [0:15];
     logic [23:0] phase_inc_q;
 
     always_ff @(posedge clk) begin
-        phase_inc_q <= calc_phase_inc(r_i8[3:0]);
+        phase_inc_q <= phase_inc_rom[r_i8[3:0]];
     end
 
     localparam logic [23:0] TIMER_INC_XTAL1 = 24'(((64'd24_576_000 << 24) + (64'd122 * 64'(CLK_HZ))) / (64'd245 * 64'(CLK_HZ)));
@@ -298,12 +295,12 @@ module cs4231a_wss
     assign       irq        = int_flag && ien;
 
     // -----------------------------------------------------------------------
-    // 4. MLAB-Backed 64-Byte Playback & Capture FIFOs + Staging Shifters
+    // 4. M10K-Backed 64-Byte Playback & Capture FIFOs + Staging Shifters
     // -----------------------------------------------------------------------
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] pb_mem  [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] cap_mem [0:63];
+    (* ramstyle = "M10K" *) logic [7:0] pb_mem  [0:63];
+    (* ramstyle = "M10K" *) logic [7:0] cap_mem [0:63];
 
-    (* preserve, dont_merge *) logic [7:0] pb_mem_q, cap_mem_q;
+    logic  [7:0] pb_mem_q, cap_mem_q;
     logic  [6:0] pb_wr_ptr, pb_cmt_ptr, pb_rd_ptr;
     logic        pb_wr_en;
     logic  [5:0] pb_wr_addr;
@@ -335,15 +332,10 @@ module cs4231a_wss
     logic  [2:0] cap_dma_burst_rem;
 
     always_ff @(posedge clk) begin
-        if (pb_wr_en) pb_mem[pb_wr_addr] <= pb_wr_data;
-    end
+        if (pb_wr_en)  pb_mem[pb_wr_addr]   <= pb_wr_data;
+        pb_mem_q <= pb_mem[pb_rd_ptr[5:0]];
 
-    always_ff @(posedge clk) begin
         if (cap_wr_en) cap_mem[cap_wr_addr] <= cap_wr_data;
-    end
-
-    always_ff @(posedge clk) begin
-        pb_mem_q  <= pb_mem[pb_rd_ptr[5:0]];
         cap_mem_q <= cap_mem[cap_rd_ptr[5:0]];
     end
 
@@ -685,12 +677,15 @@ module cs4231a_wss
         endcase
     end
 
-    // Capture G.711 encoder (1-cycle registered ITU-T u-Law/A-Law encoder; last_adc_l latched 1 cycle before cap_sample_rdy)
+    // Capture G.711 encoder (1-cycle synchronous M10K ROM; last_adc_l is latched 1 cycle before cap_sample_rdy)
     wire signed [15:0] cap_g711_in  = cap_sample_rdy ? last_adc_r : last_adc_l;
     logic        [7:0] cap_g711_out;
-    always_ff @(posedge clk) begin
-        cap_g711_out <= pcm16_to_g711(cap_g711_in, cap_fmt[1]);
-    end
+    cs4231a_g711_compress_rom u_g711_cmp (
+        .clk      (clk),
+        .is_alaw  (cap_fmt[1]),
+        .pcm      (cap_g711_in),
+        .code_out (cap_g711_out)
+    );
 
     // Shared playback sample format unpackers & ISA port range decodes
     wire hit_wss_cfg = (io_port[15:2] == 14'h020B); // 0x082C..0x082F
@@ -1423,20 +1418,12 @@ module cs4231a_wss
         end
     end
 
-`ifdef VERILATOR
     initial begin
+        for (int i = 0; i < 16; i++) phase_inc_rom[i] = calc_phase_inc(4'(i));
         for (int i = 0; i < 32; i++) begin
             ireg_ram_host[i] = 8'h00;
             ireg_ram_mix[i]  = 8'h00;
         end
-        for (int i = 0; i < 64; i++) begin
-            pb_mem[i]  = 8'h00;
-            cap_mem[i] = 8'h00;
-        end
-    end
-`endif
-
-    initial begin
         for (int b = 0; b < 4; b++) pb_stage[b] = 8'h00;
         cap_stage[0] = 8'h00;
         cap_stage[1] = 8'h00;

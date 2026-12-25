@@ -573,15 +573,13 @@ module clgd5434_pci_svga (
     wire [11:0] blt_rem_m1      = blt_w_m1 - blt_x;
     wire  [8:0] blt_chunk_m1    = (blt_rem_m1 > 12'd503) ? 9'd503 : blt_rem_m1[8:0];
     wire [21:0] blt_d_lo        = blt_mode[0] ? (blt_dst_cur - {13'd0, blt_chunk_m1}) : blt_dst_cur;
-    wire [21:0] blt_d_hi        = blt_mode[0] ? blt_dst_cur : (blt_dst_cur + {13'd0, blt_chunk_m1});
     wire [21:0] blt_s_lo_raw    = blt_mode[0] ? (blt_src_cur - {13'd0, blt_chunk_m1}) : blt_src_cur;
-    wire [21:0] blt_s_hi_raw    = blt_mode[0] ? blt_src_cur : (blt_src_cur + {13'd0, blt_chunk_m1});
     wire [21:0] blt_s_lo        = blt_can_burst_d ? blt_d_lo : blt_s_lo_raw;
-    wire [21:0] blt_s_hi        = blt_can_burst_d ? blt_d_hi : blt_s_hi_raw;
-    wire [18:0] blt_s_dw_diff   = blt_s_hi[21:3] - blt_s_lo[21:3];
-    wire [18:0] blt_d_dw_diff   = blt_d_hi[21:3] - blt_d_lo[21:3];
-    wire  [6:0] blt_s_dws_calc  = blt_s_dw_diff[6:0] + 7'd1;
-    wire  [6:0] blt_d_dws_calc  = blt_d_dw_diff[6:0] + 7'd1;
+    wire  [2:0] blt_d_hi_lo3    = blt_d_lo[2:0] + blt_chunk_m1[2:0];
+    wire  [9:0] blt_s_span      = {7'd0, blt_s_lo[2:0]} + {1'b0, blt_chunk_m1};
+    wire  [9:0] blt_d_span      = {7'd0, blt_d_lo[2:0]} + {1'b0, blt_chunk_m1};
+    wire  [6:0] blt_s_dws_calc  = blt_s_span[9:3] + 7'd1;
+    wire  [6:0] blt_d_dws_calc  = blt_d_span[9:3] + 7'd1;
 
     wire  [7:0] blt_b_cur_be    = ((blt_b_dst_idx == 7'd0)                  ? blt_b_first_be : 8'hFF) &
                                   ((blt_b_dst_idx == (blt_b_dst_dws - 7'd1))? blt_b_last_be  : 8'hFF);
@@ -593,6 +591,8 @@ module clgd5434_pci_svga (
                                   (blt_mode[5:4] == 2'b01) ? 6'd3 : 6'd1;
     wire        mono_wide_fits  = ({1'b0, mono_bit_pos} + {1'b0, mono_px_span_m1}) <= 7'd63;
     wire        mono_cache_hit  = mono_dw_valid && (mono_dw_addr == blt_src_cur[21:3]);
+    wire [63:0] mono_shl        = mono_dw_data << mono_bit_pos;
+    wire        _unused_mshl    = &{1'b0, mono_shl[55:0]};
 
     logic [63:0] mono_wide_comb;
     always_comb begin
@@ -605,7 +605,7 @@ module clgd5434_pci_svga (
                 2'b01:   p_off = {1'b0, lane[2:1]};
                 default: p_off = {2'b00, lane[2]};
             endcase
-            mb    = mono_dw_data[~(mono_bit_pos + {3'd0, p_off})];
+            mb    = mono_shl[{3'b111, ~p_off}];
             raw_b = mb ? blt_fg_byte(blt_mode[5:4], lane[1:0])
                        : blt_bg_byte(blt_mode[5:4], lane[1:0]);
             mono_wide_comb[(7 - lane)*8 +: 8] = blt_rop_inv_s ? (~raw_b) : raw_b;
@@ -936,7 +936,7 @@ module clgd5434_pci_svga (
                             blt_b_dst_w0      <= blt_d_lo[21:3];
                             blt_b_chunk_bytes <= {3'd0, blt_chunk_m1} + 12'd1;
                             blt_b_first_be    <= 8'hFF >> blt_d_lo[2:0];
-                            blt_b_last_be     <= 8'hFF << (3'd7 - blt_d_hi[2:0]);
+                            blt_b_last_be     <= 8'hFF << (3'd7 - blt_d_hi_lo3);
                             blt_b_shift       <= blt_s_lo[2:0] - blt_d_lo[2:0];
                             blt_b_s_ge_d      <= (blt_s_lo[2:0] >= blt_d_lo[2:0]);
                             blt_b_inv         <= blt_can_burst_d ? (blt_rop_tt == 4'b0101) : blt_rop_inv_s;
@@ -962,7 +962,7 @@ module clgd5434_pci_svga (
                         end else if (blt_mode[7] && !blt_mode[6] && mono_cache_hit) begin
                             logic       mbit, skip_px;
                             logic [7:0] exp_b;
-                            mbit    = mono_dw_data[~mono_bit_pos];
+                            mbit    = mono_shl[63];
                             skip_px = blt_mode[3] && !mbit;
                             exp_b   = mbit ? sh_blt_fg : sh_blt_bg;
 

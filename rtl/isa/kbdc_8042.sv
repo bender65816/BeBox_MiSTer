@@ -53,33 +53,22 @@ module kbdc_8042 (
     logic       aux_stream_en;
     logic [1:0] kbd_scset;
 
-    // Reset-free show-ahead MLAB 16-byte queues + staging shifters
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] kbd_q [0:15];
+    // Reset-free show-ahead M10K 16-byte queues + staging shifters
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0] kbd_q [0:15];
     logic [3:0]  kbd_wptr, kbd_rptr;
     logic [4:0]  kbd_cnt;
-    (* preserve, dont_merge *) logic [7:0] kbd_q_rd;
-    logic [7:0]  kbd_byp_d;
+    logic [7:0]  kbd_q_rd, kbd_byp_d;
     logic        kbd_byp_v;
     logic [23:0] kbd_stg;
     logic [1:0]  kbd_stg_cnt;
 
-    (* ramstyle = "MLAB, no_rw_check" *) logic [7:0] aux_q [0:15];
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0] aux_q [0:15];
     logic [3:0]  aux_wptr, aux_rptr;
     logic [4:0]  aux_cnt;
-    (* preserve, dont_merge *) logic [7:0] aux_q_rd;
-    logic [7:0]  aux_byp_d;
+    logic [7:0]  aux_q_rd, aux_byp_d;
     logic        aux_byp_v;
     logic [31:0] aux_stg;
     logic [2:0]  aux_stg_cnt;
-
-`ifdef VERILATOR
-    initial begin
-        for (int i = 0; i < 16; i++) begin
-            kbd_q[i] = 8'h00;
-            aux_q[i] = 8'h00;
-        end
-    end
-`endif
 
     logic        prev_key_tog;
     logic        prev_ms_tog;
@@ -219,14 +208,11 @@ module kbdc_8042 (
 
     always_ff @(posedge clk) begin
         if (kbd_q_we) kbd_q[kbd_wptr] <= kbd_stg[23:16];
+        kbd_q_rd <= kbd_q[next_kbd_rptr];
     end
 
     always_ff @(posedge clk) begin
         if (aux_q_we) aux_q[aux_wptr] <= aux_stg[31:24];
-    end
-
-    always_ff @(posedge clk) begin
-        kbd_q_rd <= kbd_q[next_kbd_rptr];
         aux_q_rd <= aux_q[next_aux_rptr];
     end
 
