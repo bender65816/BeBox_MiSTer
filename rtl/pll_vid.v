@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 bender
 // Cyclone V integer fPLL (Intel CV-51002): 50 MHz ref -> 600 MHz VCO (M=12, N=1)
-// outclk_0 = 50.000000 MHz (C0=12), direct feedback (0 GCLK feedback spines)
+// outclk_0 = 75.000000 MHz (C0=8), direct feedback (0 GCLK feedback spines)
 `timescale 1ns/10ps
 module pll_vid (
     input  wire refclk,
     input  wire rst,
-    output wire outclk_0, // clk_vid: 50.000000 MHz (600 MHz VCO / 12)
+    output wire outclk_0, // clk_vid: 75.000000 MHz (600 MHz VCO / 8)
     output wire locked
 );
 `ifdef VERILATOR
@@ -18,7 +18,7 @@ module pll_vid (
         .reference_clock_frequency("50.0 MHz"),
         .operation_mode("direct"),
         .number_of_clocks(1),
-        .output_clock_frequency0("50.000000 MHz"),
+        .output_clock_frequency0("75.000000 MHz"),
         .phase_shift0("0 ps"),
         .duty_cycle0(50),
         .output_clock_frequency1("0 MHz"),
@@ -82,8 +82,8 @@ module pll_vid (
         .n_cnt_bypass_en("true"),
         .m_cnt_odd_div_duty_en("false"),
         .n_cnt_odd_div_duty_en("false"),
-        .c_cnt_hi_div0(6),
-        .c_cnt_lo_div0(6),
+        .c_cnt_hi_div0(4),
+        .c_cnt_lo_div0(4),
         .c_cnt_prst0(1),
         .c_cnt_ph_mux_prst0(0),
         .c_cnt_in_src0("ph_mux_clk"),

@@ -721,6 +721,11 @@ module bebox_top #(
     logic [18:0] vga_ddr_waddr;
     logic [63:0] vga_ddr_wdata, vga_ddr_rdata;
 
+    logic        scan_ddr_busy, scan_ddr_rd, scan_ddr_rvalid;
+    logic  [7:0] scan_ddr_burstcnt;
+    logic [18:0] scan_ddr_waddr;
+    logic [63:0] scan_ddr_rdata;
+
     logic [31:0] dbg_c0_msr_u, dbg_c0_insn_u, dbg_c1_msr_u, dbg_c1_insn_u;
     logic  [7:0] cluster_blink_u;
 
@@ -1368,52 +1373,60 @@ module bebox_top #(
     logic [10:0] act_w, act_h;
 
     clgd5434_pci_svga u_svga (
-        .clk_sys        (clk_sys),
-        .clk_vid        (clk_vid),
-        .rst            (mach_rst),
-        .cfg_req        (vga_cfg_req),
-        .cfg_we         (pci_cfg_we),
-        .cfg_reg        (pci_cfg_reg),
-        .cfg_be         (pci_cfg_be),
-        .cfg_wdata      (pci_cfg_wdata),
-        .cfg_rdata      (vga_cfg_rdata),
-        .cfg_ack        (vga_cfg_ack),
-        .pci_io_en      (vga_io_en),
-        .pci_mem_en     (vga_mem_en),
-        .lfb_base_hi    (vga_lfb_base_hi),
-        .vga_irq        (irq_vga),
-        .io_cs          (cs_vga_io),
-        .io_we          (isa_we),
-        .io_port        (isa_port),
-        .io_wdata       (isa_wdata[7:0]),
-        .io_rdata       (vga_io_rdata),
-        .mem_req        (vga_mem_req),
-        .mem_is_legacy  (vga_mem_legacy),
-        .mem_we         (vga_mem_we),
-        .mem_offset     (vga_mem_offset),
-        .mem_be         (vga_mem_be),
-        .mem_wdata      (vga_mem_wdata),
-        .mem_ack        (vga_mem_ack),
-        .mem_rvalid     (vga_mem_rvalid),
-        .mem_rdata      (vga_mem_rdata),
-        .vram_busy      (vga_ddr_busy),
-        .vram_rd        (vga_ddr_rd),
-        .vram_we        (vga_ddr_we),
-        .vram_burstcnt  (vga_ddr_burstcnt),
-        .vram_word_addr (vga_ddr_waddr),
-        .vram_be        (vga_ddr_be),
-        .vram_wdata     (vga_ddr_wdata),
-        .vram_rvalid    (vga_ddr_rvalid),
-        .vram_rdata     (vga_ddr_rdata),
-        .ce_pixel       (raw_ce_pix),
-        .vga_r          (raw_r),
-        .vga_g          (raw_g),
-        .vga_b          (raw_b),
-        .vga_hs         (raw_hs),
-        .vga_vs         (raw_vs),
-        .vga_de         (raw_de),
-        .active_width   (act_w),
-        .active_height  (act_h)
+        .clk_sys           (clk_sys),
+        .clk_ddr           (clk_ddr),
+        .clk_vid           (clk_vid),
+        .rst               (mach_rst),
+        .rst_ddr           (rst_ddr),
+        .cfg_req           (vga_cfg_req),
+        .cfg_we            (pci_cfg_we),
+        .cfg_reg           (pci_cfg_reg),
+        .cfg_be            (pci_cfg_be),
+        .cfg_wdata         (pci_cfg_wdata),
+        .cfg_rdata         (vga_cfg_rdata),
+        .cfg_ack           (vga_cfg_ack),
+        .pci_io_en         (vga_io_en),
+        .pci_mem_en        (vga_mem_en),
+        .lfb_base_hi       (vga_lfb_base_hi),
+        .vga_irq           (irq_vga),
+        .io_cs             (cs_vga_io),
+        .io_we             (isa_we),
+        .io_port           (isa_port),
+        .io_wdata          (isa_wdata[7:0]),
+        .io_rdata          (vga_io_rdata),
+        .mem_req           (vga_mem_req),
+        .mem_is_legacy     (vga_mem_legacy),
+        .mem_we            (vga_mem_we),
+        .mem_offset        (vga_mem_offset),
+        .mem_be            (vga_mem_be),
+        .mem_wdata         (vga_mem_wdata),
+        .mem_ack           (vga_mem_ack),
+        .mem_rvalid        (vga_mem_rvalid),
+        .mem_rdata         (vga_mem_rdata),
+        .vram_busy         (vga_ddr_busy),
+        .vram_rd           (vga_ddr_rd),
+        .vram_we           (vga_ddr_we),
+        .vram_burstcnt     (vga_ddr_burstcnt),
+        .vram_word_addr    (vga_ddr_waddr),
+        .vram_be           (vga_ddr_be),
+        .vram_wdata        (vga_ddr_wdata),
+        .vram_rvalid       (vga_ddr_rvalid),
+        .vram_rdata        (vga_ddr_rdata),
+        .scan_ddr_busy     (scan_ddr_busy),
+        .scan_ddr_rd       (scan_ddr_rd),
+        .scan_ddr_burstcnt (scan_ddr_burstcnt),
+        .scan_ddr_waddr    (scan_ddr_waddr),
+        .scan_ddr_rvalid   (scan_ddr_rvalid),
+        .scan_ddr_rdata    (scan_ddr_rdata),
+        .ce_pixel          (raw_ce_pix),
+        .vga_r             (raw_r),
+        .vga_g             (raw_g),
+        .vga_b             (raw_b),
+        .vga_hs            (raw_hs),
+        .vga_vs            (raw_vs),
+        .vga_de            (raw_de),
+        .active_width      (act_w),
+        .active_height     (act_h)
     );
 
     blinkenlights_hud u_hud (
@@ -1970,7 +1983,7 @@ module bebox_top #(
     logic [63:0] ddr_p1_wdata, ddr_p1_rdata;
 
     bebox_cluster_ddr_cdc #(
-        .RSP_LOG2     (7),
+        .RSP_LOG2     (6),
         .RSP_USE_M10K (1'b1)
     ) u_sys_ddr_cdc (
         .clk_cpu          (clk_sys),
@@ -2027,7 +2040,7 @@ module bebox_top #(
         .ddr_rdata        (ddr_p1_rdata)
     );
 
-    // 7c. Registered 2-Port 100 MHz clk_ddr Arbiter (Port 0 = sys_ddr_cdc > Port 1 = cpu_ddr_cdc)
+    // 7c. Registered 3-Port 100 MHz clk_ddr Arbiter (SVGA Scanout > Port 0 = sys_ddr_cdc > Port 1 = cpu_ddr_cdc)
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic ddr_freeze_meta;
     logic ddr_freeze_sync;
@@ -2037,11 +2050,12 @@ module bebox_top #(
         ddr_freeze_sync <= ddr_freeze_meta;
     end
 
-    typedef enum logic [1:0] {
-        DARB_IDLE = 2'd0,
-        DARB_WR   = 2'd1,
-        DARB_P0RD = 2'd2,
-        DARB_P1RD = 2'd3
+    typedef enum logic [2:0] {
+        DARB_IDLE    = 3'd0,
+        DARB_WR      = 3'd1,
+        DARB_SCAN_RD = 3'd2,
+        DARB_P0RD    = 3'd3,
+        DARB_P1RD    = 3'd4
     } ddr_arb_st_t;
 
     ddr_arb_st_t darb_st;
@@ -2050,12 +2064,15 @@ module bebox_top #(
     wire ddr_p0_req = ddr_p0_rd | ddr_p0_we;
     wire ddr_p1_req = ddr_p1_rd | ddr_p1_we;
 
-    assign ddr_p0_busy   = (darb_st != DARB_IDLE) || ddr_freeze_sync;
-    assign ddr_p1_busy   = (darb_st != DARB_IDLE) || ddr_p0_req || ddr_freeze_sync;
-    assign ddr_p0_rvalid = (darb_st == DARB_P0RD) && ddram_dout_ready;
-    assign ddr_p1_rvalid = (darb_st == DARB_P1RD) && ddram_dout_ready;
-    assign ddr_p0_rdata  = ddram_dout;
-    assign ddr_p1_rdata  = ddram_dout;
+    assign scan_ddr_busy   = (darb_st != DARB_IDLE) || ddr_freeze_sync;
+    assign ddr_p0_busy     = (darb_st != DARB_IDLE) || scan_ddr_rd || ddr_freeze_sync;
+    assign ddr_p1_busy     = (darb_st != DARB_IDLE) || scan_ddr_rd || ddr_p0_req || ddr_freeze_sync;
+    assign scan_ddr_rvalid = (darb_st == DARB_SCAN_RD) && ddram_dout_ready;
+    assign ddr_p0_rvalid   = (darb_st == DARB_P0RD)    && ddram_dout_ready;
+    assign ddr_p1_rvalid   = (darb_st == DARB_P1RD)    && ddram_dout_ready;
+    assign scan_ddr_rdata  = ddram_dout;
+    assign ddr_p0_rdata    = ddram_dout;
+    assign ddr_p1_rdata    = ddram_dout;
 
     always_ff @(posedge clk_ddr) begin
         if (cold_ddr_rst_sync) begin
@@ -2074,7 +2091,15 @@ module bebox_top #(
             unique case (darb_st)
                 DARB_IDLE: begin
                     if (!ddr_freeze_sync) begin
-                        if (ddr_p0_req) begin
+                        if (scan_ddr_rd) begin
+                            ddram_rd       <= 1'b1;
+                            ddram_we       <= 1'b0;
+                            ddram_burstcnt <= scan_ddr_burstcnt;
+                            ddram_addr     <= 29'h0480_0000 | {10'd0, scan_ddr_waddr};
+                            ddram_be       <= 8'hFF;
+                            darb_beats_rem <= scan_ddr_burstcnt;
+                            darb_st        <= DARB_SCAN_RD;
+                        end else if (ddr_p0_req) begin
                             ddram_rd       <= ddr_p0_rd;
                             ddram_we       <= ddr_p0_we;
                             ddram_burstcnt <= ddr_p0_burstcnt;
@@ -2103,7 +2128,7 @@ module bebox_top #(
                     end
                 end
 
-                DARB_P0RD, DARB_P1RD: begin
+                DARB_SCAN_RD, DARB_P0RD, DARB_P1RD: begin
                     if (!ddram_busy)
                         ddram_rd <= 1'b0;
                     if (ddram_dout_ready) begin
