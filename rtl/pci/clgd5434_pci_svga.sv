@@ -14,8 +14,10 @@
 
 module clgd5434_pci_svga (
     input  logic        clk_sys,
-    input  logic        clk_vid,      // 50 MHz base video clock
+    input  logic        clk_ddr,      // 100 MHz DDR3 clock for direct scanline prefetch
+    input  logic        clk_vid,      // 75 MHz base video clock
     input  logic        rst,
+    input  logic        rst_ddr,
 
     // PCI Type 0 Configuration Space (Dev 13, Func 0)
     input  logic        cfg_req,
@@ -49,7 +51,7 @@ module clgd5434_pci_svga (
     output logic        mem_rvalid,
     output logic [63:0] mem_rdata,
 
-    // Backing 4 MB VRAM Master Port (64-bit Big-Endian @ DDR3 byte 0x2400_0000 = word 29'h0480_0000)
+    // Backing 4 MB VRAM Master Port (clk_sys: CPU LFB + HW Cursor + 2D BitBLT)
     input  logic        vram_busy,
     output logic        vram_rd,
     output logic        vram_we,
@@ -60,7 +62,15 @@ module clgd5434_pci_svga (
     input  logic        vram_rvalid,
     input  logic [63:0] vram_rdata,
 
-    // Video Output (clk_vid = 50 MHz)
+    // Dedicated Read-Only Scanout Master Port (clk_ddr = 100 MHz @ DDR3 word 29'h0480_0000+)
+    input  logic        scan_ddr_busy,
+    output logic        scan_ddr_rd,
+    output logic  [7:0] scan_ddr_burstcnt,
+    output logic [18:0] scan_ddr_waddr,
+    input  logic        scan_ddr_rvalid,
+    input  logic [63:0] scan_ddr_rdata,
+
+    // Video Output (clk_vid = 75 MHz)
     output logic        ce_pixel,
     output logic  [7:0] vga_r,
     output logic  [7:0] vga_g,
@@ -246,8 +256,9 @@ module clgd5434_pci_svga (
 
     // Vertical Retrace Status (synced from clk_vid to clk_sys)
     logic vblank_vid, de_vid;
-    logic vblank_meta, vblank_sys;
-    logic de_meta, de_sys;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic vblank_meta, de_meta;
+    logic vblank_sys, de_sys;
     always_ff @(posedge clk_sys) begin
         vblank_meta <= vblank_vid;
         vblank_sys  <= vblank_meta;
@@ -369,15 +380,28 @@ module clgd5434_pci_svga (
     wire [21:0] blt_row_next       = blt_row_sub ? (blt_row_base - {9'd0, blt_row_step})
                                                  : (blt_row_base + {9'd0, blt_row_step});
 
-    // Dual-Clock Scanline Buffer (2 lines x 512 x 64-bit = 8 KB in 8 M10Ks!)
-    // Feeds clk_vid scanout smoothly with zero tearing!
-    (* ramstyle = "M10K" *) logic [63:0] line_buf [0:1023]; // [line_sel][0..511]
-    logic        scan_req_sys;
-    logic [10:0] scan_y_sys;
-    logic        scan_buf_sel;
-    logic  [8:0] scan_dw_cnt, scan_dw_total;
-    logic [18:0] scan_next_waddr;
-    logic  [7:0] scan_chunk_rem;
+    // Dual-Clock Scanline Buffer (1024 x 64-bit = 8 KB in 8 M10Ks: clk_ddr write / clk_vid read)
+    // Classic 2-line ping-pong for <= 512 DWs/line; 512-DW half-line ping-pong for > 512 DWs/line
+    (* ramstyle = "M10K" *) logic [63:0] line_buf [0:1023];
+
+    // 512-Byte (64 x 64-bit) Reset-Free Line-Buffered 2D BitBLT Burst RAM
+    (* ramstyle = "M10K" *) logic [63:0] blt_buf [0:63];
+    logic [63:0] blt_buf_q;
+    logic  [5:0] blt_buf_cur_idx;
+    logic  [6:0] blt_b_rd_cnt, blt_b_src_dws, blt_b_dst_dws, blt_b_dst_idx;
+    logic [18:0] blt_b_dst_w0;
+    logic [11:0] blt_b_chunk_bytes;
+    logic  [7:0] blt_b_first_be, blt_b_last_be;
+    logic  [2:0] blt_b_shift;
+    logic        blt_b_s_ge_d, blt_b_inv;
+    logic [63:0] blt_b_prev_dw;
+
+    // Cached 64-bit Monochrome Color-Expand Source Doubleword
+    logic        mono_dw_valid;
+    logic [18:0] mono_dw_addr;
+    logic [63:0] mono_dw_data;
+    logic        blt_dwr_mono_wide;
+    logic [63:0] blt_mono_wide_r;
 
     // Hardware Cursor Pattern Cache (1 KB = 2 x 64 x 64-bit in 2 M10Ks)
     (* ramstyle = "M10K" *) logic [63:0] cur_buf_p0 [0:63];
@@ -386,33 +410,40 @@ module clgd5434_pci_svga (
     logic        cur_dirty;
     logic  [6:0] cur_dw_cnt;
 
-    // VRAM Memory Arbiter FSM (Scanout Prefetch > CPU Access > 2D BitBLT)
+    // clk_sys VRAM Arbiter FSM (CPU Access > HW Cursor > 2D BitBLT; scanout runs directly on clk_ddr)
     (* syn_encoding = "user" *) typedef enum logic [3:0] {
-        VR_IDLE      = 4'd0,
-        VR_CPU_WAIT  = 4'd1,
-        VR_SCAN_WAIT = 4'd2,
-        VR_CUR_WAIT  = 4'd3,
-        VR_BLT_SRD   = 4'd4,
-        VR_BLT_DRD   = 4'd5,
-        VR_BLT_DWR   = 4'd6,
-        VR_WR_WAIT   = 4'd7,
-        VR_SCAN_NEXT = 4'd8,
-        VR_CUR_NEXT  = 4'd9
+        VR_IDLE       = 4'd0,
+        VR_CPU_WAIT   = 4'd1,
+        VR_CUR_WAIT   = 4'd2,
+        VR_CUR_NEXT   = 4'd3,
+        VR_BLT_SRD    = 4'd4,
+        VR_BLT_DRD    = 4'd5,
+        VR_BLT_DWR    = 4'd6,
+        VR_WR_WAIT    = 4'd7,
+        VR_BLT_BRD    = 4'd8,
+        VR_BLT_BPREP1 = 4'd9,
+        VR_BLT_BPREP2 = 4'd10,
+        VR_BLT_BWR    = 4'd11
     } vr_st_t;
 
     vr_st_t      vr_st;
     logic        cpu_mem_ack_r;
 
-    wire       scan_we_now = !rst && (vr_st == VR_SCAN_WAIT) && vram_rvalid;
-    wire       cur_we_now  = !rst && (vr_st == VR_CUR_WAIT)  && vram_rvalid;
-    wire       cur_p0_we   = cur_we_now && (hwc_64x64 ? !cur_dw_cnt[0] : (cur_dw_cnt[6:4] == 3'b000));
-    wire       cur_p1_we   = cur_we_now && (hwc_64x64 ?  cur_dw_cnt[0] : (cur_dw_cnt[6:4] == 3'b001));
-    wire [5:0] cur_p_waddr = hwc_64x64 ? cur_dw_cnt[6:1] : {2'b00, cur_dw_cnt[3:0]};
+    wire       cur_we_now    = !rst && (vr_st == VR_CUR_WAIT) && vram_rvalid;
+    wire       cur_p0_we     = cur_we_now && (hwc_64x64 ? !cur_dw_cnt[0] : (cur_dw_cnt[6:4] == 3'b000));
+    wire       cur_p1_we     = cur_we_now && (hwc_64x64 ?  cur_dw_cnt[0] : (cur_dw_cnt[6:4] == 3'b001));
+    wire [5:0] cur_p_waddr   = hwc_64x64 ? cur_dw_cnt[6:1] : {2'b00, cur_dw_cnt[3:0]};
+
+    wire       blt_buf_we    = !rst && (vr_st == VR_BLT_BRD) && vram_rvalid;
+    wire       blt_bwr_step  = (vr_st == VR_BLT_BWR) && (!vram_we || !vram_busy) && (blt_b_dst_idx < blt_b_dst_dws);
+    wire       blt_buf_adv   = (vr_st == VR_BLT_BPREP2) || blt_bwr_step;
+    wire [5:0] blt_buf_raddr = blt_buf_adv ? (blt_buf_cur_idx + 6'd1) : blt_buf_cur_idx;
 
     always_ff @(posedge clk_sys) begin
-        if (scan_we_now) line_buf[{scan_buf_sel, scan_dw_cnt}] <= vram_rdata;
-        if (cur_p0_we)   cur_buf_p0[cur_p_waddr]               <= vram_rdata;
-        if (cur_p1_we)   cur_buf_p1[cur_p_waddr]               <= vram_rdata;
+        if (cur_p0_we)  cur_buf_p0[cur_p_waddr]     <= vram_rdata;
+        if (cur_p1_we)  cur_buf_p1[cur_p_waddr]     <= vram_rdata;
+        if (blt_buf_we) blt_buf[blt_b_rd_cnt[5:0]]  <= vram_rdata;
+        blt_buf_q <= blt_buf[blt_buf_raddr];
     end
 
     assign mem_ack    = cpu_mem_ack_r;
@@ -492,34 +523,25 @@ module clgd5434_pci_svga (
         endcase
     end
 
-    // Synchronize line prefetch request from clk_vid into clk_sys
-    logic [10:0] vid_req_y;
-    logic        vid_req_tog;
-    logic        sys_req_tog_meta, sys_req_tog, sys_req_tog_prev;
+    // 64-bit Byte-Barrel Shifter for Unaligned Burst BitBLT Writes
+    function automatic logic [63:0] barrel_shift_dw(
+        input logic [63:0] hi_dw,
+        input logic [63:0] lo_dw,
+        input logic  [2:0] sh
+    );
+        unique case (sh)
+            3'd0: return hi_dw;
+            3'd1: return {hi_dw[55:0], lo_dw[63:56]};
+            3'd2: return {hi_dw[47:0], lo_dw[63:48]};
+            3'd3: return {hi_dw[39:0], lo_dw[63:40]};
+            3'd4: return {hi_dw[31:0], lo_dw[63:32]};
+            3'd5: return {hi_dw[23:0], lo_dw[63:24]};
+            3'd6: return {hi_dw[15:0], lo_dw[63:16]};
+            3'd7: return {hi_dw[7:0],  lo_dw[63:8]};
+        endcase
+    endfunction
 
-    always_ff @(posedge clk_sys) begin
-        sys_req_tog_meta <= vid_req_tog;
-        sys_req_tog      <= sys_req_tog_meta;
-        if (rst) begin
-            sys_req_tog_prev <= 1'b0;
-            scan_req_sys     <= 1'b0;
-        end else if (sys_req_tog != sys_req_tog_prev) begin
-            sys_req_tog_prev <= sys_req_tog;
-            scan_req_sys     <= 1'b1;
-            scan_y_sys       <= vid_req_y;
-        end else if (vr_st == VR_IDLE && scan_req_sys && !vram_busy) begin
-            scan_req_sys     <= 1'b0;
-        end
-    end
-
-    // Shared single-instance 22-bit BitBLT src/dst address ALU + 3-bit src lane for VR_BLT_SRD
-    wire        blt_use_src_addr = (vr_st == VR_IDLE) &&
-                                   !(blt_rop_const || blt_rop_d_only || (blt_mode[7] && blt_fg_eq_bg && !blt_mode[3]));
-    wire [21:0] blt_alu_base     = blt_use_src_addr ? blt_row_src : blt_row_dst;
-    wire [11:0] blt_alu_off      = (blt_use_src_addr && blt_mode[7]) ? {3'd0, blt_cpx[11:3]} : blt_x;
-    wire        blt_alu_sub      = blt_mode[0] && !(blt_use_src_addr && blt_mode[7]);
-    wire [21:0] blt_alu_addr     = blt_alu_sub ? (blt_alu_base - {10'd0, blt_alu_off})
-                                               : (blt_alu_base + {10'd0, blt_alu_off});
+    // BitBLT Source / Destination Address ALUs, Burst Range & Monochrome Color-Expand Logic
     logic [21:0] blt_pat_src_addr;
     always_comb begin
         if (blt_mode[7]) begin
@@ -532,28 +554,79 @@ module clgd5434_pci_svga (
             endcase
         end
     end
-    wire [21:0] blt_cur_addr     = (blt_use_src_addr && blt_mode[6]) ? blt_pat_src_addr : blt_alu_addr;
-    wire  [2:0] blt_src_lo3      = blt_mode[6] ? (blt_mode[7] ? blt_y[2:0] : blt_x[2:0]) :
-                                   blt_mode[7] ? (blt_row_src[2:0] + blt_cpx[5:3]) :
-                                   blt_mode[0] ? (blt_row_src[2:0] - blt_x[2:0]) : (blt_row_src[2:0] + blt_x[2:0]);
-    wire  [2:0] blt_dst_lo3_fwd  = blt_row_dst[2:0] + blt_x[2:0];
 
-    // Shared single-instance VRAM 64-bit -> 8-bit lane selector, scanline counter, & BitBLT wide fill mux
-    wire  [2:0] blt_rd_lane    = (vr_st == VR_BLT_DRD) ? blt_cur_addr[2:0] : blt_src_lo3;
-    wire  [7:0] blt_vram_byte  = vram_rdata[{3'd0, (3'd7 - blt_rd_lane)}*8 +: 8];
-    wire  [8:0] scan_dw_cnt_p1 = scan_dw_cnt + 9'd1;
-    wire [31:0] blt_fg_lo32    = (blt_mode[5:4] == 2'b00) ? {4{gr1_r}} :
-                                 (blt_mode[5:4] == 2'b01) ? {2{gr1_r, gr17_r}} :
-                                                            {gr1_r, gr17_r, gr19_r, gr21_r};
-    wire [31:0] blt_dwr_lo32   = blt_dwr_fg_wide ? (blt_fg_lo32 ^ {32{blt_rop_inv_s}}) : {4{blt_src_byte}};
-    wire [63:0] blt_dwr_wdata  = {2{blt_dwr_lo32}};
+    wire [21:0] blt_dst_cur     = blt_mode[0] ? (blt_row_dst - {10'd0, blt_x})
+                                              : (blt_row_dst + {10'd0, blt_x});
+    wire [11:0] blt_src_off     = blt_mode[7] ? {3'd0, blt_cpx[11:3]} : blt_x;
+    wire        blt_src_sub     = blt_mode[0] && !blt_mode[7];
+    wire [21:0] blt_src_alu     = blt_src_sub ? (blt_row_src - {10'd0, blt_src_off})
+                                              : (blt_row_src + {10'd0, blt_src_off});
+    wire [21:0] blt_src_cur     = blt_mode[6] ? blt_pat_src_addr : blt_src_alu;
+    wire  [2:0] blt_dst_lo3_fwd = blt_row_dst[2:0] + blt_x[2:0];
 
-    // Clean reset-free 2:1 VRAM write-data register (CPU write vs BitBLT write)
-    wire vram_wdata_cpu_ce = (vr_st == VR_IDLE) && !scan_req_sys && mem_req && mem_we && !vram_busy;
-    wire vram_wdata_blt_ce = (vr_st == VR_BLT_DWR) && !vram_busy;
+    wire [22:0] blt_haz_diff    = blt_mode[0] ? ({1'b0, blt_src_cur} - {1'b0, blt_dst_cur})
+                                              : ({1'b0, blt_dst_cur} - {1'b0, blt_src_cur});
+    wire        blt_wrong_ovlap = !blt_haz_diff[22] && (blt_haz_diff[21:9] == 13'd0) && (|blt_haz_diff[8:0]);
+    wire        blt_can_burst_d = blt_rop_d_only && !(blt_mode[7] && blt_mode[3]);
+    wire        blt_can_burst_s = !blt_mode[7] && !blt_mode[6] && blt_rop_s_only && !blt_wrong_ovlap;
+
+    wire [11:0] blt_rem_m1      = blt_w_m1 - blt_x;
+    wire  [8:0] blt_chunk_m1    = (blt_rem_m1 > 12'd503) ? 9'd503 : blt_rem_m1[8:0];
+    wire [21:0] blt_d_lo        = blt_mode[0] ? (blt_dst_cur - {13'd0, blt_chunk_m1}) : blt_dst_cur;
+    wire [21:0] blt_s_lo_raw    = blt_mode[0] ? (blt_src_cur - {13'd0, blt_chunk_m1}) : blt_src_cur;
+    wire [21:0] blt_s_lo        = blt_can_burst_d ? blt_d_lo : blt_s_lo_raw;
+    wire  [2:0] blt_d_hi_lo3    = blt_d_lo[2:0] + blt_chunk_m1[2:0];
+    wire  [9:0] blt_s_span      = {7'd0, blt_s_lo[2:0]} + {1'b0, blt_chunk_m1};
+    wire  [9:0] blt_d_span      = {7'd0, blt_d_lo[2:0]} + {1'b0, blt_chunk_m1};
+    wire  [6:0] blt_s_dws_calc  = blt_s_span[9:3] + 7'd1;
+    wire  [6:0] blt_d_dws_calc  = blt_d_span[9:3] + 7'd1;
+
+    wire  [7:0] blt_b_cur_be    = ((blt_b_dst_idx == 7'd0)                  ? blt_b_first_be : 8'hFF) &
+                                  ((blt_b_dst_idx == (blt_b_dst_dws - 7'd1))? blt_b_last_be  : 8'hFF);
+    wire [63:0] blt_b_shifted   = barrel_shift_dw(blt_b_prev_dw, blt_buf_q, blt_b_shift);
+    wire [63:0] blt_b_wdata     = blt_b_inv ? (~blt_b_shifted) : blt_b_shifted;
+
+    wire  [5:0] mono_bit_pos    = {blt_src_cur[2:0], blt_cpx[2:0]};
+    wire  [5:0] mono_px_span_m1 = (blt_mode[5:4] == 2'b00) ? 6'd7 :
+                                  (blt_mode[5:4] == 2'b01) ? 6'd3 : 6'd1;
+    wire        mono_wide_fits  = ({1'b0, mono_bit_pos} + {1'b0, mono_px_span_m1}) <= 7'd63;
+    wire        mono_cache_hit  = mono_dw_valid && (mono_dw_addr == blt_src_cur[21:3]);
+    wire [63:0] mono_shl        = mono_dw_data << mono_bit_pos;
+    wire        _unused_mshl    = &{1'b0, mono_shl[55:0]};
+
+    logic [63:0] mono_wide_comb;
+    always_comb begin
+        for (int lane = 0; lane < 8; lane++) begin
+            logic [2:0] p_off;
+            logic       mb;
+            logic [7:0] raw_b;
+            unique case (blt_mode[5:4])
+                2'b00:   p_off = lane[2:0];
+                2'b01:   p_off = {1'b0, lane[2:1]};
+                default: p_off = {2'b00, lane[2]};
+            endcase
+            mb    = mono_shl[{3'b111, ~p_off}];
+            raw_b = mb ? blt_fg_byte(blt_mode[5:4], lane[1:0])
+                       : blt_bg_byte(blt_mode[5:4], lane[1:0]);
+            mono_wide_comb[(7 - lane)*8 +: 8] = blt_rop_inv_s ? (~raw_b) : raw_b;
+        end
+    end
+
+    wire  [2:0] blt_rd_lane     = (vr_st == VR_BLT_DRD) ? blt_dst_cur[2:0] : blt_src_cur[2:0];
+    wire  [7:0] blt_vram_byte   = vram_rdata[{3'd0, (3'd7 - blt_rd_lane)}*8 +: 8];
+    wire [31:0] blt_fg_lo32     = (blt_mode[5:4] == 2'b00) ? {4{gr1_r}} :
+                                  (blt_mode[5:4] == 2'b01) ? {2{gr1_r, gr17_r}} :
+                                                             {gr1_r, gr17_r, gr19_r, gr21_r};
+    wire [31:0] blt_dwr_lo32    = blt_dwr_fg_wide ? (blt_fg_lo32 ^ {32{blt_rop_inv_s}}) : {4{blt_src_byte}};
+    wire [63:0] blt_dwr_wdata   = blt_dwr_mono_wide ? blt_mono_wide_r : {2{blt_dwr_lo32}};
+    wire [63:0] blt_wdata_mux   = (vr_st == VR_BLT_BWR) ? blt_b_wdata : blt_dwr_wdata;
+
+    // Clean reset-free VRAM write-data register (CPU write vs BitBLT write)
+    wire vram_wdata_cpu_ce = (vr_st == VR_IDLE) && mem_req && mem_we && !vram_busy;
+    wire vram_wdata_blt_ce = ((vr_st == VR_BLT_DWR) && !vram_busy) || blt_bwr_step;
     always_ff @(posedge clk_sys) begin
         if (vram_wdata_cpu_ce || vram_wdata_blt_ce)
-            vram_wdata <= vram_wdata_blt_ce ? blt_dwr_wdata : mem_wdata;
+            vram_wdata <= vram_wdata_blt_ce ? blt_wdata_mux : mem_wdata;
     end
 
     // -----------------------------------------------------------------------
@@ -605,12 +678,14 @@ module clgd5434_pci_svga (
             dac_rcomp       <= 2'd0;
             cur_pal_bg      <= 18'h00000;
             cur_pal_fg      <= 18'h3FFFF;
-            blt_rop_tt      <= 4'b0000;
-            blt_busy        <= 1'b0;
-            blt_dwr_wide    <= 1'b0;
-            blt_dwr_fg_wide <= 1'b0;
-            blt_eol_src     <= 1'b0;
-            vr_st           <= VR_IDLE;
+            blt_rop_tt        <= 4'b0000;
+            blt_busy          <= 1'b0;
+            blt_dwr_wide      <= 1'b0;
+            blt_dwr_fg_wide   <= 1'b0;
+            blt_dwr_mono_wide <= 1'b0;
+            blt_eol_src       <= 1'b0;
+            mono_dw_valid     <= 1'b0;
+            vr_st             <= VR_IDLE;
             vram_rd         <= 1'b0;
             vram_we         <= 1'b0;
             cur_refreshed_this_vbl <= 1'b0;
@@ -759,20 +834,23 @@ module clgd5434_pci_svga (
                         end
                         if (gc_idx == 8'h31) begin
                             if (io_wdata[2] && vr_st == VR_IDLE) begin
-                                blt_busy        <= 1'b0;
-                                blt_dwr_wide    <= 1'b0;
-                                blt_dwr_fg_wide <= 1'b0;
-                                blt_eol_src     <= 1'b0;
+                                blt_busy          <= 1'b0;
+                                blt_dwr_wide      <= 1'b0;
+                                blt_dwr_fg_wide   <= 1'b0;
+                                blt_dwr_mono_wide <= 1'b0;
+                                blt_eol_src       <= 1'b0;
+                                mono_dw_valid     <= 1'b0;
                             end else if (io_wdata[1] && !blt_busy) begin
-                                // Start 2D BitBLT!
-                                blt_busy        <= 1'b1;
-                                blt_dwr_wide    <= 1'b0;
-                                blt_dwr_fg_wide <= 1'b0;
-                                blt_eol_src     <= 1'b0;
-                                blt_x           <= 12'd0;
-                                blt_y           <= 11'd0;
-                                blt_row_dst     <= {gr42_r[5:0], gr41_r, gr40_r};
-                                blt_row_src     <= {gr46_r[5:0], gr45_r, gr44_r};
+                                blt_busy          <= 1'b1;
+                                blt_dwr_wide      <= 1'b0;
+                                blt_dwr_fg_wide   <= 1'b0;
+                                blt_dwr_mono_wide <= 1'b0;
+                                blt_eol_src       <= 1'b0;
+                                mono_dw_valid     <= 1'b0;
+                                blt_x             <= 12'd0;
+                                blt_y             <= 11'd0;
+                                blt_row_dst       <= {gr42_r[5:0], gr41_r, gr40_r};
+                                blt_row_src       <= {gr46_r[5:0], gr45_r, gr44_r};
                             end
                         end
                     end
@@ -814,24 +892,7 @@ module clgd5434_pci_svga (
                     vram_rd <= 1'b0;
                     vram_we <= 1'b0;
 
-                    if (scan_req_sys && !vram_busy) begin
-                        logic [21:0] line_byte_addr;
-                        logic  [7:0] w_dw;
-                        logic  [8:0] tot_dw;
-                        line_byte_addr = fb_start_byte + (22'(scan_y_sys) * 22'(line_pitch_bytes));
-                        w_dw = active_width[10:3];
-                        unique case (bpp_mode)
-                            3'd1, 3'd2: tot_dw = {w_dw, 1'b0};
-                            3'd3:       tot_dw = {w_dw, 1'b0} + {1'b0, w_dw};
-                            3'd4:       tot_dw = {w_dw[6:0], 2'b00};
-                            default:    tot_dw = {1'b0, w_dw};
-                        endcase
-                        scan_buf_sel    <= scan_y_sys[0];
-                        scan_dw_cnt     <= 9'd0;
-                        scan_dw_total   <= (tot_dw == 9'd0) ? 9'd80 : tot_dw;
-                        scan_next_waddr <= line_byte_addr[21:3];
-                        vr_st           <= VR_SCAN_NEXT;
-                    end else if (mem_req && !vram_busy) begin
+                    if (mem_req && !vram_busy) begin
                         logic [21:0] eff_off;
                         eff_off        = translate_vram_offset(mem_is_legacy, mem_offset);
                         vram_burstcnt  <= 8'd1;
@@ -839,6 +900,7 @@ module clgd5434_pci_svga (
                         vram_be        <= mem_be;
                         if (mem_we) begin
                             if (eff_off[21:14] == 8'h7F) cur_dirty <= 1'b1;
+                            mono_dw_valid <= 1'b0;
                             vram_we       <= 1'b1;
                             cpu_mem_ack_r <= 1'b1;
                             vr_st         <= VR_WR_WAIT;
@@ -858,20 +920,31 @@ module clgd5434_pci_svga (
                                    ((blt_mode[5:4] == 2'b00) ||
                                     (blt_mode[5:4] == 2'b01 && blt_x[0] == 1'b0) ||
                                     (blt_mode[5:4] == 2'b11 && blt_x[1:0] == 2'b00));
-                        blt_dwr_wide    <= 1'b0;
-                        blt_dwr_fg_wide <= 1'b0;
+                        blt_dwr_wide      <= 1'b0;
+                        blt_dwr_fg_wide   <= 1'b0;
+                        blt_dwr_mono_wide <= 1'b0;
 
                         if (blt_rop_const) begin
                             blt_src_byte <= blt_rop_tt[0] ? 8'hFF : 8'h00;
                             blt_dwr_wide <= can_wide;
                             vr_st        <= VR_BLT_DWR;
-                        end else if (blt_rop_d_only) begin
-                            blt_src_byte   <= 8'h00;
-                            vram_rd        <= 1'b1;
-                            vram_burstcnt  <= 8'd1;
-                            vram_word_addr <= blt_cur_addr[21:3];
-                            vram_be        <= 8'hFF;
-                            vr_st          <= VR_BLT_DRD;
+                        end else if (blt_can_burst_d || blt_can_burst_s) begin
+                            blt_b_rd_cnt      <= 7'd0;
+                            blt_b_src_dws     <= blt_s_dws_calc;
+                            blt_b_dst_dws     <= blt_d_dws_calc;
+                            blt_b_dst_idx     <= 7'd0;
+                            blt_b_dst_w0      <= blt_d_lo[21:3];
+                            blt_b_chunk_bytes <= {3'd0, blt_chunk_m1} + 12'd1;
+                            blt_b_first_be    <= 8'hFF >> blt_d_lo[2:0];
+                            blt_b_last_be     <= 8'hFF << (3'd7 - blt_d_hi_lo3);
+                            blt_b_shift       <= blt_s_lo[2:0] - blt_d_lo[2:0];
+                            blt_b_s_ge_d      <= (blt_s_lo[2:0] >= blt_d_lo[2:0]);
+                            blt_b_inv         <= blt_can_burst_d ? (blt_rop_tt == 4'b0101) : blt_rop_inv_s;
+                            vram_rd           <= 1'b1;
+                            vram_burstcnt     <= {1'b0, blt_s_dws_calc};
+                            vram_word_addr    <= blt_s_lo[21:3];
+                            vram_be           <= 8'hFF;
+                            vr_st             <= VR_BLT_BRD;
                         end else if (blt_mode[7] && blt_fg_eq_bg && !blt_mode[3]) begin
                             if (blt_rop_s_only) begin
                                 blt_src_byte    <= blt_rop_inv_s ? (~sh_blt_fg) : sh_blt_fg;
@@ -882,21 +955,49 @@ module clgd5434_pci_svga (
                                 blt_src_byte   <= sh_blt_fg;
                                 vram_rd        <= 1'b1;
                                 vram_burstcnt  <= 8'd1;
-                                vram_word_addr <= blt_cur_addr[21:3];
+                                vram_word_addr <= blt_dst_cur[21:3];
+                                vram_be        <= 8'hFF;
+                                vr_st          <= VR_BLT_DRD;
+                            end
+                        end else if (blt_mode[7] && !blt_mode[6] && mono_cache_hit) begin
+                            logic       mbit, skip_px;
+                            logic [7:0] exp_b;
+                            mbit    = mono_shl[63];
+                            skip_px = blt_mode[3] && !mbit;
+                            exp_b   = mbit ? sh_blt_fg : sh_blt_bg;
+
+                            if (!blt_mode[3] && blt_rop_s_only && !blt_mode[0] && can_wide && mono_wide_fits) begin
+                                blt_mono_wide_r   <= mono_wide_comb;
+                                blt_dwr_wide      <= 1'b1;
+                                blt_dwr_mono_wide <= 1'b1;
+                                vr_st             <= VR_BLT_DWR;
+                            end else if (skip_px) begin
+                                blt_adv_en   = 1'b1;
+                                blt_adv_step = 12'd1;
+                                vr_st        <= VR_WR_WAIT;
+                            end else if (blt_rop_s_only) begin
+                                blt_src_byte <= blt_rop_inv_s ? (~exp_b) : exp_b;
+                                vr_st        <= VR_BLT_DWR;
+                            end else begin
+                                blt_src_byte   <= exp_b;
+                                vram_rd        <= 1'b1;
+                                vram_burstcnt  <= 8'd1;
+                                vram_word_addr <= blt_dst_cur[21:3];
                                 vram_be        <= 8'hFF;
                                 vr_st          <= VR_BLT_DRD;
                             end
                         end else begin
                             vram_rd        <= 1'b1;
                             vram_burstcnt  <= 8'd1;
-                            vram_word_addr <= blt_cur_addr[21:3];
+                            vram_word_addr <= blt_src_cur[21:3];
                             vram_be        <= 8'hFF;
                             vr_st          <= VR_BLT_SRD;
                         end
                     end else if (blt_busy && blt_mode[2]) begin
-                        blt_busy        <= 1'b0;
-                        blt_dwr_wide    <= 1'b0;
-                        blt_dwr_fg_wide <= 1'b0;
+                        blt_busy          <= 1'b0;
+                        blt_dwr_wide      <= 1'b0;
+                        blt_dwr_fg_wide   <= 1'b0;
+                        blt_dwr_mono_wide <= 1'b0;
                     end
                 end
 
@@ -905,39 +1006,6 @@ module clgd5434_pci_svga (
                     if (vram_rvalid) begin
                         vram_rd <= 1'b0;
                         vr_st   <= VR_IDLE;
-                    end
-                end
-
-                VR_SCAN_WAIT: begin
-                    if (!vram_busy) vram_rd <= 1'b0;
-                    if (vram_rvalid) begin
-                        if (scan_dw_cnt_p1 >= scan_dw_total) begin
-                            vram_rd <= 1'b0;
-                            vr_st   <= VR_IDLE;
-                        end else if (scan_chunk_rem <= 8'd1) begin
-                            scan_dw_cnt <= scan_dw_cnt_p1;
-                            vram_rd     <= 1'b0;
-                            vr_st       <= VR_SCAN_NEXT;
-                        end else begin
-                            scan_dw_cnt    <= scan_dw_cnt_p1;
-                            scan_chunk_rem <= scan_chunk_rem - 8'd1;
-                        end
-                    end
-                end
-
-                VR_SCAN_NEXT: begin
-                    if (!vram_busy) begin
-                        logic [8:0] rem_dw;
-                        logic [7:0] chunk_dw;
-                        rem_dw   = scan_dw_total - scan_dw_cnt;
-                        chunk_dw = (rem_dw > 9'd64) ? 8'd64 : rem_dw[7:0];
-                        scan_chunk_rem  <= chunk_dw;
-                        scan_next_waddr <= scan_next_waddr + {11'd0, chunk_dw};
-                        vram_rd         <= 1'b1;
-                        vram_burstcnt   <= chunk_dw;
-                        vram_word_addr  <= scan_next_waddr;
-                        vram_be         <= 8'hFF;
-                        vr_st           <= VR_SCAN_WAIT;
                     end
                 end
 
@@ -974,6 +1042,11 @@ module clgd5434_pci_svga (
                         logic       mono_bit, skip_px;
                         vram_rd <= 1'b0;
                         if (blt_mode[7]) begin
+                            if (!blt_mode[6]) begin
+                                mono_dw_valid <= 1'b1;
+                                mono_dw_addr  <= vram_word_addr;
+                                mono_dw_data  <= vram_rdata;
+                            end
                             mono_bit = blt_mode[6] ? blt_vram_byte[~blt_px[2:0]] : blt_vram_byte[~blt_cpx[2:0]];
                             skip_px  = blt_mode[3] && !mono_bit;
                             exp_b    = mono_bit ? sh_blt_fg : sh_blt_bg;
@@ -993,7 +1066,7 @@ module clgd5434_pci_svga (
                             blt_src_byte   <= exp_b;
                             vram_rd        <= 1'b1;
                             vram_burstcnt  <= 8'd1;
-                            vram_word_addr <= blt_cur_addr[21:3];
+                            vram_word_addr <= blt_dst_cur[21:3];
                             vram_be        <= 8'hFF;
                             vr_st          <= VR_BLT_DRD;
                         end
@@ -1011,20 +1084,71 @@ module clgd5434_pci_svga (
 
                 VR_BLT_DWR: begin
                     if (!vram_busy) begin
+                        if (blt_dst_cur[21:3] == mono_dw_addr)
+                            mono_dw_valid <= 1'b0;
                         vram_we        <= 1'b1;
                         vram_burstcnt  <= 8'd1;
-                        vram_word_addr <= blt_cur_addr[21:3];
+                        vram_word_addr <= blt_dst_cur[21:3];
                         if (blt_dwr_wide) begin
                             blt_adv_step = 12'd8;
                             vram_be      <= 8'hFF;
                         end else begin
                             blt_adv_step = 12'd1;
-                            vram_be      <= (8'h80 >> blt_cur_addr[2:0]);
+                            vram_be      <= (8'h80 >> blt_dst_cur[2:0]);
                         end
-                        blt_dwr_wide    <= 1'b0;
-                        blt_dwr_fg_wide <= 1'b0;
-                        blt_adv_en      = 1'b1;
-                        vr_st           <= VR_WR_WAIT;
+                        blt_dwr_wide      <= 1'b0;
+                        blt_dwr_fg_wide   <= 1'b0;
+                        blt_dwr_mono_wide <= 1'b0;
+                        blt_adv_en        = 1'b1;
+                        vr_st             <= VR_WR_WAIT;
+                    end
+                end
+
+                VR_BLT_BRD: begin
+                    if (!vram_busy) vram_rd <= 1'b0;
+                    if (vram_rvalid) begin
+                        if ((blt_b_rd_cnt + 7'd1) >= blt_b_src_dws) begin
+                            vram_rd         <= 1'b0;
+                            blt_buf_cur_idx <= 6'd0;
+                            vr_st           <= VR_BLT_BPREP1;
+                        end else begin
+                            blt_b_rd_cnt <= blt_b_rd_cnt + 7'd1;
+                        end
+                    end
+                end
+
+                VR_BLT_BPREP1: begin
+                    if (blt_b_s_ge_d) begin
+                        vr_st <= VR_BLT_BPREP2;
+                    end else begin
+                        blt_b_dst_idx <= 7'd0;
+                        vr_st         <= VR_BLT_BWR;
+                    end
+                end
+
+                VR_BLT_BPREP2: begin
+                    blt_b_prev_dw   <= blt_buf_q;
+                    blt_buf_cur_idx <= 6'd1;
+                    blt_b_dst_idx   <= 7'd0;
+                    vr_st           <= VR_BLT_BWR;
+                end
+
+                VR_BLT_BWR: begin
+                    if (!vram_we || !vram_busy) begin
+                        if (blt_b_dst_idx < blt_b_dst_dws) begin
+                            vram_we         <= 1'b1;
+                            vram_burstcnt   <= 8'd1;
+                            vram_word_addr  <= blt_b_dst_w0 + {12'd0, blt_b_dst_idx};
+                            vram_be         <= blt_b_cur_be;
+                            blt_b_prev_dw   <= blt_buf_q;
+                            blt_buf_cur_idx <= blt_buf_cur_idx + 6'd1;
+                            blt_b_dst_idx   <= blt_b_dst_idx + 7'd1;
+                        end else begin
+                            vram_we      <= 1'b0;
+                            blt_adv_en   = 1'b1;
+                            blt_adv_step = blt_b_chunk_bytes;
+                            vr_st        <= VR_WR_WAIT;
+                        end
                     end
                 end
 
@@ -1064,30 +1188,216 @@ module clgd5434_pci_svga (
     end
 
     // -----------------------------------------------------------------------
-    // 5. Pixel Clock Scanout & Hardware Cursor Compositor (clk_vid = 50 MHz)
+    // 4b. Direct 100 MHz clk_ddr Scanline Prefetch DMA -> Dual-Clock line_buf
     // -----------------------------------------------------------------------
-    // Adaptive CE_PIXEL divider & ~60.0 Hz VESA blanking totals from 50 MHz clk_vid:
-    //   <= 640px  -> /2 = 25.0 MHz (794 x 525 -> 640x480 @ 59.97 Hz)
-    //   641..800  -> /1 = 50.0 MHz (1040 x 801 -> 800x600 @ 60.02 Hz)
-    //   >  800px  -> /1 = 50.0 MHz (1024x768 / 1152x864 / 1280x1024 scaled via ascal)
-    // Synchronize clk_sys reset & display geometry into clk_vid
     logic        rst_sys_r, sys_blank_r;
     logic [10:0] sys_w_r, sys_h_r;
+    (* syn_encoding = "user" *)
     logic  [2:0] sys_bpp_r;
+    logic [21:0] sys_fb_start_r;
+    logic [12:0] sys_pitch_r;
     always_ff @(posedge clk_sys) begin
         rst_sys_r <= rst;
         if (rst) begin
-            sys_w_r     <= 11'd640;
-            sys_h_r     <= 11'd480;
-            sys_bpp_r   <= 3'd0;
-            sys_blank_r <= 1'b1;
+            sys_w_r        <= 11'd640;
+            sys_h_r        <= 11'd480;
+            sys_bpp_r      <= 3'd0;
+            sys_blank_r    <= 1'b1;
+            sys_fb_start_r <= 22'd0;
+            sys_pitch_r    <= 13'd640;
         end else begin
-            sys_w_r     <= active_width;
-            sys_h_r     <= active_height;
-            sys_bpp_r   <= bpp_mode;
-            sys_blank_r <= sr1_blank | ~pci_mem_en;
+            sys_w_r        <= active_width;
+            sys_h_r        <= active_height;
+            sys_bpp_r      <= bpp_mode;
+            sys_blank_r    <= sr1_blank | ~pci_mem_en;
+            sys_fb_start_r <= fb_start_byte;
+            sys_pitch_r    <= line_pitch_bytes;
         end
     end
+
+    logic [10:0] vid_req_y;
+    logic        vid_req_half;
+    logic        vid_req_tog;
+
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [21:0] fb_ddr_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [12:0] pitch_ddr_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [10:0] w_ddr_meta;
+    (* syn_encoding = "user", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic  [2:0] bpp_ddr_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        scan_tog_ddr_meta, scan_half_ddr_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [10:0] scan_y_ddr_meta;
+
+    logic [21:0] fb_ddr_sync, fb_ddr_prev, ddr_fb_start;
+    logic [12:0] pitch_ddr_sync, pitch_ddr_prev, ddr_pitch;
+    logic [10:0] w_ddr_sync, w_ddr_prev, ddr_w;
+    (* syn_encoding = "user" *)
+    logic  [2:0] bpp_ddr_sync, bpp_ddr_prev, ddr_bpp;
+
+    logic        scan_tog_ddr_sync, scan_tog_ddr_d1, scan_tog_ddr_prev;
+    logic        scan_half_ddr_sync;
+    logic [10:0] scan_y_ddr_sync;
+
+    typedef enum logic [1:0] {
+        SCAN_IDLE = 2'd0,
+        SCAN_NEXT = 2'd1,
+        SCAN_WAIT = 2'd2
+    } scan_st_t;
+
+    scan_st_t    scan_st;
+    logic        scan_pend_req, scan_pend_half;
+    logic [10:0] scan_pend_y;
+    logic        scan_buf_sel;
+    logic  [8:0] scan_dw_cnt;
+    logic  [9:0] scan_dw_total;
+    logic [18:0] scan_next_waddr;
+    logic  [7:0] scan_chunk_rem;
+
+    wire  [9:0] scan_dw_cnt_p1  = {1'b0, scan_dw_cnt} + 10'd1;
+    wire        scan_ddr_we_now = !rst_ddr && (scan_st == SCAN_WAIT) && scan_ddr_rvalid;
+
+    always_ff @(posedge clk_ddr) begin
+        if (scan_ddr_we_now)
+            line_buf[{scan_buf_sel, scan_dw_cnt}] <= scan_ddr_rdata;
+    end
+
+    always_ff @(posedge clk_ddr) begin
+        fb_ddr_meta        <= sys_fb_start_r;
+        pitch_ddr_meta     <= sys_pitch_r;
+        w_ddr_meta         <= sys_w_r;
+        bpp_ddr_meta       <= sys_bpp_r;
+
+        fb_ddr_sync        <= fb_ddr_meta;
+        pitch_ddr_sync     <= pitch_ddr_meta;
+        w_ddr_sync         <= w_ddr_meta;
+        bpp_ddr_sync       <= bpp_ddr_meta;
+
+        fb_ddr_prev        <= fb_ddr_sync;
+        pitch_ddr_prev     <= pitch_ddr_sync;
+        w_ddr_prev         <= w_ddr_sync;
+        bpp_ddr_prev       <= bpp_ddr_sync;
+
+        scan_tog_ddr_meta  <= vid_req_tog;
+        scan_tog_ddr_sync  <= scan_tog_ddr_meta;
+        scan_tog_ddr_d1    <= scan_tog_ddr_sync;
+
+        scan_y_ddr_meta    <= vid_req_y;
+        scan_y_ddr_sync    <= scan_y_ddr_meta;
+        scan_half_ddr_meta <= vid_req_half;
+        scan_half_ddr_sync <= scan_half_ddr_meta;
+
+        if (rst_ddr) begin
+            ddr_fb_start      <= 22'd0;
+            ddr_pitch         <= 13'd640;
+            ddr_w             <= 11'd640;
+            ddr_bpp           <= 3'd0;
+            scan_tog_ddr_prev <= scan_tog_ddr_d1;
+            scan_pend_req     <= 1'b0;
+            scan_pend_half    <= 1'b0;
+            scan_pend_y       <= 11'd0;
+            scan_st           <= SCAN_IDLE;
+            scan_ddr_rd       <= 1'b0;
+            scan_ddr_burstcnt <= 8'd1;
+            scan_ddr_waddr    <= 19'd0;
+            scan_buf_sel      <= 1'b0;
+            scan_dw_cnt       <= 9'd0;
+            scan_dw_total     <= 10'd80;
+            scan_next_waddr   <= 19'd0;
+            scan_chunk_rem    <= 8'd0;
+        end else begin
+            if ({fb_ddr_sync, pitch_ddr_sync, w_ddr_sync, bpp_ddr_sync} ==
+                {fb_ddr_prev, pitch_ddr_prev, w_ddr_prev, bpp_ddr_prev}) begin
+                ddr_fb_start <= fb_ddr_sync;
+                ddr_pitch    <= pitch_ddr_sync;
+                ddr_w        <= w_ddr_sync;
+                ddr_bpp      <= bpp_ddr_sync;
+            end
+
+            if (scan_tog_ddr_d1 != scan_tog_ddr_prev) begin
+                scan_tog_ddr_prev <= scan_tog_ddr_d1;
+                scan_pend_req     <= 1'b1;
+                scan_pend_y       <= scan_y_ddr_sync;
+                scan_pend_half    <= scan_half_ddr_sync;
+            end
+
+            unique case (scan_st)
+                SCAN_IDLE: begin
+                    scan_ddr_rd <= 1'b0;
+                    if (scan_pend_req) begin
+                        logic [21:0] line_byte_addr;
+                        logic  [7:0] w_dw;
+                        logic  [9:0] tot_dw;
+                        line_byte_addr = ddr_fb_start + (22'(scan_pend_y) * 22'(ddr_pitch));
+                        w_dw = ddr_w[10:3];
+                        unique case (ddr_bpp)
+                            3'd1, 3'd2: tot_dw = {1'b0, w_dw, 1'b0};
+                            3'd3:       tot_dw = {1'b0, w_dw, 1'b0} + {2'b00, w_dw};
+                            3'd4:       tot_dw = {w_dw, 2'b00};
+                            default:    tot_dw = {2'b00, w_dw};
+                        endcase
+                        if (scan_tog_ddr_d1 == scan_tog_ddr_prev)
+                            scan_pend_req <= 1'b0;
+                        scan_dw_cnt <= 9'd0;
+                        if (tot_dw > 10'd512) begin
+                            scan_buf_sel    <= scan_pend_half;
+                            scan_dw_total   <= scan_pend_half ? (tot_dw - 10'd512) : 10'd512;
+                            scan_next_waddr <= scan_pend_half ? (line_byte_addr[21:3] + 19'd512) : line_byte_addr[21:3];
+                        end else begin
+                            scan_buf_sel    <= scan_pend_y[0];
+                            scan_dw_total   <= (tot_dw == 10'd0) ? 10'd80 : tot_dw;
+                            scan_next_waddr <= line_byte_addr[21:3];
+                        end
+                        scan_st <= SCAN_NEXT;
+                    end
+                end
+
+                SCAN_NEXT: begin
+                    logic [9:0] rem_dw;
+                    logic [7:0] chunk_dw;
+                    rem_dw   = scan_dw_total - {1'b0, scan_dw_cnt};
+                    chunk_dw = (rem_dw > 10'd64) ? 8'd64 : rem_dw[7:0];
+                    scan_chunk_rem    <= chunk_dw;
+                    scan_next_waddr   <= scan_next_waddr + {11'd0, chunk_dw};
+                    scan_ddr_rd       <= 1'b1;
+                    scan_ddr_burstcnt <= chunk_dw;
+                    scan_ddr_waddr    <= scan_next_waddr;
+                    scan_st           <= SCAN_WAIT;
+                end
+
+                SCAN_WAIT: begin
+                    if (!scan_ddr_busy) scan_ddr_rd <= 1'b0;
+                    if (scan_ddr_rvalid) begin
+                        if (scan_dw_cnt_p1 >= scan_dw_total) begin
+                            scan_ddr_rd <= 1'b0;
+                            scan_st     <= SCAN_IDLE;
+                        end else if (scan_chunk_rem <= 8'd1) begin
+                            scan_dw_cnt <= scan_dw_cnt_p1[8:0];
+                            scan_ddr_rd <= 1'b0;
+                            scan_st     <= SCAN_NEXT;
+                        end else begin
+                            scan_dw_cnt    <= scan_dw_cnt_p1[8:0];
+                            scan_chunk_rem <= scan_chunk_rem - 8'd1;
+                        end
+                    end
+                end
+
+                default: scan_st <= SCAN_IDLE;
+            endcase
+        end
+    end
+
+    // -----------------------------------------------------------------------
+    // 5. Pixel Clock Scanout & Hardware Cursor Compositor (clk_vid = 75 MHz)
+    // -----------------------------------------------------------------------
+    // Adaptive CE_PIXEL divider & VESA blanking totals from 75 MHz clk_vid:
+    //   <= 640px   -> /3 = 25.0 MHz (794 x 525   -> 640x480   @ 59.97 Hz)
+    //   641..800   -> /2 = 37.5 MHz (960 x 651   -> 800x600   @ 60.00 Hz)
+    //   801..1024  -> /1 = 75.0 MHz (1264 x 989  -> 1024x768  @ 60.00 Hz)
+    //   >  1024px  -> /1 = 75.0 MHz (1400 x 1048 -> 1280x1024 @ 51.12 Hz)
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic        rst_vid_meta;
@@ -1099,14 +1409,23 @@ module clgd5434_pci_svga (
 
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic [10:0] w_vid_meta, h_vid_meta;
-    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    (* syn_encoding = "user", altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic  [2:0] bpp_vid_meta;
     (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
     logic        blank_vid_meta;
 
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic        hwc_en_vid_meta, hwc_64_vid_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [10:0] cur_x_vid_meta, cur_y_vid_meta;
+    (* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+    logic [17:0] cur_bg_vid_meta, cur_fg_vid_meta;
+
     logic [10:0] w_vid_sync, h_vid_sync, w_vid_prev, h_vid_prev, w_vid_pend, h_vid_pend;
+    (* syn_encoding = "user" *)
     logic  [2:0] bpp_vid_sync, bpp_vid_prev, bpp_vid_pend;
     logic [10:0] w_vid, h_vid;
+    (* syn_encoding = "user" *)
     logic  [2:0] bpp_vid;
     logic        blank_screen_vid;
     logic        hwc_en_vid, hwc_64_vid;
@@ -1138,22 +1457,35 @@ module clgd5434_pci_svga (
             bpp_vid_pend <= bpp_vid_sync;
         end
 
-        hwc_en_vid       <= hwc_en;
-        hwc_64_vid       <= hwc_64x64;
-        cur_x_vid        <= cursor_x;
-        cur_y_vid        <= cursor_y;
-        cur_bg_vid       <= cur_pal_bg;
-        cur_fg_vid       <= cur_pal_fg;
+        hwc_en_vid_meta  <= hwc_en;
+        hwc_64_vid_meta  <= hwc_64x64;
+        cur_x_vid_meta   <= cursor_x;
+        cur_y_vid_meta   <= cursor_y;
+        cur_bg_vid_meta  <= cur_pal_bg;
+        cur_fg_vid_meta  <= cur_pal_fg;
+
+        hwc_en_vid       <= hwc_en_vid_meta;
+        hwc_64_vid       <= hwc_64_vid_meta;
+        cur_x_vid        <= cur_x_vid_meta;
+        cur_y_vid        <= cur_y_vid_meta;
+        cur_bg_vid       <= cur_bg_vid_meta;
+        cur_fg_vid       <= cur_fg_vid_meta;
     end
 
     logic [1:0]  pdiv;
     logic [11:0] hx, vy;
-    wire         vid_is_640  = (w_vid <= 11'd640);
-    wire         vid_is_800  = !vid_is_640 && (w_vid <= 11'd800);
-    wire [1:0]   pix_div_max = vid_is_640 ? 2'd1 : 2'd0;
-    wire         ce_step     = (pdiv >= pix_div_max);
-    wire [7:0]   hx_blank_m1 = vid_is_640 ? 8'd153 : (vid_is_800 ? 8'd239 : 8'd159);
-    wire [7:0]   vy_blank_m1 = vid_is_800 ? 8'd200 : 8'd44;
+    wire         vid_is_640    = (w_vid <= 11'd640);
+    wire         vid_is_800    = !vid_is_640 && (w_vid <= 11'd800);
+    wire         vid_is_1024   = !vid_is_640 && !vid_is_800 && (w_vid <= 11'd1024);
+    wire [1:0]   pix_div_max   = vid_is_640 ? 2'd2 : (vid_is_800 ? 2'd1 : 2'd0);
+    wire         ce_step       = (pdiv >= pix_div_max);
+    wire [7:0]   hx_blank_m1   = vid_is_640  ? 8'd153 :
+                                 vid_is_800  ? 8'd159 :
+                                 vid_is_1024 ? 8'd239 : 8'd119;
+    wire [7:0]   vy_blank_m1   = vid_is_640  ? 8'd44  :
+                                 vid_is_800  ? 8'd50  :
+                                 vid_is_1024 ? 8'd220 : 8'd23;
+    wire         vid_wide_line = (bpp_vid == 3'd4) && (w_vid > 11'd1024);
 
     // Relative-offset differences replace 6x12b adders & 10x12b comparators on clk_vid
     wire [12:0] hx_over     = {1'b0, hx} - {2'b00, w_vid};
@@ -1181,9 +1513,11 @@ module clgd5434_pci_svga (
     wire        cur_y_in_s0  = (cur_dy_full[11:6] == 6'd0) && (hwc_64_vid || !cur_dy_full[5]);
     wire  [5:0] cur_raddr_s0 = hwc_64_vid ? cur_dy_s0 : {2'b00, cur_dy_s0[4:1]};
 
+    wire        line_buf_hi  = vid_wide_line ? pix_byte_off[12] : vy[0];
+
     always_ff @(posedge clk_vid) begin
         if (ce_step) begin
-            vid_dw_q     <= line_buf[{vy[0], pix_byte_off[11:3]}];
+            vid_dw_q     <= line_buf[{line_buf_hi, pix_byte_off[11:3]}];
             vid_cur_p0_q <= cur_buf_p0[cur_raddr_s0];
             vid_cur_p1_q <= cur_buf_p1[cur_raddr_s0];
         end
@@ -1230,9 +1564,11 @@ module clgd5434_pci_svga (
             h_vid       <= 11'd480;
             bpp_vid     <= 3'd0;
             pdiv        <= 2'd0;
-            hx          <= 12'd0;
-            vy          <= 12'd0;
-            vid_req_tog <= 1'b0;
+            hx           <= 12'd0;
+            vy           <= 12'd0;
+            vid_req_y    <= 11'd0;
+            vid_req_half <= 1'b0;
+            vid_req_tog  <= 1'b0;
             ce_pixel    <= 1'b0;
             vga_r       <= 8'h00;
             vga_g       <= 8'h00;
@@ -1260,13 +1596,33 @@ module clgd5434_pci_svga (
                 pdiv     <= 2'd0;
                 ce_pixel <= 1'b1;
 
-                if (hx == 12'd0) begin
-                    if (vy_active && (vy_over[11:0] != 12'hFFF)) begin
-                        vid_req_y   <= vy_p1[10:0];
-                        vid_req_tog <= ~vid_req_tog;
-                    end else if (vy_end_frm) begin
-                        vid_req_y   <= 11'd0;
-                        vid_req_tog <= ~vid_req_tog;
+                if (!vid_wide_line) begin
+                    if (hx == 12'd0) begin
+                        if (vy_active && (vy_over[11:0] != 12'hFFF)) begin
+                            vid_req_y    <= vy_p1[10:0];
+                            vid_req_half <= 1'b0;
+                            vid_req_tog  <= ~vid_req_tog;
+                        end else if (vy_end_frm) begin
+                            vid_req_y    <= 11'd0;
+                            vid_req_half <= 1'b0;
+                            vid_req_tog  <= ~vid_req_tog;
+                        end
+                    end
+                end else begin
+                    if (hx == 12'd0) begin
+                        if (vy_active) begin
+                            vid_req_y    <= vy[10:0];
+                            vid_req_half <= 1'b1;
+                            vid_req_tog  <= ~vid_req_tog;
+                        end else if (vy_end_frm) begin
+                            vid_req_y    <= 11'd0;
+                            vid_req_half <= 1'b0;
+                            vid_req_tog  <= ~vid_req_tog;
+                        end
+                    end else if ((hx == 12'd1024) && vy_active && (vy_over[11:0] != 12'hFFF)) begin
+                        vid_req_y    <= vy_p1[10:0];
+                        vid_req_half <= 1'b0;
+                        vid_req_tog  <= ~vid_req_tog;
                     end
                 end
 

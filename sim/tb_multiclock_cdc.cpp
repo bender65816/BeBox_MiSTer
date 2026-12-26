@@ -61,6 +61,20 @@ static uint32_t apply_be32(uint32_t orig, uint32_t wdata, uint8_t be) {
     return res;
 }
 
+static uint64_t be64_mask(uint8_t be) {
+    uint64_t m = 0;
+    for (int lane = 0; lane < 8; lane++) {
+        if ((be >> lane) & 1U) {
+            m |= (0xFFULL << (lane * 8));
+        }
+    }
+    return m;
+}
+
+static bool is_lfb_window_addr(uint32_t addr) {
+    return (addr < 0x00400000U) && !(addr >= 0x000A0000U && addr < 0x000C0000U);
+}
+
 struct SweepConfig {
     const char* name;
     double      cpu_mhz;
@@ -75,6 +89,7 @@ struct RunStats {
     uint64_t irq_checks       = 0;
     uint64_t pci_posted_wr    = 0;
     uint64_t pci_posted_1cyc  = 0;
+    uint64_t pci_wc_merged    = 0;
     uint64_t pci_mem_rd_1b    = 0;
     uint64_t pci_mem_rd_4b    = 0;
     uint64_t pci_io_ops       = 0;
@@ -208,7 +223,8 @@ public:
         if (!top_->ddr_cdc_idle) {
             fail("Cluster-to-DDR bridge not idle at end of run");
         }
-        if (sys_pw_acked_ != cpu_pw_pushed_) {
+        if (!pending_pws_.empty() || last_acked_pw_seq_ != cpu_pw_pushed_ ||
+            (sys_pw_acked_ + stats_.pci_wc_merged != cpu_pw_pushed_)) {
             fail("Posted write count mismatch at end of run");
         }
         if (ddr_wr_accepted_ != cpu_ddr_wr_pushed_) {
@@ -309,6 +325,9 @@ public:
             cpu_pw_pushed_ = 0;
             sys_pw_acked_ = 0;
             exp_pw_before_np_ = 0;
+            pending_pws_.clear();
+            last_acked_pw_seq_ = 0;
+            sys_mem_rd_hs_count_ = 0;
             cpu_iack_issued_ = 0;
             sys_iack_count_ = 0;
             vga_busy_ = false;
@@ -544,6 +563,266 @@ public:
         return stats_;
     }
 
+    // Directed multi-clock verification of 64-bit LFB write-combining (2x32b, 4x16b, 8x8b,
+    // overlapping-lane & non-LFB non-collapse, idle drain timeout) and 16-byte LFB read-cache
+    // (32-byte software lbz -> xori -> stb RMW loop coherence + PCI I/O write invalidation).
+    void run_wc_and_lfb_cache_test() {
+        active_    = false;
+        tb_enable_ = false;
+        clear_inputs();
+        top_->rst_sys = 1;
+        top_->rst_ddr = 1;
+        top_->eval();
+        for (int i = 0; i < 160; i++) step_event();
+        if (!top_->rst_cpu) fail("WC/LFB test: rst_cpu failed to assert");
+
+        top_->rst_ddr = 0;
+        top_->rst_sys = 0;
+        top_->eval();
+        int rst_wait = 0;
+        while (top_->rst_cpu && rst_wait < 400) {
+            step_event();
+            rst_wait++;
+        }
+        if (top_->rst_cpu) fail("WC/LFB test: rst_cpu failed to deassert");
+
+        auto next_cpu_edge = [&]() -> CpuPre {
+            for (int guard = 0; guard < 200; guard++) {
+                step_event();
+                if (last_step_had_cpu_rise_) return last_cpu_pre_;
+            }
+            fail("WC/LFB test: clk_cpu failed to rise");
+        };
+
+        // Allow 1-FF local rst_cpu_loc pipeline inside bebox_cpu_to_pci_cdc to deassert
+        (void)next_cpu_edge();
+
+        auto wait_pci_quiesced = [&]() {
+            top_->cpu_pci_mem_req = 0;
+            top_->cpu_pci_mem_we  = 0;
+            top_->eval();
+            for (int cyc = 0; cyc < 400; cyc++) {
+                CpuPre p = next_cpu_edge();
+                if (p.posted_empty && p.pci_idle && pending_pws_.empty()) return;
+            }
+            fail("WC/LFB test: timed out waiting for cpu_posted_empty && cpu_pci_idle");
+        };
+
+        auto issue_posted_wr = [&](uint32_t addr, uint8_t be, uint64_t wdata, bool keep_burst) {
+            top_->cpu_pci_mem_req   = 1;
+            top_->cpu_pci_mem_we    = 1;
+            top_->cpu_pci_mem_addr  = addr;
+            top_->cpu_pci_mem_be    = be;
+            top_->cpu_pci_mem_wdata = wdata;
+            top_->eval();
+            uint32_t cyc = 0;
+            while (cyc < 200) {
+                CpuPre p = next_cpu_edge();
+                cyc++;
+                if (p.mem_ack) {
+                    const uint32_t idx = (addr >> 3) & (kLfbWords - 1);
+                    lfb_gold_[idx] = apply_be64(lfb_gold_[idx], wdata, be);
+                    record_cpu_posted_write(addr, be, wdata);
+                    stats_.pci_posted_wr++;
+                    if (!keep_burst) {
+                        top_->cpu_pci_mem_req = 0;
+                        top_->cpu_pci_mem_we  = 0;
+                        top_->eval();
+                    }
+                    return cyc;
+                }
+            }
+            fail("WC/LFB test: posted write ack timeout");
+        };
+
+        auto issue_mem_rd = [&](uint32_t addr, uint32_t* out_cyc = nullptr) -> uint64_t {
+            exp_pw_before_np_      = cpu_pw_pushed_;
+            top_->cpu_pci_mem_req  = 1;
+            top_->cpu_pci_mem_we   = 0;
+            top_->cpu_pci_mem_addr = addr;
+            top_->cpu_pci_mem_be   = 0xFF;
+            top_->eval();
+            uint32_t cyc = 0;
+            while (cyc < 400) {
+                CpuPre p = next_cpu_edge();
+                cyc++;
+                if (p.mem_rvalid) {
+                    top_->cpu_pci_mem_req = 0;
+                    top_->eval();
+                    if (out_cyc) *out_cyc = cyc;
+                    return p.mem_rdata;
+                }
+            }
+            fail("WC/LFB test: memory read rvalid timeout");
+        };
+
+        auto issue_io_wr = [&](uint32_t addr, uint8_t be, uint32_t wdata) {
+            exp_pw_before_np_      = cpu_pw_pushed_;
+            top_->cpu_pci_io_req   = 1;
+            top_->cpu_pci_io_we    = 1;
+            top_->cpu_pci_io_addr  = addr;
+            top_->cpu_pci_io_be    = be;
+            top_->cpu_pci_io_wdata = wdata;
+            top_->eval();
+            for (int cyc = 0; cyc < 400; cyc++) {
+                CpuPre p = next_cpu_edge();
+                if (p.io_ack) {
+                    const uint32_t idx = (addr >> 2) & (kIoRegs - 1);
+                    io_gold_[idx] = apply_be32(io_gold_[idx], wdata, be);
+                    top_->cpu_pci_io_req = 0;
+                    top_->cpu_pci_io_we  = 0;
+                    top_->eval();
+                    return;
+                }
+            }
+            fail("WC/LFB test: PCI I/O write ack timeout");
+        };
+
+        // 1. 2 x 32-bit disjoint LFB stores -> 1 coalesced 64-bit clk_sys write
+        uint64_t pw_before  = cpu_pw_pushed_;
+        uint64_t ack_before = sys_pw_acked_;
+        uint32_t c1 = issue_posted_wr(0x00000100U, 0xF0U, 0x1122334400000000ULL, true);
+        uint32_t c2 = issue_posted_wr(0x00000100U, 0x0FU, 0x0000000055667788ULL, false);
+        if (c1 != 2 || c2 != 2) fail("WC/LFB test: expected zero-bubble 2-edge posted write handshake");
+        wait_pci_quiesced();
+        if ((cpu_pw_pushed_ - pw_before) != 2 || (sys_pw_acked_ - ack_before) != 1) {
+            fail("WC/LFB test: 2x32b LFB stores did not coalesce 2:1 into 1 sys write");
+        }
+        if (lfb_ram_[0x100U >> 3] != 0x1122334455667788ULL) {
+            fail("WC/LFB test: 2x32b coalesced LFB RAM payload mismatch");
+        }
+
+        // 2. 4 x 16-bit disjoint LFB stores -> 1 coalesced 64-bit clk_sys write
+        pw_before  = cpu_pw_pushed_;
+        ack_before = sys_pw_acked_;
+        issue_posted_wr(0x00000108U, 0xC0U, 0xAABB000000000000ULL, true);
+        issue_posted_wr(0x00000108U, 0x30U, 0x0000CCDD00000000ULL, true);
+        issue_posted_wr(0x00000108U, 0x0CU, 0x00000000EEFF0000ULL, true);
+        issue_posted_wr(0x00000108U, 0x03U, 0x0000000000001234ULL, false);
+        wait_pci_quiesced();
+        if ((cpu_pw_pushed_ - pw_before) != 4 || (sys_pw_acked_ - ack_before) != 1) {
+            fail("WC/LFB test: 4x16b LFB stores did not coalesce 4:1 into 1 sys write");
+        }
+        if (lfb_ram_[0x108U >> 3] != 0xAABBCCDDEEFF1234ULL) {
+            fail("WC/LFB test: 4x16b coalesced LFB RAM payload mismatch");
+        }
+
+        // 3. 8 x 8-bit disjoint LFB stores -> 1 coalesced 64-bit clk_sys write
+        pw_before  = cpu_pw_pushed_;
+        ack_before = sys_pw_acked_;
+        const uint64_t pat8 = 0x0123456789ABCDEFULL;
+        for (int b = 0; b < 8; b++) {
+            uint8_t lane_be = static_cast<uint8_t>(1U << (7 - b));
+            issue_posted_wr(0x00000110U, lane_be, pat8, b < 7);
+        }
+        wait_pci_quiesced();
+        if ((cpu_pw_pushed_ - pw_before) != 8 || (sys_pw_acked_ - ack_before) != 1) {
+            fail("WC/LFB test: 8x8b LFB stores did not coalesce 8:1 into 1 sys write");
+        }
+        if (lfb_ram_[0x110U >> 3] != pat8) {
+            fail("WC/LFB test: 8x8b coalesced LFB RAM payload mismatch");
+        }
+
+        // 4a. Overlapping byte lanes on same LFB doubleword MUST NOT collapse
+        ack_before = sys_pw_acked_;
+        issue_posted_wr(0x00000118U, 0x80U, 0xAA00000000000000ULL, true);
+        issue_posted_wr(0x00000118U, 0x80U, 0x5500000000000000ULL, false);
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 2 || ((lfb_ram_[0x118U >> 3] >> 56) != 0x55ULL)) {
+            fail("WC/LFB test: overlapping-lane LFB writes collapsed or misordered");
+        }
+
+        // 4b. Legacy VGA (0xA0000..0xBFFFF) & high PCI MMIO (>= 0x0040_0000) MUST NOT coalesce
+        ack_before = sys_pw_acked_;
+        issue_posted_wr(0x000A0120U, 0xF0U, 0xDEAD000000000000ULL, true);
+        issue_posted_wr(0x000A0120U, 0x0FU, 0x00000000BEEF0000ULL, false);
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 2) {
+            fail("WC/LFB test: legacy 0xA0000 VGA writes illegally coalesced");
+        }
+
+        ack_before = sys_pw_acked_;
+        issue_posted_wr(0x01000128U, 0xF0U, 0xCAFE000000000000ULL, true);
+        issue_posted_wr(0x01000128U, 0x0FU, 0x00000000BABE0000ULL, false);
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 2) {
+            fail("WC/LFB test: high PCI MMIO BAR writes illegally coalesced");
+        }
+
+        // 4c. Trailing partial LFB write auto-drains via wc_idle_cnt without sync/eieio
+        ack_before = sys_pw_acked_;
+        const uint64_t orig_130 = lfb_ram_[0x130U >> 3];
+        issue_posted_wr(0x00000130U, 0x18U, 0x0000007788000000ULL, false);
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 1 ||
+            lfb_ram_[0x130U >> 3] != apply_be64(orig_130, 0x0000007788000000ULL, 0x18U)) {
+            fail("WC/LFB test: trailing partial LFB write failed to auto-drain via wc_idle_cnt");
+        }
+
+        // 5. 16-byte LFB Read-Cache software invert_rect (32 x [lbz -> xori -> stb] across 2 lines)
+        const uint32_t line_addr = 0x00000200U;
+        const uint32_t line_idx  = line_addr >> 3;
+        uint64_t orig_line[4];
+        for (uint32_t d = 0; d < 4; d++) {
+            orig_line[d] = 0xF0E1D2C3B4A59687ULL ^ (static_cast<uint64_t>(d) * 0x1111111111111111ULL);
+            lfb_ram_[line_idx + d]  = orig_line[d];
+            lfb_gold_[line_idx + d] = orig_line[d];
+        }
+
+        const uint64_t rd_hs_before = sys_mem_rd_hs_count_;
+        ack_before = sys_pw_acked_;
+        uint32_t hit_2cyc_cnt = 0;
+
+        for (uint32_t b = 0; b < 32; b++) {
+            const uint32_t dw_addr = line_addr + (b & ~7U);
+            const uint32_t sh      = (7U - (b & 7U)) * 8U;
+            uint32_t rd_cyc = 0;
+            uint64_t rd_dw  = issue_mem_rd(dw_addr, &rd_cyc);
+            if ((b & 15U) != 0 && rd_cyc == 2) hit_2cyc_cnt++;
+
+            uint8_t got_byte = static_cast<uint8_t>((rd_dw >> sh) & 0xFFU);
+            uint8_t exp_byte = static_cast<uint8_t>((orig_line[b >> 3] >> sh) & 0xFFU);
+            if (got_byte != exp_byte) {
+                fail("WC/LFB test: lbz->xori->stb read mismatch during 32-byte RMW loop");
+            }
+            uint8_t inv_byte = static_cast<uint8_t>(got_byte ^ 0xFFU);
+            issue_posted_wr(dw_addr, static_cast<uint8_t>(1U << (7U - (b & 7U))),
+                            static_cast<uint64_t>(inv_byte) << sh, false);
+        }
+
+        // Expect 2 burst fills (2 x 2 = 4 clk_sys read beats on b=0,16) and 30 clk_cpu cache hits!
+        if ((sys_mem_rd_hs_count_ - rd_hs_before) != 4 || hit_2cyc_cnt != 30) {
+            std::fprintf(stderr, "FAIL [%s]: LFB read cache expected 4 sys reads & 30 fast hits, got sys_rd=%llu hits=%u\n",
+                         cfg_.name,
+                         static_cast<unsigned long long>(sys_mem_rd_hs_count_ - rd_hs_before),
+                         hit_2cyc_cnt);
+            std::exit(1);
+        }
+
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 4) {
+            fail("WC/LFB test: expected 32 RMW byte stores to coalesce 8:1 into 4 clk_sys writes");
+        }
+        for (uint32_t d = 0; d < 4; d++) {
+            if (lfb_ram_[line_idx + d] != ~orig_line[d]) {
+                fail("WC/LFB test: final inverted 32-byte LFB line mismatch");
+            }
+        }
+
+        // 6. PCI I/O write invalidation (e.g. 0x3CF GR31 BitBLT start mutating resident 16B line behind CPU)
+        issue_io_wr(0x000003CCU, 0x1U, 0x00000002U);
+        const uint64_t blt_val = 0xDEADBEEFCAFEBABEULL;
+        lfb_ram_[line_idx + 2]  = blt_val;
+        lfb_gold_[line_idx + 2] = blt_val;
+
+        const uint64_t rd_hs_pre_inv = sys_mem_rd_hs_count_;
+        uint64_t post_blt = issue_mem_rd(line_addr + 16U);
+        if ((sys_mem_rd_hs_count_ - rd_hs_pre_inv) != 2 || post_blt != blt_val) {
+            fail("WC/LFB test: PCI I/O write failed to invalidate cached LFB read line");
+        }
+        wait_pci_quiesced();
+    }
+
 private:
     static constexpr uint32_t kLfbWords = 1024; // PCI Mem 0x0000..0x1FFF (VGA reg) & 0x4000..0x5FFF (0-cyc)
     static constexpr uint32_t kIoRegs   = 64;
@@ -603,6 +882,7 @@ private:
     uint32_t pci_4b_beat_       = 0;
     uint32_t pci_req_cycles_    = 0;
     bool     pci_cur_we_        = false;
+    uint32_t pci_cur_addr_      = 0;
     uint32_t pci_cur_idx_       = 0;
     uint8_t  pci_cur_be_        = 0;
     uint64_t pci_cur_wdata_     = 0;
@@ -613,8 +893,19 @@ private:
     uint64_t cpu_pw_pushed_     = 0;
     uint64_t sys_pw_acked_      = 0;
     uint64_t exp_pw_before_np_  = 0;
+    uint64_t last_acked_pw_seq_ = 0;
+    uint64_t sys_mem_rd_hs_count_ = 0;
     uint64_t sys_iack_count_    = 0;
     uint64_t cpu_iack_issued_   = 0;
+
+    struct PendingPw {
+        uint64_t seq;
+        uint32_t addr_dw;
+        bool     is_lfb;
+        uint8_t  be;
+        uint64_t wdata;
+    };
+    std::deque<PendingPw> pending_pws_;
 
     // clk_sys PCI slave state
     bool     vga_busy_          = false;
@@ -695,6 +986,67 @@ private:
     [[noreturn]] void fail(const char* msg) {
         std::fprintf(stderr, "FAIL [%s]: %s\n", cfg_.name, msg);
         std::exit(1);
+    }
+
+    void record_cpu_posted_write(uint32_t addr, uint8_t be, uint64_t wdata) {
+        uint64_t seq = ++cpu_pw_pushed_;
+        pending_pws_.push_back({seq, addr >> 3, is_lfb_window_addr(addr), be, wdata});
+    }
+
+    void consume_sys_posted_write(uint32_t sys_addr, uint8_t sys_be, uint64_t sys_wdata) {
+        if (pending_pws_.empty()) {
+            fail("Unexpected sys_pci_mem_we handshake with empty pending posted-write queue!");
+        }
+        const uint32_t sys_dw = sys_addr >> 3;
+        PendingPw first = pending_pws_.front();
+        if (first.addr_dw != sys_dw) {
+            std::fprintf(stderr, "FAIL [%s]: Posted write addr_dw mismatch got=0x%x exp=0x%x\n",
+                         cfg_.name, sys_dw, first.addr_dw);
+            std::exit(1);
+        }
+        pending_pws_.pop_front();
+        uint8_t  accum_be    = first.be;
+        uint64_t accum_wdata = first.wdata & be64_mask(first.be);
+        uint64_t last_seq    = first.seq;
+        uint32_t merged_cnt  = 0;
+
+        while (accum_be != sys_be) {
+            if (!first.is_lfb) {
+                fail("Illegal write-combining observed on non-LFB posted write!");
+            }
+            if (pending_pws_.empty()) {
+                std::fprintf(stderr, "FAIL [%s]: Posted write BE mismatch got=0x%02x accum=0x%02x (queue empty)\n",
+                             cfg_.name, sys_be, accum_be);
+                std::exit(1);
+            }
+            const PendingPw& nxt = pending_pws_.front();
+            if (!nxt.is_lfb || nxt.addr_dw != sys_dw) {
+                fail("Illegal write-combining across distinct doublewords or non-LFB window!");
+            }
+            if ((accum_be & nxt.be) != 0) {
+                fail("Illegal write-combining across overlapping byte lanes!");
+            }
+            if ((~sys_be & nxt.be) != 0) {
+                fail("Posted write BE on clk_sys missing expected coalesced lanes!");
+            }
+            accum_be    |= nxt.be;
+            accum_wdata |= (nxt.wdata & be64_mask(nxt.be));
+            last_seq     = nxt.seq;
+            merged_cnt++;
+            pending_pws_.pop_front();
+        }
+
+        const uint64_t mask = be64_mask(sys_be);
+        if ((sys_wdata & mask) != (accum_wdata & mask)) {
+            std::fprintf(stderr, "FAIL [%s]: Posted write data mismatch addr_dw=0x%x be=0x%02x got=0x%016llx exp=0x%016llx\n",
+                         cfg_.name, sys_dw, sys_be,
+                         static_cast<unsigned long long>(sys_wdata & mask),
+                         static_cast<unsigned long long>(accum_wdata & mask));
+            std::exit(1);
+        }
+        sys_pw_acked_++;
+        stats_.pci_wc_merged += merged_cnt;
+        last_acked_pw_seq_ = last_seq;
     }
 
     void clear_inputs() {
@@ -853,6 +1205,9 @@ private:
         bool ddr_idle;
     };
 
+    bool   last_step_had_cpu_rise_ = false;
+    CpuPre last_cpu_pre_{};
+
     struct DdrPre {
         bool busy;
         bool rd;
@@ -998,7 +1353,7 @@ private:
         // 2a. PCI Config
         if (p.cfg_hs) {
             // Strict ordering check: all preceding posted writes MUST already be acknowledged!
-            if (sys_pw_acked_ < exp_pw_before_np_) {
+            if (last_acked_pw_seq_ < exp_pw_before_np_) {
                 fail("Ordering violation: PCI Config executed before prior posted writes drained!");
             }
             if (p.cfg_we) {
@@ -1014,7 +1369,7 @@ private:
 
         // 2b. PCI I/O
         if (p.io_hs) {
-            if (sys_pw_acked_ < exp_pw_before_np_) {
+            if (last_acked_pw_seq_ < exp_pw_before_np_) {
                 fail("Ordering violation: PCI I/O executed before prior posted writes drained!");
             }
             bool fast_io = ((p.io_addr & 0x2000U) != 0);
@@ -1047,7 +1402,7 @@ private:
 
         // 2c. PCI IACK (side-effect: increments exact IACK strobe count)
         if (p.iack_hs) {
-            if (sys_pw_acked_ < exp_pw_before_np_) {
+            if (last_acked_pw_seq_ < exp_pw_before_np_) {
                 fail("Ordering violation: PCI IACK executed before prior posted writes drained!");
             }
             sys_iack_count_++;
@@ -1061,13 +1416,14 @@ private:
         vga_rvalid_r_ = false;
 
         if (p.mem_wr_hs) {
-            sys_pw_acked_++;
+            consume_sys_posted_write(p.mem_addr, p.mem_be, p.mem_wdata);
             if (p.mem_addr >= 0x4000U) {
                 uint32_t idx = (p.mem_addr >> 3) & (kLfbWords - 1);
                 lfb_ram_[idx] = apply_be64(lfb_ram_[idx], p.mem_wdata, p.mem_be);
             }
         } else if (p.mem_rd_hs) {
-            if (sys_pw_acked_ < exp_pw_before_np_) {
+            sys_mem_rd_hs_count_++;
+            if (last_acked_pw_seq_ < exp_pw_before_np_) {
                 fail("Ordering violation: PCI Mem Read executed before prior posted writes drained!");
             }
         }
@@ -1086,7 +1442,7 @@ private:
                 vga_busy_ = false;
             }
         } else if (p.mem_req && p.mem_addr < 0x4000U && !p.mem_wr_hs && !p.mem_rd_hs) {
-            if (!p.mem_we && sys_pw_acked_ < exp_pw_before_np_) {
+            if (!p.mem_we && last_acked_pw_seq_ < exp_pw_before_np_) {
                 fail("Ordering violation: VGA LFB Read started before prior posted writes drained!");
             }
             vga_busy_  = true;
@@ -1199,6 +1555,7 @@ private:
         uint64_t wd    = rng_.next();
 
         pci_cur_we_       = true;
+        pci_cur_addr_     = addr;
         pci_cur_idx_      = idx;
         pci_cur_be_       = be;
         pci_cur_wdata_    = wd;
@@ -1355,7 +1712,7 @@ private:
         prev_tb_cpu_ = p.tb_tick;
 
         // Invariant: cpu_posted_empty must NEVER be true while any posted write is unacked on clk_sys
-        if (p.posted_empty && (sys_pw_acked_ < cpu_pw_pushed_)) {
+        if (p.posted_empty && (!pending_pws_.empty() || (last_acked_pw_seq_ < cpu_pw_pushed_))) {
             fail("cpu_posted_empty asserted before last posted write was acked on clk_sys!");
         }
 
@@ -1381,7 +1738,7 @@ private:
                     if (p.mem_ack) {
                         if (pci_req_cycles_ == 1) stats_.pci_posted_1cyc++;
                         lfb_gold_[pci_cur_idx_] = apply_be64(lfb_gold_[pci_cur_idx_], pci_cur_wdata_, pci_cur_be_);
-                        cpu_pw_pushed_++;
+                        record_cpu_posted_write(pci_cur_addr_, pci_cur_be_, pci_cur_wdata_);
                         stats_.pci_posted_wr++;
                         pci_burst_left_--;
                         if (pci_burst_left_ > 0) {
@@ -1486,7 +1843,7 @@ private:
 
                 case PciPhase::SYNC_DRAIN:
                     if (p.posted_empty) {
-                        if (sys_pw_acked_ != cpu_pw_pushed_) {
+                        if (!pending_pws_.empty() || (last_acked_pw_seq_ != cpu_pw_pushed_)) {
                             fail("SYNC_DRAIN: cpu_posted_empty high before all posted writes acked!");
                         }
                         stats_.pci_drain_checks++;
@@ -1501,7 +1858,7 @@ private:
                         fail("Posted write was accepted while cpu_sync_drain_req was asserted!");
                     }
                     if (p.posted_empty) {
-                        if (sys_pw_acked_ != cpu_pw_pushed_) {
+                        if (!pending_pws_.empty() || (last_acked_pw_seq_ != cpu_pw_pushed_)) {
                             fail("SYNC_BLOCKED_WR: cpu_posted_empty high prematurely!");
                         }
                         stats_.pci_drain_checks++;
@@ -1514,7 +1871,7 @@ private:
                 case PciPhase::SYNC_FINISH_WR:
                     if (p.mem_ack) {
                         lfb_gold_[pci_cur_idx_] = apply_be64(lfb_gold_[pci_cur_idx_], pci_cur_wdata_, pci_cur_be_);
-                        cpu_pw_pushed_++;
+                        record_cpu_posted_write(pci_cur_addr_, pci_cur_be_, pci_cur_wdata_);
                         stats_.pci_posted_wr++;
                         pci_rounds_done_++;
                         launch_next_pci_phase();
@@ -1785,6 +2142,8 @@ private:
         if (rise[0]) sys_pre = sample_sys_pre();
         if (rise[1]) cpu_pre = sample_cpu_pre();
         if (rise[2]) ddr_pre = sample_ddr_pre();
+        last_step_had_cpu_rise_ = rise[1];
+        if (rise[1]) last_cpu_pre_ = cpu_pre;
 
         // Phase B: toggle clocks & evaluate DUT flip-flops
         for (int i = 0; i < 3; i++) {
@@ -1867,6 +2226,7 @@ int main(int argc, char** argv) {
         grand.irq_checks       += st.irq_checks;
         grand.pci_posted_wr    += st.pci_posted_wr;
         grand.pci_posted_1cyc  += st.pci_posted_1cyc;
+        grand.pci_wc_merged    += st.pci_wc_merged;
         grand.pci_mem_rd_1b    += st.pci_mem_rd_1b;
         grand.pci_mem_rd_4b    += st.pci_mem_rd_4b;
         grand.pci_io_ops       += st.pci_io_ops;
@@ -1923,6 +2283,23 @@ int main(int argc, char** argv) {
                 static_cast<unsigned long long>(wr_total_tx),
                 static_cast<unsigned long long>(wr_idles),
                 static_cast<unsigned long long>(wr_waitreq));
+
+    const std::vector<SweepConfig> wc_lfb_sweeps = {
+        {"wc_66.67MHz_p0_arb",      66.6666667,    0.0,    0.0, false},
+        {"wc_100.0MHz_p1337_arb",  100.0000000, 1337.0, 3117.0, false},
+        {"wc_133.33MHz_p3749_pipe",133.3333333, 3749.0, 2801.0, true},
+    };
+    std::printf("=== BeBox Directed 64-Bit Write-Combining & 16-Byte LFB Read-Cache Verification ===\n");
+    for (const auto& sc : wc_lfb_sweeps) {
+        MultiClockHarness harness(sc, seed);
+        seed += 0x0123456789ABCDEFULL;
+        harness.run_wc_and_lfb_cache_test();
+        std::printf("PASS %-22s | 2x32b=2->1 | 4x16b=4->1 | 8x8b=8->1 | non-LFB/overlap safe | 32B RMW: 30/32 LFB$ hits + 32->4 WC writes + I/O inv\n",
+                    sc.name);
+    }
+    std::printf("=== ALL %zu DIRECTED WC + LFB CACHE MULTI-CLOCK RUNS PASSED (random sweep WC merges=%llu) ===\n",
+                wc_lfb_sweeps.size(),
+                static_cast<unsigned long long>(grand.pci_wc_merged));
 
     if (grand.total_tx() < 50000ULL) {
         std::fprintf(stderr, "FAIL: total transactions %llu < 50000\n",

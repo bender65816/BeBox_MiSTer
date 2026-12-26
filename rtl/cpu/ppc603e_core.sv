@@ -26,9 +26,11 @@ lint_off -rule PINMISSING -file "*bebox_top.sv"
 module ppc603e_core
     import ppc603e_pkg::*;
 #(
-    parameter int CACHE_WAYS    = 4,    // 4 = 16KB I$/16KB D$ (603e), 2 = 8KB/8KB (603)
-    parameter bit INTERNAL_FPU  = 1'b1, // 1 = instantiate local FPU, 0 = use shared ext FPU port
-    parameter bit USE_SNOOP_PRE = 1'b0  // 1 = pre-compare D$ M2 snoop set 1 cycle ahead
+    parameter int CACHE_WAYS      = 4,    // 4 = 16KB I$/16KB D$ (603e), 2 = 8KB/8KB (603)
+    parameter bit INTERNAL_FPU    = 1'b1, // 1 = instantiate local FPU, 0 = use shared ext FPU port
+    parameter bit USE_SNOOP_PRE   = 1'b0, // 1 = pre-compare D$ M2 snoop set 1 cycle ahead
+    parameter bit FAST_DCBZ       = 1'b0, // 1 = single-handshake 32B dcbz zero-allocate in L2
+    parameter bit EXT_DECODE_ROMS = 1'b0  // 1 = use cluster-level shared dual-port M10K decode ROMs
 )(
     input  logic        clk,
     input  logic        rst,
@@ -60,6 +62,7 @@ module ppc603e_core
     // 64-bit 60x Processor Bus Master Interface (arbitrated between I$ and D$)
     output logic        bus_req,
     output logic        bus_we,
+    output logic        bus_dcbz,
     output logic [31:0] bus_paddr,
     output logic        bus_burst4,       // 1 = 4-beat 32-byte burst, 0 = single 64-bit beat
     output logic  [7:0] bus_be,
@@ -67,6 +70,12 @@ module ppc603e_core
     input  logic        bus_ack,          // Write beat accepted
     input  logic        bus_rvalid,       // Read beat returned
     input  logic [63:0] bus_rdata,
+
+    // Optional External Shared Decode ROM Interface (used when EXT_DECODE_ROMS == 1)
+    output logic  [9:0] ext_op31_uop_addr,
+    input  logic [39:0] ext_op31_uop_q,
+    output logic  [9:0] ext_rot_mask_addr,
+    input  logic [31:0] ext_rot_mask_q,
 
     // Optional External Shared FPU Interface (used when INTERNAL_FPU == 0)
     output logic        ext_fpu_want,
@@ -149,35 +158,37 @@ module ppc603e_core
     logic  [4:0] wb_fpr_wa;
     logic [63:0] wb_fpr_wdata;
 
-    // Dual 64-entry synchronous M10K BTB + 2-bit BHT + RAS tags (IF1 stream + EX->MEM1 redirect target):
-    // {epoch[1:0] (2b), tag (24b), target[31:2] (30b), is_call (1b), is_ret (1b), bht[1:0] (2b)} = 60b
-    (* ramstyle = "M10K" *) logic [59:0] btb_m10k_if1   [0:63];
-    (* ramstyle = "M10K" *) logic [59:0] btb_m10k_redir [0:63];
+    // Dual 128-entry synchronous M10K BTB + 2-bit BHT + RAS + MSR[IR] tags (IF1 stream + EX->MEM1 redirect target):
+    // {epoch[1:0] (2b), tag ({msr_ir, pc[31:10], pc[8]} = 24b), target[31:2] (30b), is_call (1b), is_ret (1b), bht[1:0] (2b)} = 60b
+    (* ramstyle = "M10K" *) logic [59:0] btb_m10k_if1   [0:127];
+    (* ramstyle = "M10K" *) logic [59:0] btb_m10k_redir [0:127];
     logic [59:0] btb_q_if1;
     logic [59:0] btb_q_redir;
     logic        if1_btb_suppressed_r;
     logic        btb_prev_we_r;
-    logic  [5:0] btb_prev_waddr_r;
+    logic  [6:0] btb_prev_waddr_r;
     logic  [1:0] btb_epoch;
     logic        btb_clr_busy;
-    logic  [5:0] btb_clr_idx;
+    logic  [6:0] btb_clr_idx;
     logic        ex_btb_we;
-    logic  [5:0] ex_btb_waddr;
+    logic  [6:0] ex_btb_waddr;
     logic [59:0] ex_btb_wdata;
     logic        m1_btb_we_r;
-    logic  [5:0] m1_btb_waddr_r;
+    logic  [6:0] m1_btb_waddr_r;
     logic [59:0] m1_btb_wdata_r;
 
     // 4-entry Return Address Stack in deterministic flip-flops
     logic [29:0] ras_stack [0:3];
     logic  [1:0] ras_tos;
 
-    // 32 x 32-bit M10K SPR file for SPRG0..3, EAR, HID2, DABR & mfspr readback of IBAT/DBAT/SDR1/RPA/HID0/IABR
+    // 32 x 32-bit M10K SPR file for SPRG0..3, EAR, HID2, DABR, HASH1 (slot 27) & mfspr readback of IBAT/DBAT/SDR1/RPA/HID0/IABR
     (* ramstyle = "M10K" *) logic [31:0] spr_m10k [0:31];
     logic [31:0] spr_m10k_q;
     logic [31:0] spr_m10k_valid_r;
     (* syn_encoding = "user" *) logic [2:0] m2_sys_rd_kind_r;
     logic  [5:0] m2_spr_wmap_r;
+    logic  [4:0] m2_spr_ra_r;
+    logic  [8:0] exc_hash_mask_r;
     logic  [3:0] m2_sr_idx_r;
     logic [31:0] m2_spr_live_r;
     logic        m2_spr_valid_r;
@@ -185,27 +196,23 @@ module ppc603e_core
     logic [31:0] m2_spr_rdw_wd_r;
 
     // M10K-backed cold exception SPRs:
-    //   Bank A = {0:DSISR, 1:IMISS, 2:DCMP}, Bank B = {0:DAR, 1:DMISS, 2:ICMP}, Bank H = {0:{HASH1,HASH2}},
+    //   Bank A = {0:DSISR, 1:IMISS, 2:DCMP}, Bank B = {0:DAR, 1:DMISS, 2:ICMP},
     //   Bank S0/S1 = dual-slot {SRR0, SRR1} with 1-bit shadow flip on single-step/branch trace exceptions
     (* ramstyle = "M10K" *) logic [31:0] exc_spr_a_m10k [0:3];
     (* ramstyle = "M10K" *) logic [31:0] exc_spr_b_m10k [0:3];
-    (* ramstyle = "M10K" *) logic [63:0] exc_hash_m10k  [0:3];
     (* ramstyle = "M10K" *) logic [31:0] srr0_m10k      [0:3];
     (* ramstyle = "M10K" *) logic [31:0] srr1_m10k      [0:3];
     logic [31:0] exc_spr_a_q, exc_spr_b_q;
-    logic [63:0] exc_hash_q;
     logic [31:0] srr0_q, srr1_q;
-    logic  [6:0] exc_spr_valid_r; // [0]=DSISR, [1]=IMISS, [2]=DAR, [3]=DMISS, [4]=HASH1/2, [5]=DCMP, [6]=ICMP
+    logic  [6:0] exc_spr_valid_r; // [0]=DSISR, [1]=IMISS, [2]=DAR, [3]=DMISS, [5]=DCMP, [6]=ICMP
     (* syn_encoding = "user" *) logic [2:0] m2_exc_spr_src_r;
     logic  [1:0] m2_exc_a_ra_r, m2_exc_b_ra_r;
     logic        srr0_valid_r, srr1_valid_r;
     logic        srr1_way_r;
 
-    (* ramstyle = "M10K" *) logic [39:0] op31_uop_rom   [0:1023];
     (* ramstyle = "M10K" *) logic [28:0] ifq0_op31_rom  [0:1023];
     (* ramstyle = "M10K" *) logic [17:0] ifq0_op_rom    [0:63];
     (* ramstyle = "M10K" *) logic [33:0] id_op_uop_rom  [0:63];
-    (* ramstyle = "M10K" *) logic [31:0] rot_mask_rom   [0:1023];
     logic [39:0] op31_uop_q;
     logic [28:0] ifq0_op31_q;
     logic [17:0] ifq0_op_q;
@@ -537,20 +544,19 @@ module ppc603e_core
         for (int i = 0; i < 4; i++) begin
             exc_spr_a_m10k[i] = 32'd0;
             exc_spr_b_m10k[i] = 32'd0;
-            exc_hash_m10k[i]  = 64'd0;
             srr0_m10k[i]      = 32'd0;
             srr1_m10k[i]      = 32'd0;
         end
-        for (int i = 0; i < 64; i++) begin
+        for (int i = 0; i < 128; i++) begin
             btb_m10k_if1[i]   = 60'd0;
             btb_m10k_redir[i] = 60'd0;
+        end
+        for (int i = 0; i < 64; i++) begin
             ifq0_op_rom[i]    = build_ifq0_op_entry(6'(i));
             id_op_uop_rom[i]  = build_id_op_uop_entry(6'(i));
         end
         for (int i = 0; i < 1024; i++) begin
-            op31_uop_rom[i]  = build_op31_uop_entry(10'(i));
             ifq0_op31_rom[i] = build_ifq0_op31_entry(10'(i));
-            rot_mask_rom[i]  = ppc_mask32(5'(i >> 5), 5'(i & 31));
         end
     end
 
@@ -1474,7 +1480,8 @@ module ppc603e_core
     logic [63:0] dc_m1_fast_dw, dc_m2_vipt_dw;
     logic [31:0] dc_m1_fast_ld32;
     logic        m2_pre_snoop_hit;
-    logic        dc_bus_req, dc_bus_we, dc_bus_burst4, dc_bus_ack, dc_bus_rvalid;
+    logic        dc_bus_req, dc_bus_we, dc_bus_dcbz, dc_bus_burst4, dc_bus_ack, dc_bus_rvalid;
+    logic        dc_sb_hit_ic_line, dc_sb_bg_only;
     logic [31:0] dc_bus_paddr;
     logic  [7:0] dc_bus_be;
     logic [63:0] dc_bus_wdata;
@@ -1482,7 +1489,8 @@ module ppc603e_core
     wire _unused_cache_ready = &{1'b0, ic_ready_u, ic_valid_q_u, ic_rdata, dc_ready_u, dc_m1_fast_dw, if_hash2, d_hash2,
                                  if_hash1, d_hash1, if_icmp[31], if_icmp[6:0], d_dcmp[31], d_dcmp[6:0],
                                  ic_vipt_ready_for_pc, ic_vipt_primed_didx, ic_in_lookup_or_done,
-                                 snoop_pre_valid, snoop_pre_set};
+                                 snoop_pre_valid, snoop_pre_set, exc_spr_valid_r[4],
+                                 ext_op31_uop_q, ext_rot_mask_q};
 
     ppc603e_icache #(
         .WAYS         (CACHE_WAYS),
@@ -1546,10 +1554,12 @@ module ppc603e_core
 
     ppc603e_dcache #(
         .WAYS             (CACHE_WAYS),
+        .SB_LOG2          (2),
         .PIPELINED_VIPT   (1'b1),
         .PARALLEL_MMU     (1'b1),
         .USE_M2_SNOOP_IN  (USE_SNOOP_PRE),
-        .MERGED_REAL_BAT0 (1'b1)
+        .MERGED_REAL_BAT0 (1'b1),
+        .FAST_DCBZ        (FAST_DCBZ)
     ) u_dcache (
         .clk             (clk),
         .rst             (core_rst_sub),
@@ -1573,6 +1583,7 @@ module ppc603e_core
         .snoop_inv_paddr (snoop_inv_paddr),
         .bus_req         (dc_bus_req),
         .bus_we          (dc_bus_we),
+        .bus_dcbz        (dc_bus_dcbz),
         .bus_paddr       (dc_bus_paddr),
         .bus_burst4      (dc_bus_burst4),
         .bus_be          (dc_bus_be),
@@ -1621,11 +1632,14 @@ module ppc603e_core
         .fast_vipt_done  (dc_fast_vipt_done),
         .inflight_done   (dc_inflight_done),
         .ready           (dc_ready_u),
-        .sb_empty        (dc_sb_empty)
+        .sb_empty        (dc_sb_empty),
+        .ic_line_paddr   (ic_bus_paddr[31:5]),
+        .sb_hit_ic_line  (dc_sb_hit_ic_line),
+        .sb_bg_only      (dc_sb_bg_only)
     );
 
-    // Zero-dead-cycle Local 60x Bus Arbiter (D$ > I$; I$ gated on dc_sb_empty so
-    // local I-cache fills never bypass buffered local code stores)
+    // Zero-dead-cycle Local 60x Bus Arbiter (I$ wins over purely background SB drain
+    // whenever no valid SB entry matches ic_bus_paddr[31:5])
     typedef enum logic [1:0] {
         ARB_NONE = 2'd0,
         ARB_DC   = 2'd1,
@@ -1636,11 +1650,14 @@ module ppc603e_core
     logic       arb_is_wr;
     logic [1:0] arb_beats_left;
 
+    wire ic_arb_elig = ic_bus_req && (dc_sb_empty || !dc_sb_hit_ic_line);
+    wire ic_win_idle = ic_arb_elig && (!dc_bus_req || dc_sb_bg_only);
+
     local_arb_t eff_arb;
-    assign eff_arb = (arb_owner != ARB_NONE)     ? arb_owner :
-                     dc_bus_req                  ? ARB_DC    :
-                     (ic_bus_req && dc_sb_empty) ? ARB_IC    :
-                                                   ARB_NONE;
+    assign eff_arb = (arb_owner != ARB_NONE) ? arb_owner :
+                     ic_win_idle             ? ARB_IC    :
+                     dc_bus_req              ? ARB_DC    :
+                                               ARB_NONE;
 
     always_ff @(posedge clk) begin
         if (core_rst_sub) begin
@@ -1650,7 +1667,16 @@ module ppc603e_core
         end else begin
             unique case (arb_owner)
                 ARB_NONE: begin
-                    if (dc_bus_req) begin
+                    if (ic_win_idle) begin
+                        arb_is_wr <= 1'b0;
+                        if (bus_rvalid) begin
+                            arb_owner      <= ic_bus_burst4 ? ARB_IC : ARB_NONE;
+                            arb_beats_left <= ic_bus_burst4 ? 2'd2   : 2'd0;
+                        end else begin
+                            arb_owner      <= ARB_IC;
+                            arb_beats_left <= ic_bus_burst4 ? 2'd3 : 2'd0;
+                        end
+                    end else if (dc_bus_req) begin
                         arb_is_wr <= dc_bus_we;
                         if (dc_bus_we) begin
                             arb_owner <= bus_ack ? ARB_NONE : ARB_DC;
@@ -1660,15 +1686,6 @@ module ppc603e_core
                         end else begin
                             arb_owner      <= ARB_DC;
                             arb_beats_left <= dc_bus_burst4 ? 2'd3 : 2'd0;
-                        end
-                    end else if (ic_bus_req && dc_sb_empty) begin
-                        arb_is_wr <= 1'b0;
-                        if (bus_rvalid) begin
-                            arb_owner      <= ic_bus_burst4 ? ARB_IC : ARB_NONE;
-                            arb_beats_left <= ic_bus_burst4 ? 2'd2   : 2'd0;
-                        end else begin
-                            arb_owner      <= ARB_IC;
-                            arb_beats_left <= ic_bus_burst4 ? 2'd3 : 2'd0;
                         end
                     end
                 end
@@ -1691,13 +1708,14 @@ module ppc603e_core
         end
     end
 
-    wire arb_sel_ic = (arb_owner == ARB_IC) || ((arb_owner == ARB_NONE) && !dc_bus_req);
+    wire arb_sel_ic = (arb_owner == ARB_IC) || ((arb_owner == ARB_NONE) && ic_win_idle);
     (* keep = 1 *) wire cpu_bus_req_w = (arb_owner == ARB_DC) ? dc_bus_req :
-                                        ((arb_owner == ARB_IC) ? ic_bus_req : (dc_bus_req || (ic_bus_req && dc_sb_empty)));
+                                        ((arb_owner == ARB_IC) ? ic_bus_req : (dc_bus_req || ic_arb_elig));
 
     always_comb begin
         bus_req       = cpu_bus_req_w;
-        bus_we        = (arb_owner != ARB_IC) && dc_bus_req && dc_bus_we;
+        bus_we        = !arb_sel_ic && dc_bus_req && dc_bus_we;
+        bus_dcbz      = !arb_sel_ic && dc_bus_req && dc_bus_dcbz;
         bus_paddr     = arb_sel_ic ? ic_bus_paddr  : dc_bus_paddr;
         bus_burst4    = arb_sel_ic ? ic_bus_burst4 : dc_bus_burst4;
         bus_be        = arb_sel_ic ? 8'hFF         : dc_bus_be;
@@ -1750,8 +1768,8 @@ module ppc603e_core
                                        (m1_ras_pop_r ? (m1_old_ras_tos_r - 2'd1) : m1_old_ras_tos_r);
     wire  [1:0] eff_ras_tos          = m1_br_redir_if_r ? m1_ras_recover_tos : ras_tos;
 
-    wire [23:0] btb_if1_tag = {if1_pc[31:10],     if1_pc[8],     if1_pc[3]};
-    wire [23:0] btb_m1_tag  = {m1_next_pc[31:10], m1_next_pc[8], m1_next_pc[3]};
+    wire [23:0] btb_if1_tag = {msr_ir, if1_pc[31:10],     if1_pc[8]};
+    wire [23:0] btb_m1_tag  = {msr_ir, m1_next_pc[31:10], m1_next_pc[8]};
     wire [23:0] btb_bit_eq;
     wire  [3:0] btb_grp_eq;
     wire  [4:0] btb_tkn_grp;
@@ -1768,8 +1786,8 @@ module ppc603e_core
             assign btb_grp_eq[gbg] = geq_w;
         end
     endgenerate
-    wire        btb_rdw_if1   = btb_prev_we_r && (btb_prev_waddr_r == {if1_pc[9],     if1_pc[7:4],     if1_pc[2]});
-    wire        btb_rdw_redir = btb_prev_we_r && (btb_prev_waddr_r == {m1_next_pc[9], m1_next_pc[7:4], m1_next_pc[2]});
+    wire        btb_rdw_if1   = btb_prev_we_r && (btb_prev_waddr_r == {if1_pc[9],     if1_pc[7:2]});
+    wire        btb_rdw_redir = btb_prev_we_r && (btb_prev_waddr_r == {m1_next_pc[9], m1_next_pc[7:2]});
     (* keep = 1 *) wire redir_ff6_ok   = m1_br_redir_if_r && !ic_inflight_r && !ic_discard_r &&
                                          !pause_req_loc_r && !btb_clr_busy && !m1_ras_push_r;
     (* keep = 1 *) wire btb_if1_ep_hit = !btb_clr_busy && !if1_btb_suppressed_r && (btb_q_if1[59:58]   == btb_epoch);
@@ -1922,11 +1940,11 @@ module ppc603e_core
     assign ic_idx_ea   = ic_idx_pc;
 
     wire        btb_ram_we    = btb_clr_busy | m1_btb_we_r;
-    wire  [5:0] btb_ram_waddr = btb_clr_busy ? btb_clr_idx : m1_btb_waddr_r;
+    wire  [6:0] btb_ram_waddr = btb_clr_busy ? btb_clr_idx : m1_btb_waddr_r;
     wire [59:0] btb_ram_wdata = btb_clr_busy ? 60'd0       : m1_btb_wdata_r;
 
-    logic [5:0] btb_rd_idx;
-    logic [5:0] btb_redir_rd_idx;
+    logic [6:0] btb_rd_idx;
+    logic [6:0] btb_redir_rd_idx;
 
     // Reset-free synchronous M10K BTB read/write & deterministic FF RAS stack writes
     wire        ras_push_now = (m1_br_redir_r && m1_ras_push_r) || (!m1_br_redir_r && if2_ras_push_pend_r);
@@ -1998,9 +2016,9 @@ module ppc603e_core
                             ((wb_valid && wb_gpr_we_o && (wb_gpr_wa_o == gpr_raddr_s_phys_r[5:1])) ? wb_gpr_wd_o : m10k_s_o) :
                             ((wb_valid && wb_gpr_we_e && (wb_gpr_wa_e == gpr_raddr_s_phys_r[5:1])) ? wb_gpr_wd_e : m10k_s_e);
 
-    // Paired even/odd port-s reads for 64-bit stmw (pipeline drains before Beat 0, so M10K output regs are exact)
-    wire [31:0] id_rs_pair_even = gpr_rs_e_raw;
-    wire [31:0] id_rs_pair_odd  = gpr_rs_o_raw;
+    // Paired even/odd port-s reads for 64-bit stmw (with RDW + WB->ID write-through bypass)
+    wire [31:0] id_rs_pair_even = (wb_valid && wb_gpr_we_e && (wb_gpr_wa_e == gpr_raddr_s_phys_r[5:1])) ? wb_gpr_wd_e : m10k_s_e;
+    wire [31:0] id_rs_pair_odd  = (wb_valid && wb_gpr_we_o && (wb_gpr_wa_o == gpr_raddr_s_phys_r[5:1])) ? wb_gpr_wd_o : m10k_s_o;
 
     // Beat-0 lmw/stmw uses EX's normal AGU and updates local id_seq_ea via single adder;
     // 64-bit doubleword pairing runs on Beats 1..N from pure registered id_seq_ea
@@ -2304,8 +2322,32 @@ module ppc603e_core
     (* keep = 1 *) wire id_lh_rss = id_uses_rs &  id_rs_use_seq & ((ex_lh_rss_a & ex_lh_rss_b) | (m1_lh_rss_a & m1_lh_rss_b));
     wire id_gpr_load_use = !id_upd_phase && (id_lh_ra || id_lh_rb || id_lh_rsi || id_lh_rss);
 
-    wire id_lm_ra_stall = (is_id_lmw || is_id_stmw) && !id_seq_active &&
-                          (ex_skid_valid || ex_valid || m1_valid || mem_valid || wb_valid);
+    (* keep = 1 *) wire backend_busy = ex_skid_valid | ex_valid | m1_valid | mem_valid | wb_valid;
+    wire m1_lsu_gpr_wr_w  = (m1_kind == UOP_LSU) && !m1_is_store && !m1_is_fp_mem &&
+                            (m1_lsu_size != 4'd0) && (!m1_is_str || m1_str_wr_reg);
+    wire ex_writes_id_ra  = ex_valid && (
+                            ((ex_r.m1_gpr_we || ex_r.is_mul_div) && (ex_r.m1_gpr_phys == id_ra_phys)) ||
+                            (ex_r.is_gpr_load && (ex_lm_pair ? (ex_rd[4:1] == id_ra[4:1]) : (ex_rd == id_ra))));
+    wire m1_writes_id_ra  = m1_valid && (
+                            (id_ra_phys[0] ? (m1_gpr_we_o && (m1_gpr_wa_o == id_ra_phys[5:1]))
+                                           : (m1_gpr_we_e && (m1_gpr_wa_e == id_ra_phys[5:1]))) ||
+                            (m1_lsu_gpr_wr_w && (m1_lm_pair ? (m1_rd[4:1] == id_ra[4:1]) : (m1_rd == id_ra))));
+    wire mem_writes_id_ra = mem_valid && (id_ra_phys[0]
+                            ? (mem_gpr_we_o && (mem_gpr_wa_o == id_ra_phys[5:1]))
+                            : (mem_gpr_we_e && (mem_gpr_wa_e == id_ra_phys[5:1])));
+    wire wb_writes_id_ra  = wb_valid && (id_ra_phys[0]
+                            ? (wb_gpr_we_o && (wb_gpr_wa_o == id_ra_phys[5:1]))
+                            : (wb_gpr_we_e && (wb_gpr_wa_e == id_ra_phys[5:1])));
+    wire sys_rfi_inflight = (ex_valid  && (ex_kind  == UOP_SYS || ex_kind  == UOP_RFI)) ||
+                            (m1_valid  && (m1_kind  == UOP_SYS || m1_kind  == UOP_RFI)) ||
+                            (mem_valid && (mem_kind == UOP_SYS || mem_kind == UOP_RFI));
+    wire stmw_pre_stall   = ex_skid_valid || ex_valid || m1_valid || sys_rfi_inflight ||
+                            (id_ra_is_nz && (mem_writes_id_ra || wb_writes_id_ra));
+    wire lmw_pre_stall    = (id_ra_is_nz && (id_ra >= id_rd))
+                          ? backend_busy
+                          : (ex_skid_valid || sys_rfi_inflight ||
+                             (id_ra_is_nz && (ex_writes_id_ra || m1_writes_id_ra || mem_writes_id_ra || wb_writes_id_ra)));
+    wire id_lm_ra_stall   = !id_seq_active && ((is_id_stmw && stmw_pre_stall) || (is_id_lmw && lmw_pre_stall));
 
     // Stall ID when a branch or mflr/mfctr reads LR/CTR while an older LR/CTR writer is in flight,
     // allowing ID to precompute branch targets, CTR!=1, and 1-bit BTB target match before EX
@@ -2371,7 +2413,6 @@ module ppc603e_core
         (m1_valid      && m1_is_stwcx)        ||
         (mem_valid     && mem_is_stwcx)
     );
-    (* keep = 1 *) wire backend_busy = ex_skid_valid | ex_valid | m1_valid | mem_valid | wb_valid;
     (* keep = 1 *) wire id_clean_for_haz = id_valid && !id_has_if_exc && !id_pre_r.dec_illegal &&
                                            !(msr_pr && id_pre_r.req_sup) && (msr_fp || !id_pre_r.req_fpu);
     (* keep = 1 *) wire id_trace_stall   = id_valid && !id_seq_active && !id_upd_phase && (msr_se || msr_be) && backend_busy;
@@ -2454,11 +2495,37 @@ module ppc603e_core
     wire [14:0] pre_ex_m15      = ex_skid_valid ? ex_skid_r.insn[15:1] : id_insn[15:1];
     wire  [9:0] pre_ex_mask_idx = (pre_ex_rot_op == 3'd7) ? {pre_ex_m15[14:10], 5'd31} : pre_ex_m15[9:0];
     logic       stall_ex_load;
+    logic [9:0] ex_rot_mask_idx_r;
+    wire  [9:0] eff_rot_mask_idx = stall_ex_load ? pre_ex_mask_idx : ex_rot_mask_idx_r;
+
+    generate
+        if (!EXT_DECODE_ROMS) begin : g_local_decode_roms
+            (* ramstyle = "M10K" *) logic [39:0] op31_uop_rom [0:1023];
+            (* ramstyle = "M10K" *) logic [31:0] rot_mask_rom [0:1023];
+            initial begin
+                for (int i = 0; i < 1024; i++) begin
+                    op31_uop_rom[i] = build_op31_uop_entry(10'(i));
+                    rot_mask_rom[i] = ppc_mask32(5'(i >> 5), 5'(i & 31));
+                end
+            end
+            always_ff @(posedge clk) begin
+                op31_uop_q    <= op31_uop_rom[next_xo10_rom_addr];
+                ex_rot_mask_q <= rot_mask_rom[eff_rot_mask_idx];
+            end
+            assign ext_op31_uop_addr = 10'd0;
+            assign ext_rot_mask_addr = 10'd0;
+        end else begin : g_ext_decode_roms
+            assign ext_op31_uop_addr = next_xo10_rom_addr;
+            assign ext_rot_mask_addr = eff_rot_mask_idx;
+            assign op31_uop_q        = ext_op31_uop_q;
+            assign ex_rot_mask_q     = ext_rot_mask_q;
+        end
+    endgenerate
 
     // Reset-free synchronous M10K GPR & FPR reads and writes
     always_ff @(posedge clk) begin
         if (stall_ex_load)
-            ex_rot_mask_q <= rot_mask_rom[pre_ex_mask_idx];
+            ex_rot_mask_idx_r <= pre_ex_mask_idx;
         if (wb_valid && wb_gpr_we_e) begin
             gpr_ram_a_e[wb_gpr_wa_e] <= wb_gpr_wd_e;
             gpr_ram_b_e[wb_gpr_wa_e] <= wb_gpr_wd_e;
@@ -2469,7 +2536,6 @@ module ppc603e_core
             gpr_ram_b_o[wb_gpr_wa_o] <= wb_gpr_wd_o;
             gpr_ram_s_o[wb_gpr_wa_o] <= wb_gpr_wd_o;
         end
-        op31_uop_q   <= op31_uop_rom[next_xo10_rom_addr];
         id_op_uop_q  <= id_op_uop_rom[next_op_rom_addr];
         gpr_ra_e_raw <= gpr_ram_a_e[next_raddr_a_phys[5:1]];
         gpr_ra_o_raw <= gpr_ram_a_o[next_raddr_a_phys[5:1]];
@@ -2908,7 +2974,7 @@ module ppc603e_core
         logic [1:0] new_bht;
 
         ex_btb_we    = !btb_clr_busy && (ex_nonbr_pred_err || (ex_is_valid_br && (ex_br_taken || ex_btb_hit)));
-        ex_btb_waddr = {ex_pc[9], ex_pc[7:4], ex_pc[2]};
+        ex_btb_waddr = {ex_pc[9], ex_pc[7:2]};
         if (ex_nonbr_pred_err) begin
             new_bht = 2'b00;
         end else if ((ex_insn[31:26] == 6'd18) || ex_btb_is_ret) begin
@@ -2921,7 +2987,7 @@ module ppc603e_core
             new_bht = (ex_btb_bht == 2'b00) ? 2'b00 : (ex_btb_bht - 2'b01);
         end
         ex_btb_wdata[59:2] = ex_nonbr_pred_err ? 58'd0 :
-            {btb_epoch, {ex_pc[31:10], ex_pc[8], ex_pc[3]}, ex_br_targ_taken[31:2], ex_btb_is_call, ex_btb_is_ret};
+            {btb_epoch, {msr_ir, ex_pc[31:10], ex_pc[8]}, ex_br_targ_taken[31:2], ex_btb_is_call, ex_btb_is_ret};
         ex_btb_wdata[1:0]  = new_bht;
     end
 
@@ -2946,7 +3012,7 @@ module ppc603e_core
     assign d_mmu_wr  = m2_split_xlat_cyc ? mem_is_store  : m1_dmmu_wr;
 
     assign dc_m1_eval_en  = m1_dc_eval_ok_r && !m1_was_stalled_r;
-    assign dc_m1_paddr    = m1_ea;
+    assign dc_m1_paddr    = {d_pa[31:12], m1_ea[11:0]};
     assign dc_m1_ci       = d_wimg[2];
     assign dc_m1_latch_m2 = !stall_mem_dc;
     assign dc_m1_clear_m2 = m2_split_xlat_cyc;
@@ -3117,8 +3183,6 @@ module ppc603e_core
             SPR_IMISS: m1_exc_spr_src_c = exc_spr_valid_r[1] ? 3'd0 : 3'd6;
             SPR_DAR:   m1_exc_spr_src_c = exc_spr_valid_r[2] ? 3'd1 : 3'd6;
             SPR_DMISS: m1_exc_spr_src_c = exc_spr_valid_r[3] ? 3'd1 : 3'd6;
-            SPR_HASH1: m1_exc_spr_src_c = exc_spr_valid_r[4] ? 3'd2 : 3'd6;
-            SPR_HASH2: m1_exc_spr_src_c = exc_spr_valid_r[4] ? 3'd3 : 3'd6;
             SPR_DCMP:  m1_exc_spr_src_c = exc_spr_valid_r[5] ? 3'd0 : 3'd6;
             SPR_ICMP:  m1_exc_spr_src_c = exc_spr_valid_r[6] ? 3'd1 : 3'd6;
             SPR_SRR0:  m1_exc_spr_src_c = srr0_valid_r ? 3'd4 : 3'd6;
@@ -3132,8 +3196,6 @@ module ppc603e_core
         unique case (m2_exc_spr_src_r)
             3'd0:    exc_spr_m10k_out = exc_spr_a_q;
             3'd1:    exc_spr_m10k_out = exc_spr_b_q;
-            3'd2:    exc_spr_m10k_out = exc_hash_q[63:32];
-            3'd3:    exc_spr_m10k_out = exc_hash_q[31:0];
             3'd4:    exc_spr_m10k_out = srr0_q;
             3'd5:    exc_spr_m10k_out = srr1_q;
             default: exc_spr_m10k_out = 32'd0;
@@ -3148,10 +3210,11 @@ module ppc603e_core
             if (ex_xo10 == 10'd371) begin
                 ex_sys_rd_kind = (ex_spr_num == SPR_TBL_R) ? 3'd4 : 3'd5;
             end else if (ex_xo10 == 10'd339) begin
-                if (ex_spr_rmap[5])               ex_sys_rd_kind = 3'd1;
+                if (ex_spr_rmap[5] || ex_spr_num == SPR_HASH1)
+                                                  ex_sys_rd_kind = 3'd1;
+                else if (ex_spr_num == SPR_HASH2) ex_sys_rd_kind = 3'd7;
                 else if (ex_spr_num == SPR_DSISR || ex_spr_num == SPR_DAR   ||
                          ex_spr_num == SPR_DMISS || ex_spr_num == SPR_IMISS ||
-                         ex_spr_num == SPR_HASH1 || ex_spr_num == SPR_HASH2 ||
                          ex_spr_num == SPR_DCMP  || ex_spr_num == SPR_ICMP  ||
                          ex_spr_num == SPR_SRR0  || ex_spr_num == SPR_SRR1)
                                                   ex_sys_rd_kind = 3'd6;
@@ -3328,35 +3391,44 @@ module ppc603e_core
 
     wire [31:0] exc_target_pc = { (msr_ip ? 16'hFFF0 : 16'h0000), exc_vec };
 
-    // Reset-free synchronous 32x32 M10K SPR file (serialized mfspr/tlbld/tlbli reads in MEM1 -> MEM2, mtspr writes in MEM2)
-    wire [5:0]  m2_spr_wmap   = m2_spr_wmap_r;
-    wire        m1_use_tlbld  = m1_sys_op31_dec && (m1_xo10 == 10'd978);
-    wire        m1_use_tlbli  = m1_sys_op31_dec && (m1_xo10 == 10'd1010);
-    wire        m2_use_rpa_ra = m2_is_tlbld_r || m2_is_tlbli_r;
-    wire [4:0]  spr_ra_m2_w   = m2_use_rpa_ra ? 5'd22 : m2_spr_wmap[4:0];
-    wire [4:0]  spr_ra_m1_w   = m1_spr_ra_r;
-    wire [4:0]  spr_m10k_ra   = stall_mem_pipe ? spr_ra_m2_w : spr_ra_m1_w;
-    wire        spr_m10k_we   = !core_rst && mem_sys_ready &&
-                                (mem_xo10 == 10'd467) && m2_spr_wmap[5];
-    wire [4:0]  spr_m10k_wa   = m2_spr_wmap[4:0];
-    wire [31:0] spr_m10k_wd   = (mem_spr_num == SPR_HID0) ?
-                                (mem_rs_val & ~(HID0_ICFI | HID0_DCFI)) : mem_rs_val;
-    wire        spr_rdw_m2_w  = spr_m10k_we && (spr_m10k_wa == spr_ra_m2_w);
-    wire        spr_rdw_m1_w  = spr_m10k_we && (spr_m10k_wa == spr_ra_m1_w);
-    wire        spr_val_m2_w  = spr_rdw_m2_w || spr_m10k_valid_r[spr_ra_m2_w];
-    wire        spr_val_m1_w  = spr_rdw_m1_w || spr_m10k_valid_r[spr_ra_m1_w];
+    // Reset-free synchronous 32x32 M10K SPR file (serialized mfspr/tlbld/tlbli reads in MEM1 -> MEM2, mtspr/TLB-miss HASH1 writes in MEM2)
+    wire [5:0]  m2_spr_wmap       = m2_spr_wmap_r;
+    wire        m1_use_tlbld      = m1_sys_op31_dec && (m1_xo10 == 10'd978);
+    wire        m1_use_tlbli      = m1_sys_op31_dec && (m1_xo10 == 10'd1010);
+    wire        m2_use_rpa_ra     = m2_is_tlbld_r || m2_is_tlbli_r;
+    wire [4:0]  spr_ra_m2_w       = m2_use_rpa_ra ? 5'd22 : m2_spr_ra_r;
+    wire [4:0]  spr_ra_m1_w       = m1_spr_ra_r;
+    wire [4:0]  spr_m10k_ra       = stall_mem_pipe ? spr_ra_m2_w : spr_ra_m1_w;
+    wire        exc_sync_fire_w   = !core_rst && exc_fire && !mem_take_async_irq;
+    wire        exc_itlb_miss_we  = exc_sync_fire_w && mem_has_if_exc && !if_exc_iabr_r && (if_exc_fault_r == MMU_ITLB_MISS);
+    wire        exc_post_fp_w     = exc_sync_fire_w && !mem_has_if_exc && !mem_exc_illegal && !mem_exc_priv &&
+                                    !mem_exc_no_fpu && !mem_exc_trap && !mem_fp_en_exc;
+    wire        exc_align_we      = exc_post_fp_w && mem_align_err;
+    wire        exc_dtlb_miss_we  = exc_post_fp_w && !mem_align_err && mem_dmmu_fault &&
+                                    (m2_d_fault_r == MMU_DTLB_LMISS || m2_d_fault_r == MMU_DTLB_SMISS);
+    wire        exc_dsi_we        = exc_post_fp_w && !mem_align_err && mem_dmmu_fault &&
+                                    !(m2_d_fault_r == MMU_DTLB_LMISS || m2_d_fault_r == MMU_DTLB_SMISS);
+    wire        exc_h_we          = exc_itlb_miss_we || exc_dtlb_miss_we;
+    wire [23:0] exc_miss_vsid_w   = exc_itlb_miss_we ? if_exc_vsid_r    : m2_d_vsid_r;
+    wire [15:0] exc_miss_page_w   = exc_itlb_miss_we ? mem_pc[27:12]    : mem_mmu_ea[27:12];
+    wire [18:0] exc_miss_hash_w   = exc_miss_vsid_w[18:0] ^ {3'b000, exc_miss_page_w};
+    wire [31:0] exc_hash1_w       = { sdr1[31:25],
+                                      (sdr1[24:16] & ~sdr1[8:0]) | (exc_miss_hash_w[18:10] & sdr1[8:0]),
+                                      exc_miss_hash_w[9:0], 6'b000000 };
+    wire        spr_m10k_mtspr_we = !core_rst && mem_sys_ready &&
+                                    (mem_xo10 == 10'd467) && m2_spr_wmap[5];
+    wire        spr_m10k_we       = spr_m10k_mtspr_we || exc_h_we;
+    wire [4:0]  spr_m10k_wa       = exc_h_we ? 5'd27 : m2_spr_wmap[4:0];
+    wire [31:0] spr_m10k_wd       = exc_h_we ? exc_hash1_w :
+                                    ((mem_spr_num == SPR_HID0) ?
+                                     (mem_rs_val & ~(HID0_ICFI | HID0_DCFI)) : mem_rs_val);
+    wire        spr_rdw_m2_w      = spr_m10k_we && (spr_m10k_wa == spr_ra_m2_w);
+    wire        spr_rdw_m1_w      = spr_m10k_we && (spr_m10k_wa == spr_ra_m1_w);
+    wire        spr_val_m2_w      = spr_rdw_m2_w || spr_m10k_valid_r[spr_ra_m2_w];
+    wire        spr_val_m1_w      = spr_rdw_m1_w || spr_m10k_valid_r[spr_ra_m1_w];
     (* keep = 1 *) wire next_m2_spr_valid_w = !core_rst && (stall_mem_pipe ? spr_val_m2_w : spr_val_m1_w);
     (* keep = 1 *) wire next_m2_spr_rdw_w   = !core_rst && (stall_mem_pipe ? spr_rdw_m2_w : spr_rdw_m1_w);
 
-    wire        exc_sync_fire_w  = !core_rst && exc_fire && !mem_take_async_irq;
-    wire        exc_itlb_miss_we = exc_sync_fire_w && mem_has_if_exc && !if_exc_iabr_r && (if_exc_fault_r == MMU_ITLB_MISS);
-    wire        exc_post_fp_w    = exc_sync_fire_w && !mem_has_if_exc && !mem_exc_illegal && !mem_exc_priv &&
-                                   !mem_exc_no_fpu && !mem_exc_trap && !mem_fp_en_exc;
-    wire        exc_align_we     = exc_post_fp_w && mem_align_err;
-    wire        exc_dtlb_miss_we = exc_post_fp_w && !mem_align_err && mem_dmmu_fault &&
-                                   (m2_d_fault_r == MMU_DTLB_LMISS || m2_d_fault_r == MMU_DTLB_SMISS);
-    wire        exc_dsi_we       = exc_post_fp_w && !mem_align_err && mem_dmmu_fault &&
-                                   !(m2_d_fault_r == MMU_DTLB_LMISS || m2_d_fault_r == MMU_DTLB_SMISS);
     wire        mtspr_nodrain_we = !core_rst && !mem_rfi_ready && mem_sys_nodrain_ready && (mem_xo10 == 10'd467);
     wire        mtspr_dsisr_we   = mtspr_nodrain_we && (mem_spr_num == SPR_DSISR);
     wire        mtspr_dar_we     = mtspr_nodrain_we && (mem_spr_num == SPR_DAR);
@@ -3364,13 +3436,6 @@ module ppc603e_core
     wire        mtspr_srr1_we    = mtspr_nodrain_we && (mem_spr_num == SPR_SRR1) && !msr_se;
     wire [31:0] exc_dsi_dsisr_w  = (m2_dsi_direct_r ? 32'h0400_0000 : DSISR_PROTECTED) |
                                    (m2_d_wr_r ? DSISR_STORE : 32'd0);
-    wire [23:0] exc_miss_vsid_w  = exc_itlb_miss_we ? if_exc_vsid_r    : m2_d_vsid_r;
-    wire [15:0] exc_miss_page_w  = exc_itlb_miss_we ? mem_pc[27:12]    : mem_mmu_ea[27:12];
-    wire [18:0] exc_miss_hash_w  = exc_miss_vsid_w[18:0] ^ {3'b000, exc_miss_page_w};
-    wire [31:0] exc_hash1_w      = { sdr1[31:25],
-                                     (sdr1[24:16] & ~sdr1[8:0]) | (exc_miss_hash_w[18:10] & sdr1[8:0]),
-                                     exc_miss_hash_w[9:0], 6'b000000 };
-    wire [31:0] exc_hash2_w      = exc_hash1_w ^ {7'd0, sdr1[8:0], 10'h3FF, 6'd0};
 
     wire        exc_a_we = exc_dtlb_miss_we || exc_itlb_miss_we || exc_dsi_we || mtspr_dsisr_we;
     wire  [1:0] exc_a_wa = exc_dtlb_miss_we ? 2'd2 : (exc_itlb_miss_we ? 2'd1 : 2'd0);
@@ -3380,7 +3445,6 @@ module ppc603e_core
     wire  [1:0] exc_b_wa = exc_itlb_miss_we ? 2'd2 : (exc_dtlb_miss_we ? 2'd1 : 2'd0);
     wire [31:0] exc_b_wd = exc_itlb_miss_we ? {1'b1, if_exc_vsid_r, 1'b0, mem_pc[27:22]}
                                             : ((exc_dtlb_miss_we || exc_align_we || exc_dsi_we) ? mem_mmu_ea : mem_rs_val);
-    wire        exc_h_we = exc_itlb_miss_we || exc_dtlb_miss_we;
     wire  [1:0] m1_exc_a_ra_w = (m1_use_tlbld || m1_spr_num == SPR_DCMP) ? 2'd2 : {1'b0, (m1_spr_num == SPR_IMISS)};
     wire  [1:0] m1_exc_b_ra_w = (m1_use_tlbli || m1_spr_num == SPR_ICMP) ? 2'd2 : {1'b0, (m1_spr_num == SPR_DMISS)};
     wire  [1:0] exc_a_ra      = stall_mem_pipe ? m2_exc_a_ra_r : m1_exc_a_ra_w;
@@ -3407,10 +3471,6 @@ module ppc603e_core
         if (exc_b_we)
             exc_spr_b_m10k[exc_b_wa] <= exc_b_wd;
         exc_spr_b_q <= exc_spr_b_m10k[exc_b_ra];
-
-        if (exc_h_we)
-            exc_hash_m10k[m10k_slot0_idx] <= {exc_hash1_w, exc_hash2_w};
-        exc_hash_q <= exc_hash_m10k[m10k_slot0_idx];
 
         if (srr0_we)
             srr0_m10k[m10k_slot0_idx] <= srr0_wd;
@@ -3480,10 +3540,10 @@ module ppc603e_core
     endgenerate
     (* keep = 1 *) wire if1_pred_tkn_btb = if1_btb_tkn_q & (&btb_grp_eq);
     wire                _unused_npc_idx  = &{1'b0, if1_fetch_npc_w};
-    localparam int BTB_PC_BITS [6] = '{2, 4, 5, 6, 7, 9};
+    localparam int BTB_PC_BITS [7] = '{2, 3, 4, 5, 6, 7, 9};
     genvar gbtbi;
     generate
-        for (gbtbi = 0; gbtbi < 6; gbtbi++) begin : g_btb_rd_idx_mux
+        for (gbtbi = 0; gbtbi < 7; gbtbi++) begin : g_btb_rd_idx_mux
             localparam int PBIT = BTB_PC_BITS[gbtbi];
             (* keep = 1 *) wire nxt_bi_w = if1_pred_tkn_btb ? if1_pred_targ[PBIT] : if1_seq_pc[PBIT];
             (* keep = 1 *) wire bi_b     = ic_valid_btb
@@ -3559,9 +3619,9 @@ module ppc603e_core
     wire   _unused_st_mmu  = &{1'b0, stall_mem_mmu};
     assign dmmu_pre_en     = dpre_base_en || (dpre_vipt_allow && dc_fast_vipt_done);
 
-    wire btb_clear_all = icfi_pulse || mux_ic_inv_req || tlbie_req || snoop_tlbie_req || tlbli_req ||
-                         mem_rfi_ready || mem_isync_ready ||
-                         (mem_sys_nodrain_ready && (mem_xo10 == 10'd146 || mem_xo10 == 10'd210 || mem_xo10 == 10'd242));
+    wire btb_clear_all = icfi_pulse || mux_ic_inv_req || tlbie_req || snoop_tlbie_req ||
+                         (mem_sys_nodrain_ready && (mem_xo10 == 10'd210 || mem_xo10 == 10'd242 ||
+                          ((mem_xo10 == 10'd467) && (mem_spr_num[9:3] == 7'b10_0001_0))));
 
     // Precompute branch target (using PC+disp & reads_lr registered at IF3->ID), CTR condition, and BTB match in ID
     wire        id_br_is_bcctr     = id_opcd[0] && !id_pre_r.reads_lr;
@@ -4041,6 +4101,7 @@ module ppc603e_core
                 3'd4:    wb_next_wd_dp = tb[31:0];
                 3'd5:    wb_next_wd_dp = tb[63:32];
                 3'd6:    wb_next_wd_dp = exc_spr_m10k_out;
+                3'd7:    wb_next_wd_dp = spr_m10k_out ^ (m2_spr_valid_r ? {7'd0, exc_hash_mask_r, 10'h3FF, 6'd0} : 32'd0);
                 default: wb_next_wd_dp = mem_gpr_wd;
             endcase
         end
@@ -4137,14 +4198,12 @@ module ppc603e_core
 
     wire [5:0] m1_wa_rd_p      = gpr_idx(m1_rd,        msr_tgpr);
     wire [5:0] m1_wa_rd_po     = gpr_idx(m1_rd | 5'd1, msr_tgpr);
-    wire       m1_lsu_gpr_wr_w = (m1_kind == UOP_LSU) && !m1_is_store && !m1_is_fp_mem &&
-                                 (m1_lsu_size != 4'd0) && (!m1_is_str || m1_str_wr_reg);
     wire       _unused_m1_wapo = &{1'b0, m1_wa_rd_po[0]};
     wire [31:0] ex_pc_p4_w     = ex_pc + 32'd4;
-    wire  [5:0] btb_idx_tkn_w  = {ex_br_targ_taken[9], ex_br_targ_taken[7:4], ex_br_targ_taken[2]};
-    wire  [5:0] btb_idx_seq_w  = {ex_pc_p4_w[9],       ex_pc_p4_w[7:4],       ex_pc_p4_w[2]};
-    (* keep = 1 *) wire [5:0] btb_ridx_cr1   = ((ex_kind == UOP_BRANCH) && ex_br_taken_cr1) ? btb_idx_tkn_w : btb_idx_seq_w;
-    (* keep = 1 *) wire [5:0] btb_ridx_cr0   = ((ex_kind == UOP_BRANCH) && ex_br_taken_cr0) ? btb_idx_tkn_w : btb_idx_seq_w;
+    wire  [6:0] btb_idx_tkn_w  = {ex_br_targ_taken[9], ex_br_targ_taken[7:2]};
+    wire  [6:0] btb_idx_seq_w  = {ex_pc_p4_w[9],       ex_pc_p4_w[7:2]};
+    (* keep = 1 *) wire [6:0] btb_ridx_cr1   = ((ex_kind == UOP_BRANCH) && ex_br_taken_cr1) ? btb_idx_tkn_w : btb_idx_seq_w;
+    (* keep = 1 *) wire [6:0] btb_ridx_cr0   = ((ex_kind == UOP_BRANCH) && ex_br_taken_cr0) ? btb_idx_tkn_w : btb_idx_seq_w;
     (* keep = 1 *) wire       ex_npc_tkn_cr1 = (ex_kind == UOP_BRANCH) && ex_br_taken_cr1;
     (* keep = 1 *) wire       ex_npc_tkn_cr0 = (ex_kind == UOP_BRANCH) && ex_br_taken_cr0;
     (* keep = 1, maxfan = 16 *) wire ex_npc_sel_tkn = ex_br_cr_bit ? ex_npc_tkn_cr1 : ex_npc_tkn_cr0;
@@ -4537,7 +4596,8 @@ module ppc603e_core
             m1_spr_num           <= ex_spr_num;
             m1_spr_rmap_r        <= ex_spr_rmap;
             m1_spr_ra_r          <= ((ex_kind == UOP_SYS) && (ex_insn[31:26] == 6'd31) &&
-                                     (ex_xo10 == 10'd978 || ex_xo10 == 10'd1010)) ? 5'd22 : ex_spr_rmap[4:0];
+                                     (ex_xo10 == 10'd978 || ex_xo10 == 10'd1010)) ? 5'd22 :
+                                    ((ex_spr_num == SPR_HASH1 || ex_spr_num == SPR_HASH2) ? 5'd27 : ex_spr_rmap[4:0]);
             m1_rb_val            <= fwd_ex_rb;
             m1_ea                <= ex_ea;
             m1_ea_lo_r           <= ex_ea[2:0];
@@ -4706,6 +4766,7 @@ module ppc603e_core
             m2_exc_a_ra_r    <= m1_exc_a_ra_w;
             m2_exc_b_ra_r    <= m1_exc_b_ra_w;
             m2_spr_wmap_r    <= m1_spr_rmap;
+            m2_spr_ra_r      <= m1_spr_ra_r;
             mem_pc           <= m1_pc;
             mem_next_pc      <= m1_next_pc;
             mem_insn         <= m1_insn;
@@ -4896,11 +4957,12 @@ module ppc603e_core
             iabr             <= 32'd0;
             spr_m10k_valid_r <= 32'd0;
             exc_spr_valid_r  <= 7'd0;
+            exc_hash_mask_r  <= 9'd0;
 
             // BTB epoch, RAS & pending icbi
             btb_epoch       <= 2'd1;
             btb_clr_busy    <= 1'b1;
-            btb_clr_idx     <= 6'd0;
+            btb_clr_idx     <= 7'd0;
             pend_icbi_valid <= 1'b0;
 
             // IF1 / IF2 / IF3 (ifq) & shared IF fault latch (pure payload FFs omit SCLR for LAB packing)
@@ -5039,14 +5101,14 @@ module ppc603e_core
 
             // 2. BTB epoch, RAS pointer & post-edge M10K RDW staging
             if (btb_clr_busy) begin
-                if (btb_clr_idx == 6'h3F)
+                if (btb_clr_idx == 7'h7F)
                     btb_clr_busy <= 1'b0;
-                btb_clr_idx <= btb_clr_idx + 6'd1;
+                btb_clr_idx <= btb_clr_idx + 7'd1;
             end else if (btb_clear_all) begin
                 if (btb_epoch == 2'd3) begin
                     btb_epoch    <= 2'd1;
                     btb_clr_busy <= 1'b1;
-                    btb_clr_idx  <= 6'd0;
+                    btb_clr_idx  <= 7'd0;
                 end else begin
                     btb_epoch <= btb_epoch + 2'd1;
                 end
@@ -5197,7 +5259,7 @@ module ppc603e_core
                 exc_spr_valid_r[3] <= 1'b1;
                 exc_spr_valid_r[5] <= 1'b1;
             end
-            if (exc_h_we) exc_spr_valid_r[4] <= 1'b1;
+            if (exc_h_we) exc_hash_mask_r <= sdr1[8:0];
             if (srr0_we)  srr0_valid_r       <= 1'b1;
             if (srr1_we)  srr1_valid_r       <= 1'b1;
 

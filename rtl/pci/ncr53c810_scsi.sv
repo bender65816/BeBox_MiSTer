@@ -127,14 +127,15 @@ module ncr53c810_scsi #(
     assign cfg_ack      = cfg_req && (cfg_we || !cfg_reg[7] || cfg_reg_rd_rdy);
 
     // -----------------------------------------------------------------------
-    // 53C810 Operating Registers (Active HW Regs + 4-Lane Passive M10K Bank)
+    // 53C810 Operating Registers (Active HW Regs + Byte-Enabled 32x32 M10K Bank)
     // -----------------------------------------------------------------------
-    // Passive read/write operating & scratchpad registers in 4 x 32x8 synchronous M10Ks
-    (* ramstyle = "M10K" *) logic [7:0] reg_mlab_b0 [0:31];
-    (* ramstyle = "M10K" *) logic [7:0] reg_mlab_b1 [0:31];
-    (* ramstyle = "M10K" *) logic [7:0] reg_mlab_b2 [0:31];
-    (* ramstyle = "M10K" *) logic [7:0] reg_mlab_b3 [0:31];
-    logic [7:0] mlab_q0, mlab_q1, mlab_q2, mlab_q3;
+    // Passive read/write operating & scratchpad registers in 1 byte-enabled 32x32 M10K
+    (* ramstyle = "M10K" *) logic [3:0][7:0] reg_ram [0:31];
+    logic [3:0][7:0] reg_ram_q;
+    wire [7:0] mlab_q0 = reg_ram_q[0];
+    wire [7:0] mlab_q1 = reg_ram_q[1];
+    wire [7:0] mlab_q2 = reg_ram_q[2];
+    wire [7:0] mlab_q3 = reg_ram_q[3];
     logic       host_rd_rdy, sc_rd_rdy, sc_mm_rdy;
     logic [4:0] mlab_v0; // dw: [0]=0(scntl0), [1]=1(scid), [2]=6(ctest0), [3]=14(dmode), [4]=18(stime0)
     logic [3:0] mlab_v1; // dw: [0]=0(scntl1), [1]=2(socl), [2]=8(ctest4), [3]=18(stime1)
@@ -168,12 +169,8 @@ module ncr53c810_scsi #(
     logic  [7:0] r_dcmd, r_sidl, r_sodl;
 
     initial begin
-        for (int i = 0; i < 32; i++) begin
-            reg_mlab_b0[i] = 8'h00;
-            reg_mlab_b1[i] = 8'h00;
-            reg_mlab_b2[i] = 8'h00;
-            reg_mlab_b3[i] = 8'h00;
-        end
+        for (int i = 0; i < 32; i++)
+            reg_ram[i] = 32'h0000_0000;
     end
 
     logic [3:0] m10k_we_w;
@@ -182,14 +179,11 @@ module ncr53c810_scsi #(
     logic [4:0] mux_rd_dw;
 
     always_ff @(posedge clk) begin
-        if (m10k_we_w[0]) reg_mlab_b0[m10k_wa_w] <= m10k_wd0_w;
-        if (m10k_we_w[1]) reg_mlab_b1[m10k_wa_w] <= m10k_wd1_w;
-        if (m10k_we_w[2]) reg_mlab_b2[m10k_wa_w] <= m10k_wd2_w;
-        if (m10k_we_w[3]) reg_mlab_b3[m10k_wa_w] <= m10k_wd3_w;
-        mlab_q0 <= reg_mlab_b0[mux_rd_dw];
-        mlab_q1 <= reg_mlab_b1[mux_rd_dw];
-        mlab_q2 <= reg_mlab_b2[mux_rd_dw];
-        mlab_q3 <= reg_mlab_b3[mux_rd_dw];
+        if (m10k_we_w[0]) reg_ram[m10k_wa_w][0] <= m10k_wd0_w;
+        if (m10k_we_w[1]) reg_ram[m10k_wa_w][1] <= m10k_wd1_w;
+        if (m10k_we_w[2]) reg_ram[m10k_wa_w][2] <= m10k_wd2_w;
+        if (m10k_we_w[3]) reg_ram[m10k_wa_w][3] <= m10k_wd3_w;
+        reg_ram_q <= reg_ram[mux_rd_dw];
     end
 
     logic       dma_irq;
