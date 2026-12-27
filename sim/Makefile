@@ -112,6 +112,7 @@ $(BUILD_DIR)/tb_bebox_full: $(FULL_RTL) tb_bebox_full.cpp
 $(BUILD_DIR)/test_bebox_io.bin: tests/ppc603e_rom.ld tests/test_bebox_io.c
 	@mkdir -p $(BUILD_DIR)
 	./tools/build_ppc_test.py tests/ppc603e_rom.ld tests/test_bebox_io.c -o $(BUILD_DIR)/test_bebox_io.bin
+	@test $$(wc -c < $(BUILD_DIR)/test_bebox_io.bin) -le 16384 || (echo "ERROR: test_bebox_io.bin exceeds 16384-byte Boot Nub RAM" >&2; exit 1)
 
 io_tests: $(BUILD_DIR)/tb_bebox_full $(BUILD_DIR)/test_bebox_io.bin
 	BEBOX_IO_SELFTEST=1 $(BUILD_DIR)/tb_bebox_full $(BUILD_DIR)/test_bebox_io.bin $(BUILD_DIR)/test_bebox_io.bin 6000000 $(BUILD_DIR)/bebox_io_test.ppm

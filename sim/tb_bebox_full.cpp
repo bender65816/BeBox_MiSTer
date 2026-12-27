@@ -1302,6 +1302,15 @@ int main(int argc, char **argv) {
                                             delete top;
                                             return 1;
                                         }
+                                        // Switch VD1 MCDA TOC on Boot #5 to a 3-data-track hybrid disc (LBA 0, 48658, 207528)
+                                        memset(mcda_toc, 0, sizeof(mcda_toc));
+                                        memcpy(mcda_toc, "MCDA", 4);
+                                        mcda_toc[4] = 1; mcda_toc[5] = 1; mcda_toc[6] = 3; mcda_toc[7] = 1;
+                                        uint32_t ms_lo = 328360U, t2_lba = 48658U, t3_lba = 207528U;
+                                        memcpy(&mcda_toc[8], &ms_lo, 4);
+                                        mcda_toc[16] = 0x14;
+                                        mcda_toc[24] = 0x14; memcpy(&mcda_toc[24 + 2], &t2_lba, 4);
+                                        mcda_toc[32] = 0x14; memcpy(&mcda_toc[32 + 2], &t3_lba, 4);
                                         mount_vd(0, vdisk0.size(), false);
                                         mount_vd(1, vcd1.size(),   true);
                                         prev_mach_rst         = false;

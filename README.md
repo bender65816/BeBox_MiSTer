@@ -12,7 +12,7 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 ## What Works
 
-- **BeOS R3 desktop**: Runs the original BeBox Boot Nub and Flash ROM, boots from a BeOS R3 PowerPC CD-ROM or installed hard disk image, and runs the graphical desktop (Tracker, Deskbar, Pulse, Terminal, preferences, and bundled applications).
+- **BeOS R3 to R5**: Runs the original BeBox Boot Nub and R3 Flash ROM, boots BeOS R3 through R5 (5.0.3) PowerPC from CD-ROM (including multi-track Intel/PPC hybrid .cue/.bin discs) or an installed hard disk image, and runs the graphical desktop (Tracker, Deskbar, Pulse, Terminal, Installer, preferences, and bundled applications).
 - **Dual-CPU SMP**: Both PowerPC 603/603e processors run concurrently at a 4-corner timing-closed 92.3 MHz default with 64-bit IEEE-754 floating-point, MMUs, 4-way VIPT L1 caches with 64-bit coalescing store buffers, a shared 2-way set-associative 128 KB coherent on-chip L2 cache, and inter-processor interrupts. System load distributes across both CPUs in BeOS Pulse, and the OSD CPU Clock option switches live and glitch-free between 92.3 MHz, 66.7 MHz, 100 MHz (Turbo), 120 MHz (Turbo), and 133.3 MHz (Turbo).
 - **No SDRAM required**: Uses the DE10-Nano's onboard HPS DDR3 for main RAM (16 MB to 256 MB), 4 MB video memory, 2 MB Flash ROM, and the 64 KB Ethernet packet ring.
 - **PCI Ethernet**: DECchip 21040 ("Tulip") 32-bit PCI Bus-Master controller in PCI Slot 2 with scatter-gather descriptor rings, 192-byte Perfect and 512-bit CRC-32 Hash multicast filtering, station ID ROM, and DDR3 host bridging (Shared eth0, Dedicated eth1, MACVLAN, and TAP modes) for DHCP, DNS, FTP, Telnet, PoorMan HTTP serving, and NetPositive web browsing.
@@ -42,7 +42,7 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 - **100+ MHz 4-corner timing closure**: Split the remaining 1-cycle L1 D-cache load-alignment path so 100+ MHz closes across all four Slow/Fast corners without Turbo margin caveats.
 - **In-system Flash persistence**: Optionally persist guest Flash ROM updates across power cycles alongside CMOS NVRAM.
-- **Broader guest OS coverage**: Validate and fix hardware edge cases across BeOS DR8, R4, R4.5, and R5 PowerPC, Linux/PPC, and NetBSD/bebox.
+- **Broader guest OS coverage**: Validate and fix hardware edge cases across BeOS DR8, R4, and R4.5 PowerPC, Linux/PPC, and NetBSD/bebox.
 - **Secondary SCSI targets**: Add additional SCSI hard disk IDs alongside ID 0 and ID 3.
 
 ## Quick Start
@@ -62,8 +62,12 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 4. **NVRAM saves**:
    CMOS settings are stored in `/media/fat/saves/BeBox/nvram.sav`. On a MiSTer build with BeBox save support, that 512-byte file is created and mounted automatically on first launch (and initialized to factory defaults while holding the CPUs in reset until loading finishes). On an older stock MiSTer binary without the auto-mount hook, create a 512-byte .sav file in `/media/fat/saves/BeBox/` and select it once under RTC NVRAM in the OSD.
 
-## BeOS R3 Operating Notes
+## BeOS Operating Notes
 
+- **Hybrid R5 CDs**: Multi-platform BeOS 5 (5.0.3) Intel/PowerPC .cue/.bin releases store three separate Mode 1 data tracks in one disc image — Track 1 for ISO9660/HFS utilities, Track 2 for x86 BFS, and Track 3 (LBA 207528) for the big-endian PowerPC BFS boot volume. On a MiSTer binary with multi-track data CUE support, mounting either `BeOS_Tools.cue` or `BeOS_Tools.bin` on SCSI CD-ROM (ID 3) exposes all three sessions directly (even when the .cue file contains a hardcoded host directory path) and boots `/dev/disk/scsi/030/2_0` automatically. On an older stock MiSTer binary that only serves Track 1 of a multi-track CUE, extract Track 3 into a standalone 2048-byte .iso first:
+  ```sh
+  python3 -c 'f=open("BeOS_Tools.bin","rb");f.seek(207528*2352);o=open("BeOS_5_PPC.iso","wb");[o.write(b[16:2064]) for b in iter(lambda:f.read(2352),b"")]'
+  ```
 - **Boot preferences and NVRAM**: When the BeOS Installer finishes — or whenever you switch between SCSI and IDE targets in Deskbar -> Preferences -> Boot — BeOS writes the target bus, device ID, and CMOS checksum to the bq3285 RTC. The core coalesces those port 0x70/0x71 writes and flushes them to `/media/fat/saves/BeBox/nvram.sav` after one second of idle bus time (or right away if you trigger Save RTC NVRAM in the OSD), so your chosen boot volume survives full cold reloads and power cycles. Just like real BeBox firmware, the R3 Boot ROM still probes mounted bootable removable media (floppy or CD-ROM) ahead of the CMOS-selected fixed disk, so eject or unmount the install CD after installing BeOS, or hold Spacebar during boot to open the Be Boot Loader volume picker.
 - **Boot chime**: Original BeBox hardware and BeOS R3 PowerPC have no POST chime or startup sound, and booting from the install CD into the Installer does not start the BeOS audio server.
 - **Audio playback**: BeOS R3's bundled PlaySound app has no file-open dialog; launching it directly from Deskbar -> Applications with no argument just plays a short system beep and quits. To play audio, double-click a .wav or .aiff file, drag it onto PlaySound, or pass a path from Terminal. BeOS R3 also sets the DAC slider in Deskbar -> Preferences -> Sound to 75% by default (-22.5 dB on the CS4231A), so push that slider to the top if you want 0 dB full-scale output. Note that the third-party SoundPlay 2.3 beta demo included on the BeOS R3 CD checks the RTC year against a January 1, 1999 expiration date.
@@ -114,13 +118,13 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
   - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD write-back of in-system Flash ROM updates are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 11)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 21)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 39,400 | 41,910 | 94% |
-| Total Registers | 40,719 | — | — |
-| Block Memory (M10K Blocks) | 452 | 553 | 82% |
+| Logic Utilization (ALMs) | 39,376 | 41,910 | 94% |
+| Total Registers | 40,745 | — | — |
+| Block Memory (M10K Blocks) | 460 | 553 | 83% |
 | Block Memory Bits | 2,698,244 | 5,662,720 | 48% |
 | DSP Blocks | 35 | 112 | 31% |
 | Fractional PLLs | 4 | 6 | 67% |
@@ -129,15 +133,15 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.001 ns (Slow 100C) | +0.070 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.248 ns (Slow -40C) | +0.096 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +1.030 ns (Slow -40C) | +0.138 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.007 ns (Slow 100C) | +0.160 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.165 ns (Slow -40C) | +0.096 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +7.239 ns (Slow 100C) | +0.116 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +14.081 ns (Slow -40C) | +0.117 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.030 ns (Slow 100C) | +0.096 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.128 ns (Slow -40C) | +0.108 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.431 ns (Slow 100C) | +0.132 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +0.919 ns (Slow 100C) | +0.134 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.418 ns (Slow -40C) | +0.118 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +7.636 ns (Slow 100C) | +0.119 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.058 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +3.697 ns, Removal slack is +0.393 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +3.380 ns, Removal slack is +0.353 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 

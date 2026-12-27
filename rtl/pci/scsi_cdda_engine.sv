@@ -111,11 +111,15 @@ module scsi_cdda_engine #(
     logic        toc_mcda_valid;
     logic  [3:0] toc_hdr_magic;
     logic  [7:0] toc_num_trks;
+    logic  [7:0] toc_num_sess;
+    logic  [7:0] toc_last_sess_trk;
     logic [19:0] toc_leadout_lba;
 
-    wire  [7:0]  eff_num_trks    = (toc_mcda_valid && toc_num_trks != 8'd0) ?
-                                   ((toc_num_trks > 8'd62) ? 8'd62 : toc_num_trks) : 8'd1;
-    wire [19:0]  eff_leadout_lba = toc_mcda_valid ? toc_leadout_lba : cd_fallback_sectors[19:0];
+    wire  [7:0]  eff_num_trks      = (toc_mcda_valid && toc_num_trks != 8'd0) ?
+                                     ((toc_num_trks > 8'd62) ? 8'd62 : toc_num_trks) : 8'd1;
+    wire  [7:0]  eff_num_sess      = (toc_mcda_valid && toc_num_sess != 8'd0) ? toc_num_sess : 8'd1;
+    wire  [7:0]  eff_last_sess_trk = (toc_mcda_valid && toc_num_sess != 8'd0) ? toc_last_sess_trk : 8'd1;
+    wire [19:0]  eff_leadout_lba   = toc_mcda_valid ? toc_leadout_lba : cd_fallback_sectors[19:0];
 
     // -----------------------------------------------------------------------
     // 2. Shared 21-bit Sequential LBA <-> MSF Converter (reuses ALU for +150/-150)
@@ -365,7 +369,7 @@ module scsi_cdda_engine #(
                 2'd0: resp_data_next = toc_dlen[15:8];
                 2'd1: resp_data_next = toc_dlen[7:0];
                 2'd2: resp_data_next = 8'd1;
-                2'd3: resp_data_next = (c_toc_fmt == 2'd1) ? 8'd1 : eff_num_trks;
+                2'd3: resp_data_next = (c_toc_fmt == 2'd1) ? eff_num_sess : eff_num_trks;
             endcase
         end else if (c_st == C_TOC_EMIT) begin
             if (c_rd_sub[2])
@@ -411,20 +415,24 @@ module scsi_cdda_engine #(
         cmd_done  <= 1'b0;
 
         if (pwr_rst) begin
-            cd_mounted_d1   <= 1'b0;
-            toc_probe_pend  <= 1'b0;
-            toc_mcda_valid  <= 1'b0;
-            toc_hdr_magic   <= 4'b0000;
-            toc_num_trks    <= 8'd1;
-            toc_leadout_lba <= 20'd0;
+            cd_mounted_d1     <= 1'b0;
+            toc_probe_pend    <= 1'b0;
+            toc_mcda_valid    <= 1'b0;
+            toc_hdr_magic     <= 4'b0000;
+            toc_num_trks      <= 8'd1;
+            toc_num_sess      <= 8'd0;
+            toc_last_sess_trk <= 8'd1;
+            toc_leadout_lba   <= 20'd0;
         end else begin
             cd_mounted_d1 <= cd_mounted;
             if (cd_mounted_d1) begin
-                toc_probe_pend  <= (cd_fallback_sectors != 32'd0);
-                toc_mcda_valid  <= 1'b0;
-                toc_hdr_magic   <= 4'b0000;
-                toc_num_trks    <= 8'd1;
-                toc_leadout_lba <= 20'd0;
+                toc_probe_pend    <= (cd_fallback_sectors != 32'd0);
+                toc_mcda_valid    <= 1'b0;
+                toc_hdr_magic     <= 4'b0000;
+                toc_num_trks      <= 8'd1;
+                toc_num_sess      <= 8'd0;
+                toc_last_sess_trk <= 8'd1;
+                toc_leadout_lba   <= 20'd0;
             end
         end
 
@@ -542,9 +550,11 @@ module scsi_cdda_engine #(
                 BG_IDLE: begin
                     if (fg_cd_idle && c_st == C_IDLE && !cmd_req) begin
                         if (toc_probe_pend && cd_media_loaded) begin
-                            toc_hdr_magic <= 4'b0000;
-                            bg_cd_sd_rd   <= 1'b1;
-                            bg_st         <= BG_TOC_BLK0;
+                            toc_hdr_magic     <= 4'b0000;
+                            toc_num_sess      <= 8'd0;
+                            toc_last_sess_trk <= 8'd1;
+                            bg_cd_sd_rd       <= 1'b1;
+                            bg_st             <= BG_TOC_BLK0;
                         end else if (play_state == AST_PLAYING && cd_media_loaded &&
                                      !fetch_at_stop && ring_count <= 11'd436) begin
                             bg_part       <= 3'd0;
@@ -570,6 +580,14 @@ module scsi_cdda_engine #(
                             if (sd_buff_addr == 9'd8)  toc_leadout_lba[7:0]   <= sd_buff_dout;
                             if (sd_buff_addr == 9'd9)  toc_leadout_lba[15:8]  <= sd_buff_dout;
                             if (sd_buff_addr == 9'd10) toc_leadout_lba[19:16] <= sd_buff_dout[3:0];
+                            if (sd_buff_addr >= 9'd16 && sd_buff_addr[2:0] == 3'd0) begin
+                                logic [7:0] trk_n;
+                                trk_n = {2'b00, sd_buff_addr[8:3]} - 8'd1;
+                                if (trk_n <= ((toc_num_trks > 8'd62) ? 8'd62 : toc_num_trks) && sd_buff_dout[2]) begin
+                                    toc_num_sess      <= toc_num_sess + 8'd1;
+                                    toc_last_sess_trk <= trk_n;
+                                end
+                            end
                         end
                     end else if (!bg_cd_sd_rd) begin
                         bg_cd_sd_rd <= 1'b1;
@@ -703,8 +721,8 @@ module scsi_cdda_engine #(
                                 if ({cmd_cdb7, cmd_cdb8} == 16'd0) begin
                                     c_st <= C_DONE;
                                 end else if (tfmt == 2'd1) begin
-                                    trk_idx_ld      = 1'b1; trk_idx_sel = 2'd0; // 1
-                                    c_trk_end       <= 8'd1;
+                                    trk_idx_ld      = 1'b1; trk_idx_sel = 2'd0;
+                                    c_trk_end       <= eff_last_sess_trk;
                                     c_leadout_phase <= 1'b0;
                                     out_idx_clr     = 1'b1;
                                     c_st            <= C_TOC_HDR;
@@ -1049,8 +1067,11 @@ module scsi_cdda_engine #(
             else if (toc_raddr_step_en) toc_raddr <= toc_raddr_step;
 
             if (trk_idx_ld) begin
+                logic is_toc_fmt1;
+                is_toc_fmt1 = (c_st == C_IDLE) && (cmd_op_cls == 4'd1) &&
+                              (((cmd_cdb2[1:0] != 2'd0) ? cmd_cdb2[1:0] : cmd_cdb9[7:6]) == 2'd1);
                 unique case (trk_idx_sel)
-                    2'd0: c_trk_idx <= 8'd1;
+                    2'd0: c_trk_idx <= is_toc_fmt1 ? eff_last_sess_trk : 8'd1;
                     2'd1: c_trk_idx <= cmd_cdb6;
                     2'd2: c_trk_idx <= cmd_cdb4;
                     2'd3: c_trk_idx <= trk_inc_p1;
