@@ -41,12 +41,12 @@ module rtc_bq3285 #(
 
     logic [6:0] idx;
     // Active timekeeping & control registers; non-ticked regs 1,3,5,6 live in cmos_ram M10K
-    logic [7:0] rtc_sec, rtc_min, rtc_hr, rtc_dom, rtc_mon, rtc_yr;
-    logic [6:0] rtc_reg_a; // bit 7 UIP is read-only 0
+    logic [7:0] rtc_sec, rtc_min, rtc_hr, rtc_dow, rtc_dom, rtc_mon, rtc_yr;
+    logic [6:0] rtc_reg_a; // bit 7 UIP is asserted 244 us prior to 1 Hz update
     logic [7:0] rtc_reg_b;
     logic [3:0] rtc_reg_c; // {IRQF, PF, AF, UF} = bits [7:4]
     logic [3:0] rtc_alrm_v; // written flags for M10K-backed regs 1, 3, 5, 6
-    logic [1:0] rtc_inc_st; // 0=idle, 1=sec, 2=min, 3=hour (1 shared bcd_inc!)
+    logic [2:0] rtc_inc_st; // 0=idle, 1=sec, 2=min, 3=hr, 4=dom, 5=mon, 6=yr
     logic       prev_hps_tog;
 
     (* ramstyle = "M10K" *) logic [7:0] cmos_ram [0:127];
@@ -64,8 +64,33 @@ module rtc_bq3285 #(
 
     initial begin
         for (int i = 0; i < 128; i++) cmos_ram[i] = 8'h00;
-        cmos_ram[50] = 8'h19;
+        cmos_ram[50] = 8'h20;
+        cmos_ram[63] = 8'h20;
     end
+
+    function automatic logic [7:0] bcd_to_bin(input logic [7:0] v);
+        return ({1'b0, v[7:4], 3'b000} + {3'b000, v[7:4], 1'b0}) + {4'd0, v[3:0]};
+    endfunction
+
+    function automatic logic [7:0] fmt_hps_field(input logic [7:0] bcd_v, input logic bin_mode);
+        return bin_mode ? bcd_to_bin(bcd_v) : bcd_v;
+    endfunction
+
+    function automatic logic [7:0] fmt_hps_hr(
+        input logic [7:0] bcd_hr,
+        input logic       bin_mode,
+        input logic       mode_24h
+    );
+        logic [7:0] h_bin, h12_bin, h12_bcd;
+        h_bin = bcd_to_bin(bcd_hr);
+        if (mode_24h) begin
+            return bin_mode ? h_bin : bcd_hr;
+        end else begin
+            h12_bin = (h_bin == 8'd0) ? 8'd12 : ((h_bin > 8'd12) ? (h_bin - 8'd12) : h_bin);
+            h12_bcd = (h12_bin >= 8'd10) ? (8'h10 | (h12_bin - 8'd10)) : h12_bin;
+            return {(h_bin >= 8'd12), (bin_mode ? h12_bin[6:0] : h12_bcd[6:0])};
+        end
+    endfunction
 
     // 32.768 kHz 0-ppm fractional NCO for periodic interrupt & 1 Hz timekeeping
     localparam bit          RTC_FAST   = (CLK_HZ <= 32_768);
@@ -99,14 +124,47 @@ module rtc_bq3285 #(
         cmos_q <= cmos_ram[mem_raddr];
     end
 
-    // Single shared BCD/binary incrementer stepped over 3 cycles at 1 Hz
-    wire [7:0] inc_cur   = (rtc_inc_st == 2'd1) ? rtc_sec : (rtc_inc_st == 2'd2) ? rtc_min : rtc_hr;
-    wire [7:0] inc_max   = (rtc_inc_st == 2'd3) ? (rtc_reg_b[2] ? 8'd23 : 8'h23)
-                                                : (rtc_reg_b[2] ? 8'd59 : 8'h59);
-    wire       inc_wrap  = (inc_cur >= inc_max);
-    wire [7:0] inc_next  = inc_wrap ? 8'h00 :
-                           (!rtc_reg_b[2] && (inc_cur[3:0] == 4'd9)) ? {inc_cur[7:4] + 4'd1, 4'd0} :
-                                                                        (inc_cur + 8'd1);
+    // Shared BCD/binary calendar incrementer stepped across states 1..6 at 1 Hz
+    wire [7:0] mon_bin    = rtc_reg_b[2] ? rtc_mon : bcd_to_bin(rtc_mon);
+    wire [7:0] yr_bin     = rtc_reg_b[2] ? rtc_yr  : bcd_to_bin(rtc_yr);
+    wire       is_30d_mon = (mon_bin == 8'd4) || (mon_bin == 8'd6) || (mon_bin == 8'd9) || (mon_bin == 8'd11);
+    wire [7:0] dom_max    = (mon_bin == 8'd2) ? ((yr_bin[1:0] == 2'b00) ? (rtc_reg_b[2] ? 8'd29 : 8'h29)
+                                                                        : (rtc_reg_b[2] ? 8'd28 : 8'h28)) :
+                            is_30d_mon        ? (rtc_reg_b[2] ? 8'd30 : 8'h30) :
+                                                (rtc_reg_b[2] ? 8'd31 : 8'h31);
+
+    logic [7:0] inc_cur, inc_max, inc_wrap_val;
+    always_comb begin
+        unique case (rtc_inc_st)
+            3'd1: begin inc_cur = rtc_sec; inc_max = rtc_reg_b[2] ? 8'd59  : 8'h59; inc_wrap_val = 8'h00; end
+            3'd2: begin inc_cur = rtc_min; inc_max = rtc_reg_b[2] ? 8'd59  : 8'h59; inc_wrap_val = 8'h00; end
+            3'd3: begin inc_cur = rtc_hr;  inc_max = rtc_reg_b[2] ? 8'd23  : 8'h23; inc_wrap_val = 8'h00; end
+            3'd4: begin inc_cur = rtc_dom; inc_max = dom_max;                       inc_wrap_val = 8'h01; end
+            3'd5: begin inc_cur = rtc_mon; inc_max = rtc_reg_b[2] ? 8'd12  : 8'h12; inc_wrap_val = 8'h01; end
+            default: begin
+                  inc_cur = rtc_yr;  inc_max = rtc_reg_b[2] ? 8'hFF  : 8'h99; inc_wrap_val = 8'h00;
+            end
+        endcase
+    end
+
+    wire       inc_wrap = (inc_cur >= inc_max);
+    wire [7:0] inc_next = inc_wrap ? inc_wrap_val :
+                          (!rtc_reg_b[2] && (inc_cur[3:0] == 4'd9)) ? {inc_cur[7:4] + 4'd1, 4'd0} :
+                                                                       (inc_cur + 8'd1);
+
+    wire [6:0] hr12_11     = rtc_reg_b[2] ? 7'd11 : 7'h11;
+    wire [6:0] hr12_12     = rtc_reg_b[2] ? 7'd12 : 7'h12;
+    wire [6:0] hr12_inc    = (!rtc_reg_b[2] && (rtc_hr[3:0] == 4'd9)) ? {rtc_hr[6:4] + 3'd1, 4'd0}
+                                                                       : (rtc_hr[6:0] + 7'd1);
+    wire [7:0] hr_next_val = rtc_reg_b[1] ? inc_next :
+                             (rtc_hr[6:0] == hr12_11) ? {~rtc_hr[7], hr12_12} :
+                             (rtc_hr[6:0] >= hr12_12) ? { rtc_hr[7], 7'h01}   :
+                                                        { rtc_hr[7], hr12_inc};
+    wire       hr_wrap_day = rtc_reg_b[1] ? inc_wrap : ((rtc_hr[6:0] == hr12_11) && rtc_hr[7]);
+
+    wire       osc_div_rst = (rtc_reg_a[6:5] == 2'b11);
+    wire       rtc_uip     = !rtc_reg_b[7] && !osc_div_rst &&
+                             ((tick_cnt >= 15'd32760) || (rtc_inc_st != 3'd0));
 
     assign irq = rtc_reg_c[3];
 
@@ -125,12 +183,12 @@ module rtc_bq3285 #(
                 7'd7:  rdata = rtc_dom;
                 7'd8:  rdata = rtc_mon;
                 7'd9:  rdata = rtc_yr;
-                7'd10: rdata = {1'b0, rtc_reg_a};
+                7'd10: rdata = {rtc_uip, rtc_reg_a};
                 7'd11: rdata = rtc_reg_b;
                 7'd12: rdata = {rtc_reg_c, 4'h0};
                 7'd13: rdata = 8'h80; // Reg D: VRT=1
                 7'd1, 7'd3, 7'd5, 7'd6:
-                       rdata = rtc_alrm_v[alrm_slot] ? cmos_val : ((idx == 7'd6) ? 8'h02 : 8'h00);
+                       rdata = rtc_alrm_v[alrm_slot] ? cmos_val : ((idx == 7'd6) ? rtc_dow : 8'h00);
                 default: rdata = cmos_val;
             endcase
         end
@@ -184,95 +242,64 @@ module rtc_bq3285 #(
     end
 
     always_ff @(posedge clk) begin
-        if (rst) begin
+        if (pwr_rst) begin
             idx             <= 7'd0;
             nco_32k         <= 26'd0;
             tick_cnt        <= 15'd0;
-            prev_hps_tog    <= rtc_hps[64];
+            prev_hps_tog    <= (rtc_hps[39:24] != 16'd0) ? ~rtc_hps[64] : rtc_hps[64];
             cmos_byp_v      <= 1'b0;
             cmos_byp_d      <= 8'h00;
             isa_cmos_hold_q <= 8'h00;
-            rtc_inc_st      <= 2'd0;
-            // Default date/time: 1996-12-16 12:00:00, 24h BCD mode
-            rtc_sec      <= 8'h00;
-            rtc_min      <= 8'h00;
-            rtc_hr       <= 8'h12;
-            rtc_dom      <= 8'h16;
-            rtc_mon      <= 8'h12;
-            rtc_yr       <= 8'h96;
-            rtc_reg_a    <= 7'h26; // 32.768 kHz osc, 1.024 kHz periodic default
-            rtc_reg_b    <= 8'h02; // 24-hour BCD mode
-            rtc_reg_c    <= 4'h0;
+            rtc_inc_st      <= 3'd0;
+            // Fallback date/time when unseeded: 1996-12-16 12:00:00 (Mon), 24h BCD mode
+            rtc_sec         <= 8'h00;
+            rtc_min         <= 8'h00;
+            rtc_hr          <= 8'h12;
+            rtc_dow         <= 8'h02;
+            rtc_dom         <= 8'h16;
+            rtc_mon         <= 8'h12;
+            rtc_yr          <= 8'h96;
+            rtc_reg_a       <= 7'h26; // 32.768 kHz osc, 1.024 kHz periodic default
+            rtc_reg_b       <= 8'h02; // 24-hour BCD mode
+            rtc_reg_c       <= 4'h0;
         end else begin
-            cmos_byp_v <= isa_cmos_wr || (!nv_rd_en && do_nv_wr && (nv_wr_addr == idx));
-            if (isa_cmos_wr)
-                cmos_byp_d <= wdata;
-            else if (do_nv_wr && (nv_wr_addr == idx))
-                cmos_byp_d <= nv_wr_data;
-
-            if (isa_cmos_wr)
-                isa_cmos_hold_q <= wdata;
-            else if (!nv_rd_en || nv_refetch_q)
-                isa_cmos_hold_q <= cmos_live;
-
-            // Seed from MiSTer HPS RTC when updated
-            if (rtc_hps[64] != prev_hps_tog) begin
-                prev_hps_tog <= rtc_hps[64];
-                rtc_sec <= rtc_hps[7:0];
-                rtc_min <= rtc_hps[15:8];
-                rtc_hr  <= rtc_hps[23:16];
-                rtc_dom <= rtc_hps[31:24];
-                rtc_mon <= rtc_hps[39:32];
-                rtc_yr  <= rtc_hps[47:40];
-            end
-
-            // Reading Reg C clears interrupt flags
-            if (cs && !we && !is_index_port && idx == 7'd12) begin
-                rtc_reg_c <= 4'h0;
-            end
-
-            // ISA Writes
-            if (cs && we) begin
-                if (is_index_port) begin
-                    idx <= wdata[6:0];
-                end else begin
-                    unique case (idx)
-                        7'd0:  rtc_sec   <= wdata;
-                        7'd2:  rtc_min   <= wdata;
-                        7'd4:  rtc_hr    <= wdata;
-                        7'd7:  rtc_dom   <= wdata;
-                        7'd8:  rtc_mon   <= wdata;
-                        7'd9:  rtc_yr    <= wdata;
-                        7'd10: rtc_reg_a <= wdata[6:0];
-                        7'd11: begin
-                            rtc_reg_b    <= wdata;
-                            rtc_reg_c[3] <= (rtc_reg_c[2] & wdata[6]) | (rtc_reg_c[1] & wdata[5]) | (rtc_reg_c[0] & wdata[4]);
-                        end
-                        default: ;
-                    endcase
-                end
-            end
-
             // Multi-cycle 1 Hz shared BCD/binary calendar increment
-            if (rtc_inc_st != 2'd0) begin
+            if (rtc_inc_st != 3'd0) begin
                 unique case (rtc_inc_st)
-                    2'd1: begin
+                    3'd1: begin
                         rtc_sec    <= inc_next;
-                        rtc_inc_st <= inc_wrap ? 2'd2 : 2'd0;
+                        rtc_inc_st <= inc_wrap ? 3'd2 : 3'd0;
                     end
-                    2'd2: begin
+                    3'd2: begin
                         rtc_min    <= inc_next;
-                        rtc_inc_st <= inc_wrap ? 2'd3 : 2'd0;
+                        rtc_inc_st <= inc_wrap ? 3'd3 : 3'd0;
+                    end
+                    3'd3: begin
+                        rtc_hr     <= hr_next_val;
+                        if (hr_wrap_day)
+                            rtc_dow <= (rtc_dow >= 8'd7) ? 8'd1 : (rtc_dow + 8'd1);
+                        rtc_inc_st <= hr_wrap_day ? 3'd4 : 3'd0;
+                    end
+                    3'd4: begin
+                        rtc_dom    <= inc_next;
+                        rtc_inc_st <= inc_wrap ? 3'd5 : 3'd0;
+                    end
+                    3'd5: begin
+                        rtc_mon    <= inc_next;
+                        rtc_inc_st <= inc_wrap ? 3'd6 : 3'd0;
                     end
                     default: begin
-                        rtc_hr     <= inc_next;
-                        rtc_inc_st <= 2'd0;
+                        rtc_yr     <= inc_next;
+                        rtc_inc_st <= 3'd0;
                     end
                 endcase
             end
 
-            // 32.768 kHz Periodic & 1 Hz Calendar Tick (0-ppm fractional NCO)
-            if (RTC_FAST || (nco_32k >= RTC_THR)) begin
+            // 32.768 kHz Periodic & 1 Hz Calendar Tick (0-ppm fractional NCO, active across warm rst)
+            if (osc_div_rst) begin
+                nco_32k  <= 26'd0;
+                tick_cnt <= 15'd0;
+            end else if (RTC_FAST || (nco_32k >= RTC_THR)) begin
                 logic [14:0] next_tc, edge_bits;
                 logic        pf_hit;
                 nco_32k   <= RTC_FAST ? 26'd0 : (nco_32k - RTC_THR);
@@ -299,19 +326,86 @@ module rtc_bq3285 #(
                     4'd15: pf_hit = edge_bits[14];
                 endcase
 
-                if (pf_hit) begin
+                if (!rst && pf_hit) begin
                     rtc_reg_c[2] <= 1'b1;
                     if (rtc_reg_b[6]) rtc_reg_c[3] <= 1'b1;
                 end
 
                 // 1 Hz update when 15-bit counter wraps (32768 ticks)
                 if (next_tc == 15'd0 && !rtc_reg_b[7]) begin
-                    rtc_reg_c[0] <= 1'b1; // UF
-                    if (rtc_reg_b[4]) rtc_reg_c[3] <= 1'b1;
-                    rtc_inc_st   <= 2'd1;
+                    if (!rst) begin
+                        rtc_reg_c[0] <= 1'b1; // UF
+                        if (rtc_reg_b[4]) rtc_reg_c[3] <= 1'b1;
+                    end
+                    rtc_inc_st <= 3'd1;
                 end
             end else begin
                 nco_32k <= nco_32k + RTC_32K_HZ;
+            end
+
+            // Seed from MiSTer HPS RTC when updated (captured even during warm/boot rst hold)
+            if (rtc_hps[64] != prev_hps_tog) begin
+                prev_hps_tog <= rtc_hps[64];
+                tick_cnt     <= 15'd0;
+                rtc_inc_st   <= 3'd0;
+                rtc_sec      <= fmt_hps_field(rtc_hps[7:0],   rtc_reg_b[2]);
+                rtc_min      <= fmt_hps_field(rtc_hps[15:8],  rtc_reg_b[2]);
+                rtc_hr       <= fmt_hps_hr   (rtc_hps[23:16], rtc_reg_b[2], rtc_reg_b[1]);
+                rtc_dom      <= fmt_hps_field(rtc_hps[31:24], rtc_reg_b[2]);
+                rtc_mon      <= fmt_hps_field(rtc_hps[39:32], rtc_reg_b[2]);
+                rtc_yr       <= fmt_hps_field(rtc_hps[47:40], rtc_reg_b[2]);
+                rtc_dow      <= {5'd0, rtc_hps[50:48]} + 8'd1;
+            end
+
+            if (rst) begin
+                // bq3285 RESET# clears interrupt enables/flags & SQWE while preserving timekeeping
+                idx             <= 7'd0;
+                cmos_byp_v      <= 1'b0;
+                cmos_byp_d      <= 8'h00;
+                isa_cmos_hold_q <= 8'h00;
+                rtc_reg_b[7:3]  <= 5'b00000;
+                rtc_reg_c       <= 4'h0;
+            end else begin
+                cmos_byp_v <= isa_cmos_wr || (!nv_rd_en && do_nv_wr && (nv_wr_addr == idx));
+                if (isa_cmos_wr)
+                    cmos_byp_d <= wdata;
+                else if (do_nv_wr && (nv_wr_addr == idx))
+                    cmos_byp_d <= nv_wr_data;
+
+                if (isa_cmos_wr)
+                    isa_cmos_hold_q <= wdata;
+                else if (!nv_rd_en || nv_refetch_q)
+                    isa_cmos_hold_q <= cmos_live;
+
+                // Reading Reg C clears interrupt flags
+                if (cs && !we && !is_index_port && idx == 7'd12) begin
+                    rtc_reg_c <= 4'h0;
+                end
+
+                // ISA Writes
+                if (cs && we) begin
+                    if (is_index_port) begin
+                        idx <= wdata[6:0];
+                    end else begin
+                        unique case (idx)
+                            7'd0:  rtc_sec   <= wdata;
+                            7'd2:  rtc_min   <= wdata;
+                            7'd4:  rtc_hr    <= wdata;
+                            7'd6:  rtc_dow   <= wdata;
+                            7'd7:  rtc_dom   <= wdata;
+                            7'd8:  rtc_mon   <= wdata;
+                            7'd9:  rtc_yr    <= wdata;
+                            7'd10: rtc_reg_a <= wdata[6:0];
+                            7'd11: begin
+                                rtc_reg_b    <= wdata;
+                                if (wdata[7])
+                                    rtc_inc_st <= 3'd0;
+                                rtc_reg_c[3] <= (rtc_reg_c[2] & wdata[6]) | (rtc_reg_c[1] & wdata[5]) | (rtc_reg_c[0] & wdata[4]);
+                            end
+                            default: ;
+                        endcase
+                    end
+                end
             end
         end
     end

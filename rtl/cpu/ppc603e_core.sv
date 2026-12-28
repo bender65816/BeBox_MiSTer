@@ -3219,8 +3219,10 @@ module ppc603e_core
                          ex_spr_num == SPR_SRR0  || ex_spr_num == SPR_SRR1)
                                                   ex_sys_rd_kind = 3'd6;
                 else if (ex_spr_num == SPR_DEC)   ex_sys_rd_kind = 3'd3;
-                else if (ex_spr_num == SPR_TBL_R) ex_sys_rd_kind = 3'd4;
-                else if (ex_spr_num == SPR_TBU_R) ex_sys_rd_kind = 3'd5;
+                else if (ex_spr_num == SPR_TBL_R || ex_spr_num == SPR_TBL_W)
+                                                  ex_sys_rd_kind = 3'd4;
+                else if (ex_spr_num == SPR_TBU_R || ex_spr_num == SPR_TBU_W)
+                                                  ex_sys_rd_kind = 3'd5;
                 else                              ex_sys_rd_kind = 3'd2;
             end else if (ex_xo10 == 10'd83 || ex_xo10 == 10'd595 || ex_xo10 == 10'd659) begin
                 ex_sys_rd_kind = 3'd2;

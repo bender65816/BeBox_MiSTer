@@ -12,6 +12,7 @@ extern uint32_t asm_test_btb_torture(uint32_t expected_jt_acc);
 extern uint32_t asm_test_update_forms(volatile uint32_t *buf);
 extern uint32_t asm_test_iabr_and_smc(void);
 extern uint32_t asm_test_twi_srr1(void);
+extern uint32_t asm_test_timebase_sprs(void);
 extern void asm_enable_mmu(void);
 extern uint32_t asm_test_update_fault_rollback(uint32_t va_page0, uint32_t va_page1);
 extern uint32_t asm_test_mapped_dcbf_and_smc(uint32_t va_rw, uint32_t va_code);
@@ -128,8 +129,10 @@ void c_main(void) {
     if (rc != 0U) fail(rc);
     puts_uart("OK\n");
 
-    puts_uart("  6. twi EXC_PROGRAM SRR1[18:16] (MSR[ILE]=0)... ");
+    puts_uart("  6. twi EXC_PROGRAM SRR1[18:16] & Timebase SPRs (268/269/284/285)... ");
     rc = asm_test_twi_srr1();
+    if (rc != 0U) fail(rc);
+    rc = asm_test_timebase_sprs();
     if (rc != 0U) fail(rc);
     puts_uart("OK\n");
 
@@ -186,7 +189,8 @@ void c_main(void) {
 #endif
 
     volatile uint32_t *cnts = (volatile uint32_t *)0x00040000U;
-    if (cnts[1] != 1U) fail(0x2301U); // program_trap_count
+    if (cnts[0] != 1U) fail(0x2300U); // syscall_count
+    if (cnts[1] != 3U) fail(0x2301U); // program_trap_count (1 twi + 2 user mfspr 284/285)
     if (cnts[5] <  1U) fail(0x2302U); // itlb_miss_count
     if (cnts[6] <  2U) fail(0x2303U); // dtlb_lmiss_count
     if (cnts[7] <  2U) fail(0x2304U); // dtlb_smiss_count

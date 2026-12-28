@@ -177,6 +177,9 @@ vec_syscall:
     lwz     4, 0x00(3)
     addi    4, 4, 1
     stw     4, 0x00(3)
+    mfspr   4, SPR_SRR1
+    rlwinm  4, 4, 0, 18, 16    /* Return to supervisor mode (clear MSR[PR]) */
+    mtspr   SPR_SRR1, 4
     mfspr   3, SPR_SPRG0
     mfspr   4, SPR_SPRG1
     rfi
@@ -1166,6 +1169,92 @@ fail_1602: li 3, 0x1602; blr
 fail_1603: li 3, 0x1603; blr
 fail_1604: li 3, 0x1604; blr
 fail_1605: li 3, 0x1605; blr
+
+/*
+ * 6b. Timebase SPR Readback (Supervisor mfspr 284/285 vs User-Mode Trap)
+ */
+    .globl asm_test_timebase_sprs
+asm_test_timebase_sprs:
+    lis     4, 0x1357
+    ori     4, 4, 0x9BDF
+    lis     5, 0x8765
+    ori     5, 5, 0x4320
+    mtspr   285, 4
+    mtspr   284, 5
+    isync
+
+    mfspr   6, 285
+    mfspr   7, 284
+    mfspr   8, 269
+    mfspr   9, 268
+    mftbu   10
+    mftb    11
+
+    cmplw   6, 4
+    bne     fail_1651
+    cmplw   8, 4
+    bne     fail_1652
+    cmplw   10, 4
+    bne     fail_1653
+    subf    12, 5, 7
+    cmplwi  12, 64
+    bgt     fail_1654
+    subf    12, 7, 9
+    cmplwi  12, 64
+    bgt     fail_1655
+    subf    12, 7, 11
+    cmplwi  12, 64
+    bgt     fail_1656
+
+    /* Enter user mode (MSR[PR]=1) in real mode and verify 268/269 work while 284/285 trap */
+    lis     6, 0x0004
+    lwz     8, 0x04(6)
+    mfmsr   4
+    ori     5, 4, 0x4000
+    mtmsr   5
+    isync
+
+    mftbu   10
+    mfspr   11, 268
+    lis     7, 0x1357
+    ori     7, 7, 0x9BDF
+    cmplw   10, 7
+    bne     user_tb_fail
+
+    li      7, 0
+    stw     7, 0x40(6)
+    mfspr   10, 284            /* Must trap to 0x0700 (SRR1[18]=1) */
+    lwz     9, 0x04(6)
+    addi    8, 8, 1
+    cmplw   9, 8
+    bne     user_tb_fail
+    lwz     10, 0x40(6)
+    andis.  10, 10, 0x000F
+    lis     11, 0x0004
+    cmplw   10, 11
+    bne     user_tb_fail
+
+    li      7, 0
+    stw     7, 0x40(6)
+    mfspr   10, 285            /* Must trap to 0x0700 (SRR1[18]=1) */
+    lwz     9, 0x04(6)
+    addi    8, 8, 1
+    cmplw   9, 8
+    bne     user_tb_fail
+
+    sc                         /* Return to supervisor mode */
+    li      3, 0
+    blr
+user_tb_fail:
+    sc
+    li      3, 0x1657
+    blr
+fail_1651: li 3, 0x1651; blr
+fail_1652: li 3, 0x1652; blr
+fail_1653: li 3, 0x1653; blr
+fail_1654: li 3, 0x1654; blr
+fail_1655: li 3, 0x1655; blr
+fail_1656: li 3, 0x1656; blr
 
 /*
  * 7. Configure BATs + SDR1 + SRs and Enable MSR[IR|DR] (keeping MSR[ILE]=0)

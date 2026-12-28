@@ -265,6 +265,15 @@ static __attribute__((noinline, minsize)) void chk_byte(uint32_t code, uint32_t 
     if (got != exp) fail_io(code, (idx << 16) | ((uint32_t)exp << 8) | got);
 }
 
+static __attribute__((noinline, minsize)) void chk_cmos_tbl(const uint8_t *iv, uint32_t n, uint32_t err) {
+    for (uint32_t i = 0; i < n; i++) chk_byte(err, iv[i * 2U], iv[i * 2U + 1U], cmos_read(iv[i * 2U]));
+}
+
+static __attribute__((noinline, minsize)) void chk_rtc_warm_bin(uint32_t err) {
+    static const uint8_t exp_bin[] = {11U, 0x07U, 9U, 126U, 4U, 15U};
+    chk_cmos_tbl(exp_bin, 3U, err);
+}
+
 static __attribute__((noinline, minsize)) void chk_toc_fmt1(const uint8_t *cdb, const uint8_t *exp12, uint32_t err) {
     volatile uint8_t *tbuf = (volatile uint8_t *)0x00020000U;
     scsi_rd_mbuf(3, cdb, 10, 12, err);
@@ -274,8 +283,8 @@ static __attribute__((noinline, minsize)) void chk_toc_fmt1(const uint8_t *cdb, 
 static inline uint8_t wss_read(uint8_t reg) { return vga_idx_rd(0x0830, reg); }
 
 static __attribute__((noinline, minsize)) void chk_cmos_extra(uint32_t err) {
-    if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U || cmos_read(127) != 0xC9U)
-        fail_io(err, cmos_read(127));
+    static const uint8_t exp_ex[] = {3U, 0x37U, 6U, 0x05U, 127U, 0xC9U};
+    chk_cmos_tbl(exp_ex, 3U, err);
 }
 
 static __attribute__((noinline, minsize)) void verify_cmos_block(uint32_t err_base) {
@@ -768,12 +777,14 @@ __attribute__((minsize)) void c_io_main(void) {
     if (boot_stage == 1U) {
         puts_com4("[IO] B2\n");
         verify_cmos_block(0x900);
+        chk_rtc_warm_bin(0x907);
         arm_warm_reboot_spin(2U, 0x80021122U, 0x80033344U, 0x80015566U, 0x11110001U, 0x72U, 0x908U, 0x5A5A0000U);
     }
 
     if (boot_stage == 2U) {
-        puts_com4("[IO] B3... ");
+        puts_com4("[IO] B3 ");
         verify_cmos_block(0x910);
+        chk_rtc_warm_bin(0x917);
         verify_scsi_ptrs_zero(0x950);
         verify_l2_sentinels(0x11110001U, 1, 0x960);
         run_sound_c_playback(0x73, 0x74, 0x920);
@@ -788,10 +799,8 @@ __attribute__((minsize)) void c_io_main(void) {
         verify_cmos_block(0x990);
         verify_scsi_ptrs_zero(0x9A0);
         verify_l2_sentinels(0x22220002U, 0, 0x9D0);
-        cmos_write(3,   0x37U);
-        cmos_write(6,   0x05U);
-        cmos_write(127, 0xC9U);
-        cmos_write(64,  0x04U);
+        static const uint8_t wr_b4[] = {3U, 0x37U, 6U, 0x05U, 127U, 0xC9U, 64U, 0x04U};
+        vga_wr_tbl(0x0070, wr_b4, 4U);
         out8(0x0C00, 0x76);
         for (;;) {
             verify_cmos_block(0x9E0);
@@ -809,8 +818,8 @@ __attribute__((minsize)) void c_io_main(void) {
         puts_com4("[IO] B5 ");
         verify_cmos_block(0x9F0);
         chk_cmos_extra(0x9F4);
-        if ((cmos_read(1) | cmos_read(5)) != 0x00U || cmos_read(64) != 0x04U)
-            fail_io(0x9F4, cmos_read(64));
+        static const uint8_t exp_b5[] = {1U, 0U, 5U, 0U, 64U, 4U, 11U, 2U, 9U, 0x26U};
+        chk_cmos_tbl(exp_b5, 5U, 0x9F4U);
         delay_tb(8000U);
         scsi_host_init();
         chk_toc_fmt1(cdb_ms_lba, exp_ms_lba, 0x9F5);
@@ -830,8 +839,16 @@ __attribute__((minsize)) void c_io_main(void) {
         for (;;) {}
     }
 
-    if (cmos_read(50) != 0x19U || cmos_read(14) != 0x00U || cmos_read(63) != 0x00U || cmos_read(6) != 0x02U)
-        fail_io(0x1F0, cmos_read(50));
+    {
+        static const uint8_t exp_b0[] = {
+            50U, 0x20U, 14U, 0x00U, 63U, 0x20U, 6U, 0x02U,
+            9U,  0x26U, 8U,  0x12U, 7U,  0x28U, 4U, 0x14U, 2U, 0x35U
+        };
+        chk_cmos_tbl(exp_b0, 9U, 0x1F0U);
+        uint32_t tb_w;
+        __asm__ volatile("mfspr %0, 284" : "=r"(tb_w));
+        if ((uint32_t)(tb_read() - tb_w) > 64U) fail_io(0x1F1, tb_w);
+    }
 
     puts_com4("[IO] Start\n");
     scsi_host_init();
@@ -1203,8 +1220,9 @@ __attribute__((minsize)) void c_io_main(void) {
             cmos_write(i, v);
             sum += v;
         }
+        static const uint8_t wr_bin[] = {64U, 0x01U, 11U, 0x87U, 9U, 126U, 4U, 15U, 11U, 0x47U};
         cmos_write(63, (uint8_t)(sum & 0xFFU));
-        cmos_write(64, 0x01U); // Stage 1 -> Boot #2 after 8042 0xFE
+        vga_wr_tbl(0x0070, wr_bin, 5U);
         verify_cmos_block(0x880);
     }
 

@@ -423,8 +423,12 @@ int main(int argc, char **argv) {
         top->eval();
     };
     if (selftest_mode) {
-        // Mount blank 0xFF VD4 NVRAM while rst == 1 (matching Main_MiSTer bebox_init)
+        // Mount blank 0xFF VD4 NVRAM & send UIO_RTC BCD seed (2026-12-28 14:35:58 Mon) while rst == 1
         mount_vd(4, vnvram4.size(), false);
+        top->rtc_hps[0] = 0x28143558U;
+        top->rtc_hps[1] = 0x40012612U;
+        top->rtc_hps[2] = 0x00000001U;
+        step_sys_basic();
     }
     top->rst = 0;
     top->eval();

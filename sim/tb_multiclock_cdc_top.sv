@@ -129,7 +129,18 @@ module tb_multiclock_cdc_top (
     output logic  [7:0] ddr_be,
     output logic [63:0] ddr_wdata,
     input  logic        ddr_rvalid,
-    input  logic [63:0] ddr_rdata
+    input  logic [63:0] ddr_rdata,
+
+    // 5. Fast-clocked Benchmarq bq3285 RTC unit verification (32.768 kHz = 1 tick/clk_sys)
+    input  logic        rtc_pwr_rst,
+    input  logic        rtc_rst,
+    input  logic        rtc_cs,
+    input  logic        rtc_we,
+    input  logic  [2:0] rtc_addr,
+    input  logic  [7:0] rtc_wdata,
+    output logic  [7:0] rtc_rdata,
+    output logic        rtc_irq,
+    input  logic [64:0] rtc_hps_in
 );
 
     bebox_tb_irq_cdc u_tb_irq (
@@ -255,6 +266,28 @@ module tb_multiclock_cdc_top (
         .ddr_wdata        (ddr_wdata),
         .ddr_rvalid       (ddr_rvalid),
         .ddr_rdata        (ddr_rdata)
+    );
+
+    logic [7:0] rtc_nv_rdata_unused;
+    logic       rtc_dirty_unused;
+    rtc_bq3285 #(.CLK_HZ(32_768)) u_rtc_fast (
+        .clk            (clk_sys),
+        .pwr_rst        (rtc_pwr_rst),
+        .rst            (rtc_rst),
+        .cs             (rtc_cs),
+        .we             (rtc_we),
+        .addr           (rtc_addr),
+        .wdata          (rtc_wdata),
+        .rdata          (rtc_rdata),
+        .irq            (rtc_irq),
+        .rtc_hps        (rtc_hps_in),
+        .nv_rd_en       (1'b0),
+        .nv_we          (1'b0),
+        .nv_clr_alrm    (1'b0),
+        .nv_addr        (7'd0),
+        .nv_wdata       (8'h00),
+        .nv_rdata       (rtc_nv_rdata_unused),
+        .cmos_dirty_stb (rtc_dirty_unused)
     );
 
 endmodule

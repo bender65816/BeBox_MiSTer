@@ -130,6 +130,7 @@ net_tests: $(BUILD_DIR)/tb_bebox_net $(BUILD_DIR)/test_bebox_net.bin
 
 CDC_RTL := \
 	$(RTL_DIR)/chipset/bebox_cdc_bridges.sv \
+	$(RTL_DIR)/isa/rtc_bq3285.sv \
 	tb_multiclock_cdc_top.sv
 
 $(BUILD_DIR)/tb_multiclock_cdc: $(CDC_RTL) tb_multiclock_cdc.cpp

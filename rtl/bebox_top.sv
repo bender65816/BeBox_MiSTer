@@ -1191,7 +1191,8 @@ module bebox_top #(
     wire nv_rtc_we       = nv_load_byte_wr || (nv_st == NV_DEFAULT);
     wire nv_rtc_clr_alrm = (nv_st == NV_DEFAULT) && (nv_def_idx == 7'd0);
     wire [6:0] nv_rtc_addr  = (nv_st == NV_DEFAULT) ? nv_def_idx : sd_buff_addr[6:0];
-    wire [7:0] nv_rtc_wdata = (nv_st == NV_DEFAULT) ? ((nv_def_idx == 7'd50) ? 8'h19 : 8'h00) : sd_buff_dout;
+    wire       nv_def_c20   = (nv_def_idx == 7'd50) || (nv_def_idx == 7'd63);
+    wire [7:0] nv_rtc_wdata = (nv_st == NV_DEFAULT) ? (nv_def_c20 ? 8'h20 : 8'h00) : sd_buff_dout;
 
     always_ff @(posedge clk_sys) begin
         if (pwr_rst) begin

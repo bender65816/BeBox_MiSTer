@@ -1053,6 +1053,15 @@ private:
         top_->clk_sys = 0;
         top_->clk_cpu = 0;
         top_->clk_ddr = 0;
+        top_->rtc_pwr_rst = 0;
+        top_->rtc_rst = 0;
+        top_->rtc_cs = 0;
+        top_->rtc_we = 0;
+        top_->rtc_addr = 0;
+        top_->rtc_wdata = 0;
+        top_->rtc_hps_in[0] = 0;
+        top_->rtc_hps_in[1] = 0;
+        top_->rtc_hps_in[2] = 0;
         top_->tb_tick_sys = 0;
         top_->irq_sources_sys = 0;
         top_->cpu_sync_drain_req = 0;
@@ -2300,6 +2309,142 @@ int main(int argc, char** argv) {
     std::printf("=== ALL %zu DIRECTED WC + LFB CACHE MULTI-CLOCK RUNS PASSED (random sweep WC merges=%llu) ===\n",
                 wc_lfb_sweeps.size(),
                 static_cast<unsigned long long>(grand.pci_wc_merged));
+
+    // Directed Benchmarq bq3285 RTC verification (reset-hold rtc_hps seed, UIP, leap/year/12h/binary rollover)
+    {
+        auto top = std::make_unique<Vtb_multiclock_cdc_top>();
+        top->clk_sys = 0; top->clk_cpu = 0; top->clk_ddr = 0;
+        top->rst_sys = 1; top->rst_ddr = 1;
+        top->rtc_pwr_rst = 1; top->rtc_rst = 1;
+        top->rtc_cs = 0; top->rtc_we = 0; top->rtc_addr = 0; top->rtc_wdata = 0;
+        top->rtc_hps_in[0] = 0; top->rtc_hps_in[1] = 0; top->rtc_hps_in[2] = 0;
+        top->eval();
+
+        auto tick_rtc = [&](int n = 1) {
+            for (int i = 0; i < n; i++) {
+                top->clk_sys = 1; top->eval();
+                top->clk_sys = 0; top->eval();
+            }
+        };
+        auto rtc_wr = [&](uint8_t reg, uint8_t val) {
+            top->rtc_cs = 1; top->rtc_we = 1; top->rtc_addr = 0; top->rtc_wdata = reg;
+            tick_rtc(1);
+            top->rtc_addr = 1; top->rtc_wdata = val;
+            tick_rtc(1);
+            top->rtc_cs = 0; top->rtc_we = 0; top->eval();
+        };
+        auto rtc_rd = [&](uint8_t reg) -> uint8_t {
+            top->rtc_cs = 1; top->rtc_we = 1; top->rtc_addr = 0; top->rtc_wdata = reg;
+            tick_rtc(1);
+            top->rtc_we = 0; top->rtc_addr = 1; top->eval();
+            uint8_t v = top->rtc_rdata;
+            tick_rtc(1);
+            top->rtc_cs = 0; top->eval();
+            return v;
+        };
+
+        tick_rtc(4);
+        top->rtc_pwr_rst = 0;
+        tick_rtc(2);
+
+        // 1. Toggle rtc_hps while rtc_rst == 1 (Main_MiSTer startup): 2026-12-31 23:59:58, Thu (wday=4 -> dow=5)
+        top->rtc_hps_in[0] = 0x31235958U;
+        top->rtc_hps_in[1] = 0x40042612U;
+        top->rtc_hps_in[2] = 0x00000001U;
+        tick_rtc(4);
+        top->rtc_rst = 0;
+        top->eval();
+
+        // Default CMOS checksum must satisfy r3.rom checksumrtc() (CMOS[50]=0x20, CMOS[63]=0x20)
+        if (rtc_rd(50) != 0x20U || rtc_rd(63) != 0x20U) {
+            std::fprintf(stderr, "FAIL [RTC]: bad initial CMOS century/checksum\n");
+            return 1;
+        }
+        if (rtc_rd(9) != 0x26U || rtc_rd(8) != 0x12U || rtc_rd(7) != 0x31U ||
+            rtc_rd(4) != 0x23U || rtc_rd(2) != 0x59U || rtc_rd(0) != 0x58U || rtc_rd(6) != 0x05U) {
+            std::fprintf(stderr, "FAIL [RTC]: rtc_hps seed lost during warm/boot rst hold\n");
+            return 1;
+        }
+
+        // 2. Reset divider via DV=3'b110->3'b010, enable UIE (Reg B = 0x12), and verify 244 us UIP window + 1 Hz tick
+        rtc_wr(11, 0x12U);
+        rtc_wr(10, 0x66U);
+        rtc_wr(10, 0x26U); // tick_cnt == 0 after this write
+        tick_rtc(32757);
+        if ((rtc_rd(10) & 0x80U) != 0U) { // +2 ticks -> tick_cnt == 32759
+            std::fprintf(stderr, "FAIL [RTC]: UIP asserted too early\n");
+            return 1;
+        }
+        tick_rtc(1); // tick_cnt == 32760 -> UIP must assert for 8 ticks (244 us)
+        top->rtc_cs = 1; top->rtc_we = 0; top->rtc_addr = 1; top->eval();
+        if ((top->rtc_rdata & 0x80U) == 0U) {
+            std::fprintf(stderr, "FAIL [RTC]: UIP did not assert at tick_cnt=32760\n");
+            return 1;
+        }
+        top->rtc_cs = 0; top->eval();
+        tick_rtc(16); // Cross 32768 wrap + multi-cycle increment -> 23:59:59
+        if ((rtc_rd(10) & 0x80U) != 0U || rtc_rd(0) != 0x59U || !top->rtc_irq) {
+            std::fprintf(stderr, "FAIL [RTC]: 23:59:58->59 tick or UIE IRQ failed\n");
+            return 1;
+        }
+        if ((rtc_rd(12) & 0x90U) != 0x90U || top->rtc_irq) {
+            std::fprintf(stderr, "FAIL [RTC]: Reg C UF/IRQF read-clear failed\n");
+            return 1;
+        }
+
+        // 3. Advance 1 more second: 2026-12-31 23:59:59 -> 2027-01-01 00:00:00 (dow 5 -> 6)
+        tick_rtc(32768);
+        if (rtc_rd(9) != 0x27U || rtc_rd(8) != 0x01U || rtc_rd(7) != 0x01U ||
+            rtc_rd(4) != 0x00U || rtc_rd(2) != 0x00U || rtc_rd(0) != 0x00U || rtc_rd(6) != 0x06U) {
+            std::fprintf(stderr, "FAIL [RTC]: BCD year/month/day midnight rollover failed\n");
+            return 1;
+        }
+
+        // 4. Leap-year 2024-02-28 23:59:59 -> 02-29 -> 03-01 vs non-leap 2026-02-28 -> 03-01
+        rtc_wr(11, 0x82U);
+        rtc_wr(9, 0x24U); rtc_wr(8, 0x02U); rtc_wr(7, 0x28U); rtc_wr(4, 0x23U); rtc_wr(2, 0x59U); rtc_wr(0, 0x59U);
+        rtc_wr(11, 0x02U);
+        tick_rtc(32768);
+        if (rtc_rd(8) != 0x02U || rtc_rd(7) != 0x29U) {
+            std::fprintf(stderr, "FAIL [RTC]: 2024 leap-day Feb 29 rollover failed\n");
+            return 1;
+        }
+        tick_rtc(86400ULL * 32768ULL / 86400ULL); // Already at 00:00:00; jump to 23:59:59
+        rtc_wr(11, 0x82U); rtc_wr(4, 0x23U); rtc_wr(2, 0x59U); rtc_wr(0, 0x59U); rtc_wr(11, 0x02U);
+        tick_rtc(32768);
+        if (rtc_rd(8) != 0x03U || rtc_rd(7) != 0x01U) {
+            std::fprintf(stderr, "FAIL [RTC]: 2024 Feb 29 -> Mar 1 rollover failed\n");
+            return 1;
+        }
+
+        // 5. BeOS writertc_time binary mode (DM=1, yr=126) + warm rst preservation + 12h AM/PM
+        rtc_wr(11, 0x87U);
+        rtc_wr(9, 126U); rtc_wr(8, 12U); rtc_wr(7, 31U); rtc_wr(4, 23U); rtc_wr(2, 59U); rtc_wr(0, 59U);
+        rtc_wr(11, 0x47U); // PIE=1, DM=1, 24h=1, DSE=1
+        top->rtc_rst = 1;
+        tick_rtc(8);
+        top->rtc_rst = 0;
+        if (rtc_rd(11) != 0x07U || top->rtc_irq) {
+            std::fprintf(stderr, "FAIL [RTC]: warm rst did not clear PIE while keeping DM|24h|DSE\n");
+            return 1;
+        }
+        tick_rtc(32768);
+        if (rtc_rd(9) != 127U || rtc_rd(8) != 1U || rtc_rd(7) != 1U || rtc_rd(4) != 0U) {
+            std::fprintf(stderr, "FAIL [RTC]: binary mode 2026(126)->2027(127) rollover failed\n");
+            return 1;
+        }
+
+        // 12-hour BCD mode: 11:59:59 PM (0x91) -> 12:00:00 AM (0x12) + day increment
+        rtc_wr(11, 0x80U);
+        rtc_wr(8, 0x05U); rtc_wr(7, 0x10U); rtc_wr(4, 0x91U); rtc_wr(2, 0x59U); rtc_wr(0, 0x59U);
+        rtc_wr(11, 0x00U);
+        tick_rtc(32768);
+        if (rtc_rd(4) != 0x12U || rtc_rd(7) != 0x11U) {
+            std::fprintf(stderr, "FAIL [RTC]: 12-hour 11:59:59 PM -> 12:00:00 AM rollover failed\n");
+            return 1;
+        }
+        std::printf("=== DIRECTED BQ3285 RTC SEED, UIP, LEAP-YEAR, BINARY & WARM-RESET VERIFICATION PASSED ===\n");
+    }
 
     if (grand.total_tx() < 50000ULL) {
         std::fprintf(stderr, "FAIL: total transactions %llu < 50000\n",

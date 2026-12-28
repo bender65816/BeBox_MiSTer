@@ -28,7 +28,7 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
   - Crystal CS4231A codec (ISA 0x82C-0x833, DMA 6 playback, DMA 7 capture) with 64-byte FIFOs, 8/16-bit PCM, G.711 u-Law/A-Law, 4-bit IMA ADPCM, 16-bit programmable timer, 1.5 dB stereo mixer, BeBox XCTL0/1 internal speaker digital potentiometer, and 24.576 MHz fractional linear resampling over HDMI, SPDIF, and analog output.
   - Internal post-mix and digital loopback recording, optional MiSTer LTC2308 ADC Line-In / Mic-In capture, and filtered 8254 PIT2 PC speaker mixing.
   - SCSI CD-ROM Redbook CD-DA playback and 2352-byte Digital Audio Extraction routed through the CS4231A AUX1 stereo input.
-- **RTC and persistent NVRAM**: Benchmarq bq3285 real-time clock seeded from MiSTer's host clock at startup, with all 128 bytes of CMOS RAM and alarm state backed by `/media/fat/saves/BeBox/nvram.sav`. Guest CMOS changes — such as picking a boot disk in BeOS Boot preferences — flush to the SD card automatically one second after writes settle, or immediately via the OSD.
+- **RTC and persistent NVRAM**: Benchmarq bq3285 real-time clock seeded from MiSTer's host clock during core startup and preserved across warm resets in both BCD and binary modes, with all 128 bytes of CMOS RAM and alarm state backed by `/media/fat/saves/BeBox/nvram.sav`. Guest CMOS changes — such as picking a boot disk in BeOS Boot preferences — flush to the SD card automatically one second after writes settle, or immediately via the OSD.
 - **Input and GeekPort**: PS/2 keyboard and 3-button mouse over USB, plus up to four USB gamepads or analog sticks mapped to the BeBox GeekPort A/D joystick channels.
 
 ## Current Limitations
@@ -115,12 +115,12 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
   - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD write-back of in-system Flash ROM updates are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 12)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 11)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 39,524 | 41,910 | 94% |
-| Total Registers | 40,978 | — | — |
+| Logic Utilization (ALMs) | 39,870 | 41,910 | 95% |
+| Total Registers | 40,836 | — | — |
 | Block Memory (M10K Blocks) | 461 | 553 | 83% |
 | Block Memory Bits | 2,710,532 | 5,662,720 | 48% |
 | DSP Blocks | 35 | 112 | 31% |
@@ -130,15 +130,15 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.192 ns (Slow -40C) | +0.072 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.124 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.723 ns (Slow 100C) | +0.139 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.174 ns (Slow 100C) | +0.126 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.736 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +7.751 ns (Slow 100C) | +0.116 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.310 ns (Slow -40C) | +0.125 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.069 ns (Slow 100C) | +0.107 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.182 ns (Slow -40C) | +0.132 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.201 ns (Slow 100C) | +0.136 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.364 ns (Slow 100C) | +0.165 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.777 ns (Slow 100C) | +0.125 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +8.471 ns (Slow 100C) | +0.114 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +14.172 ns (Slow -40C) | +0.100 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +2.930 ns, Removal slack is +0.362 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +2.856 ns, Removal slack is +0.490 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 
