@@ -180,12 +180,16 @@ module scsi_cdda_engine #(
     logic [10:0] ring_wr_ptr, ring_cmt_ptr, ring_rd_ptr;
     wire  [10:0] ring_count = ring_cmt_ptr - ring_rd_ptr;
 
-    typedef enum logic [2:0] {
-        BG_IDLE      = 3'd0,
-        BG_TOC_BLK0  = 3'd1,
-        BG_TOC_BLK1  = 3'd2,
-        BG_AUD_REQ   = 3'd3,
-        BG_AUD_WAIT  = 3'd4
+    typedef enum logic [3:0] {
+        BG_IDLE      = 4'd0,
+        BG_TOC_BLK0  = 4'd1,
+        BG_TOC_BLK1  = 4'd2,
+        BG_HYB_PVD   = 4'd3,
+        BG_HYB_PREP  = 4'd4,
+        BG_HYB_PROBE = 4'd5,
+        BG_HYB_WR    = 4'd6,
+        BG_AUD_REQ   = 4'd7,
+        BG_AUD_WAIT  = 4'd8
     } bg_st_t;
 
     bg_st_t      bg_st;
@@ -193,11 +197,35 @@ module scsi_cdda_engine #(
     logic [11:0] bg_frame_bidx;
     logic  [7:0] bg_b0, bg_b1, bg_b2;
 
+    // O(1) Hybrid-BFS multi-session chainer (ISO9660 PVD -> x86 "1SFB" -> PowerPC "BFS1")
+    logic [19:0] hyb_cd_lba, hyb_next_base, hyb_nblks;
+    logic        hyb_sub512, hyb_pvd_b84, hyb_go_prep;
+    logic  [2:0] hyb_step;
+    logic  [5:0] hyb_magic_ok;
+    logic  [3:0] hyb_hit_x86, hyb_hit_ppc;
+    logic  [4:0] hyb_bshift;
+    logic  [2:0] hyb_wslot;
+    logic  [1:0] hyb_wsub;
+
+    wire [19:0] hyb_step_off  = (hyb_step == 3'd0) ? 20'd150 :
+                                (hyb_step == 3'd1) ? 20'd151 :
+                                (hyb_step == 3'd2) ? 20'd152 :
+                                (hyb_step == 3'd3) ? 20'd0   :
+                                (hyb_step == 3'd4) ? 20'd1   :
+                                (hyb_step == 3'd5) ? 20'd2   :
+                                (hyb_step == 3'd6) ? 20'd300 : 20'd302;
+    wire [19:0] hyb_cand_lba  = hyb_next_base + hyb_step_off;
+    wire [19:0] hyb_tlen_2k   = (hyb_bshift == 5'd10) ? {1'b0, hyb_nblks[19:1]} :
+                                (hyb_bshift == 5'd12) ? {hyb_nblks[18:0], 1'b0} :
+                                (hyb_bshift == 5'd13) ? {hyb_nblks[17:0], 2'b00} : hyb_nblks;
+
     assign bg_cd_active = (bg_st != BG_IDLE);
     wire [22:0] fetch_lba_x5  = {1'b0, fetch_lba, 2'b00} + {3'd0, fetch_lba};
     wire [31:0] bg_aud_lba    = {MCDA_AUDIO_BLK[31:23], fetch_lba_x5 + {20'd0, bg_part}};
     assign      bg_cd_sd_lba  = (bg_st == BG_TOC_BLK0) ? MCDA_TOC_BLK :
-                                (bg_st == BG_TOC_BLK1) ? (MCDA_TOC_BLK + 32'd1) : bg_aud_lba;
+                                (bg_st == BG_TOC_BLK1) ? (MCDA_TOC_BLK + 32'd1) :
+                                (bg_st == BG_HYB_PVD || bg_st == BG_HYB_PROBE) ? {10'd0, hyb_cd_lba, 1'b0, hyb_sub512} :
+                                bg_aud_lba;
 
     (* syn_encoding = "user" *) typedef enum logic [3:0] {
         C_IDLE        = 4'd0,
@@ -604,9 +632,152 @@ module scsi_cdda_engine #(
                             toc_wdata <= sd_buff_dout;
                         end
                     end else if (!bg_cd_sd_rd) begin
-                        toc_probe_pend <= 1'b0;
-                        toc_mcda_valid <= (toc_hdr_magic == 4'b1111) && (toc_num_trks != 8'd0);
-                        bg_st          <= BG_IDLE;
+                        logic mcda_ok;
+                        mcda_ok        = (toc_hdr_magic == 4'b1111) && (toc_num_trks != 8'd0);
+                        toc_mcda_valid <= mcda_ok;
+                        if (!mcda_ok)
+                            toc_leadout_lba <= cd_fallback_sectors[19:0];
+                        if (mcda_ok && (toc_num_trks > 8'd1)) begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end else if (mcda_ok ? (toc_leadout_lba > 20'd64) : (cd_fallback_sectors[31:6] != 26'd0)) begin
+                            hyb_cd_lba    <= 20'd16;
+                            hyb_sub512    <= 1'b0;
+                            hyb_magic_ok  <= 6'd0;
+                            hyb_pvd_b84   <= 1'b0;
+                            hyb_next_base <= 20'd0;
+                            bg_cd_sd_rd   <= 1'b1;
+                            bg_st         <= BG_HYB_PVD;
+                        end else begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end
+                    end
+                end
+
+                BG_HYB_PVD: begin
+                    if (cd_sd_ack) begin
+                        bg_cd_sd_rd <= 1'b0;
+                        if (sd_buff_wr) begin
+                            if (sd_buff_addr == 9'd0  && sd_buff_dout == 8'h01) hyb_magic_ok[0] <= 1'b1;
+                            if (sd_buff_addr == 9'd1  && sd_buff_dout == "C")   hyb_magic_ok[1] <= 1'b1;
+                            if (sd_buff_addr == 9'd2  && sd_buff_dout == "D")   hyb_magic_ok[2] <= 1'b1;
+                            if (sd_buff_addr == 9'd3  && sd_buff_dout == "0")   hyb_magic_ok[3] <= 1'b1;
+                            if (sd_buff_addr == 9'd4  && sd_buff_dout == "0")   hyb_magic_ok[4] <= 1'b1;
+                            if (sd_buff_addr == 9'd5  && sd_buff_dout == "1")   hyb_magic_ok[5] <= 1'b1;
+                            if (sd_buff_addr == 9'd84) hyb_pvd_b84              <= (sd_buff_dout == 8'h00);
+                            if (sd_buff_addr == 9'd85) hyb_next_base[19:16]     <= sd_buff_dout[3:0];
+                            if (sd_buff_addr == 9'd86) hyb_next_base[15:8]      <= sd_buff_dout;
+                            if (sd_buff_addr == 9'd87) hyb_next_base[7:0]       <= sd_buff_dout;
+                        end
+                    end else if (!bg_cd_sd_rd) begin
+                        if (hyb_magic_ok == 6'b111111 && hyb_pvd_b84 &&
+                            hyb_next_base != 20'd0 && ({1'b0, hyb_next_base} + 21'd16 < {1'b0, eff_leadout_lba})) begin
+                            if (!toc_mcda_valid) begin
+                                toc_mcda_valid    <= 1'b1;
+                                toc_num_trks      <= 8'd1;
+                                toc_num_sess      <= 8'd1;
+                                toc_last_sess_trk <= 8'd1;
+                                hyb_wslot         <= 3'd2;
+                                hyb_cd_lba        <= 20'd0;
+                                hyb_wsub          <= 2'd0;
+                                hyb_go_prep       <= 1'b1;
+                                bg_st             <= BG_HYB_WR;
+                            end else begin
+                                hyb_step   <= 3'd0;
+                                hyb_sub512 <= 1'b1;
+                                bg_st      <= BG_HYB_PREP;
+                            end
+                        end else begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end
+                    end
+                end
+
+                BG_HYB_PREP: begin
+                    if (hyb_cand_lba >= eff_leadout_lba) begin
+                        if (hyb_step == 3'd7) begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end else begin
+                            hyb_step   <= hyb_step + 3'd1;
+                            hyb_sub512 <= 1'b1;
+                        end
+                    end else begin
+                        hyb_cd_lba  <= hyb_cand_lba;
+                        hyb_hit_x86 <= 4'd0;
+                        hyb_hit_ppc <= 4'd0;
+                        hyb_bshift  <= 5'd11;
+                        hyb_nblks   <= 20'd0;
+                        bg_cd_sd_rd <= 1'b1;
+                        bg_st       <= BG_HYB_PROBE;
+                    end
+                end
+
+                BG_HYB_PROBE: begin
+                    if (cd_sd_ack) begin
+                        bg_cd_sd_rd <= 1'b0;
+                        if (sd_buff_wr) begin
+                            if (sd_buff_addr == 9'd32 && sd_buff_dout == "1") hyb_hit_x86[0] <= 1'b1;
+                            if (sd_buff_addr == 9'd33 && sd_buff_dout == "S") hyb_hit_x86[1] <= 1'b1;
+                            if (sd_buff_addr == 9'd34 && sd_buff_dout == "F") hyb_hit_x86[2] <= 1'b1;
+                            if (sd_buff_addr == 9'd35 && sd_buff_dout == "B") hyb_hit_x86[3] <= 1'b1;
+                            if (sd_buff_addr == 9'd32 && sd_buff_dout == "B") hyb_hit_ppc[0] <= 1'b1;
+                            if (sd_buff_addr == 9'd33 && sd_buff_dout == "F") hyb_hit_ppc[1] <= 1'b1;
+                            if (sd_buff_addr == 9'd34 && sd_buff_dout == "S") hyb_hit_ppc[2] <= 1'b1;
+                            if (sd_buff_addr == 9'd35 && sd_buff_dout == "1") hyb_hit_ppc[3] <= 1'b1;
+                            if (sd_buff_addr == 9'd44) hyb_bshift             <= sd_buff_dout[4:0];
+                            if (sd_buff_addr == 9'd48) hyb_nblks[7:0]         <= sd_buff_dout;
+                            if (sd_buff_addr == 9'd49) hyb_nblks[15:8]        <= sd_buff_dout;
+                            if (sd_buff_addr == 9'd50) hyb_nblks[19:16]       <= sd_buff_dout[3:0];
+                        end
+                    end else if (!bg_cd_sd_rd) begin
+                        if (hyb_hit_ppc == 4'b1111 || hyb_hit_x86 == 4'b1111) begin
+                            hyb_go_prep       <= (hyb_hit_ppc != 4'b1111) && (toc_num_trks < 8'd3);
+                            hyb_wslot         <= toc_num_trks[2:0] + 3'd2;
+                            hyb_wsub          <= 2'd0;
+                            toc_num_trks      <= toc_num_trks + 8'd1;
+                            toc_num_sess      <= toc_num_sess + 8'd1;
+                            toc_last_sess_trk <= toc_num_trks + 8'd1;
+                            if (hyb_hit_x86 == 4'b1111)
+                                hyb_next_base <= hyb_cd_lba + hyb_tlen_2k;
+                            bg_st             <= BG_HYB_WR;
+                        end else if (hyb_sub512) begin
+                            hyb_sub512  <= 1'b0;
+                            hyb_hit_x86 <= 4'd0;
+                            hyb_hit_ppc <= 4'd0;
+                            bg_cd_sd_rd <= 1'b1;
+                        end else if (hyb_step < 3'd7) begin
+                            hyb_step   <= hyb_step + 3'd1;
+                            hyb_sub512 <= 1'b1;
+                            bg_st      <= BG_HYB_PREP;
+                        end else begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end
+                    end
+                end
+
+                BG_HYB_WR: begin
+                    toc_we <= 1'b1;
+                    unique case (hyb_wsub)
+                        2'd0: begin toc_waddr <= {4'd0, hyb_wslot, 3'd0}; toc_wdata <= 8'h14; end
+                        2'd1: begin toc_waddr <= {4'd0, hyb_wslot, 3'd2}; toc_wdata <= hyb_cd_lba[7:0]; end
+                        2'd2: begin toc_waddr <= {4'd0, hyb_wslot, 3'd3}; toc_wdata <= hyb_cd_lba[15:8]; end
+                        2'd3: begin toc_waddr <= {4'd0, hyb_wslot, 3'd4}; toc_wdata <= {4'd0, hyb_cd_lba[19:16]}; end
+                    endcase
+                    if (hyb_wsub == 2'd3) begin
+                        if (hyb_go_prep) begin
+                            hyb_step   <= 3'd0;
+                            hyb_sub512 <= 1'b1;
+                            bg_st      <= BG_HYB_PREP;
+                        end else begin
+                            toc_probe_pend <= 1'b0;
+                            bg_st          <= BG_IDLE;
+                        end
+                    end else begin
+                        hyb_wsub <= hyb_wsub + 2'd1;
                     end
                 end
 

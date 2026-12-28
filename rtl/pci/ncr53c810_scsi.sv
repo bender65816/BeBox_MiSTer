@@ -56,6 +56,7 @@ module ncr53c810_scsi #(
     input  logic        hdd_readonly,
     input  logic [63:0] hdd_img_size,
     output logic [31:0] hdd_sd_lba,
+    output logic  [5:0] hdd_sd_blk_cnt,
     output logic        hdd_sd_rd,
     output logic        hdd_sd_wr,
     input  logic        hdd_sd_ack,
@@ -64,10 +65,11 @@ module ncr53c810_scsi #(
     input  logic        cd_mounted,
     input  logic [63:0] cd_img_size,
     output logic [31:0] cd_sd_lba,
+    output logic  [5:0] cd_sd_blk_cnt,
     output logic        cd_sd_rd,
     input  logic        cd_sd_ack,
 
-    input  logic  [8:0] sd_buff_addr,
+    input  logic [10:0] sd_buff_addr,
     input  logic  [7:0] sd_buff_dout,
     input  logic        sd_buff_wr,
 
@@ -446,10 +448,11 @@ module ncr53c810_scsi #(
         endcase
     endfunction
 
-    (* ramstyle = "M10K" *) logic [7:0] scsi_buf [0:511];
-    logic  [9:0] t_buf_idx, t_buf_len;
+    (* ramstyle = "M10K" *) logic [7:0] scsi_buf [0:2047];
+    logic [11:0] t_buf_idx, t_buf_len;
     logic [31:0] t_sd_lba_cur;
     logic [23:0] t_sd_blks_rem;
+    logic  [2:0] t_cur_burst;
     logic        t_from_disk;
     logic        t_verify_only;
     logic        t_dae_mode;
@@ -478,9 +481,12 @@ module ncr53c810_scsi #(
     logic  [8:0] cdda_resp_addr;
     logic  [7:0] cdda_resp_data;
 
-    assign hdd_sd_lba = t_sd_lba_cur;
-    assign cd_sd_lba  = bg_cd_active ? bg_cd_sd_lba : t_sd_lba_cur;
-    assign cd_sd_rd   = bg_cd_active ? bg_cd_sd_rd  : fg_cd_sd_rd;
+    wire [2:0] t_burst_m1     = t_cur_burst - 3'd1;
+    assign     hdd_sd_lba     = t_sd_lba_cur;
+    assign     hdd_sd_blk_cnt = (hdd_sd_rd || (hdd_sd_ack && !hdd_sd_wr)) ? {3'd0, t_burst_m1} : 6'd0;
+    assign     cd_sd_lba      = bg_cd_active ? bg_cd_sd_lba : t_sd_lba_cur;
+    assign     cd_sd_blk_cnt  = bg_cd_active ? 6'd0 : {3'd0, t_burst_m1};
+    assign     cd_sd_rd       = bg_cd_active ? bg_cd_sd_rd  : fg_cd_sd_rd;
 
     // Procedural buffer write from CDB response generator or SD card or SCSI DATA OUT
     logic        t_gen_we;
@@ -491,21 +497,21 @@ module ncr53c810_scsi #(
     logic  [7:0] t_dout_data;
 
     logic        scsi_buf_we;
-    logic  [8:0] scsi_buf_waddr, scsi_buf_raddr;
+    logic [10:0] scsi_buf_waddr, scsi_buf_raddr;
     logic  [7:0] scsi_buf_wdata, scsi_buf_q;
 
     always_comb begin
         scsi_buf_we    = 1'b1;
-        scsi_buf_waddr = t_dout_addr;
+        scsi_buf_waddr = {2'b00, t_dout_addr};
         scsi_buf_wdata = t_dout_data;
         if (sd_buff_wr && (hdd_sd_ack || (cd_sd_ack && !bg_cd_active))) begin
             scsi_buf_waddr = sd_buff_addr;
             scsi_buf_wdata = sd_buff_dout;
         end else if (cdda_resp_we) begin
-            scsi_buf_waddr = cdda_resp_addr;
+            scsi_buf_waddr = {2'b00, cdda_resp_addr};
             scsi_buf_wdata = cdda_resp_data;
         end else if (t_gen_we) begin
-            scsi_buf_waddr = t_gen_addr;
+            scsi_buf_waddr = {2'b00, t_gen_addr};
             scsi_buf_wdata = t_gen_data;
         end else if (!t_dout_we) begin
             scsi_buf_we = 1'b0;
@@ -513,8 +519,8 @@ module ncr53c810_scsi #(
     end
 
     assign scsi_buf_raddr = (t_st == T_SD_WR_WAIT) ? sd_buff_addr :
-                            (t_st == T_DATA_IN)    ? ((s_req && s_ack) ? (t_buf_idx[8:0] + 9'd1) : t_buf_idx[8:0]) :
-                                                     9'd0;
+                            (t_st == T_DATA_IN)    ? ((s_req && s_ack) ? (t_buf_idx[10:0] + 11'd1) : t_buf_idx[10:0]) :
+                                                     11'd0;
 
     always_ff @(posedge clk) begin
         if (scsi_buf_we)
@@ -571,7 +577,7 @@ module ncr53c810_scsi #(
         .bg_cd_sd_lba        (bg_cd_sd_lba),
         .bg_cd_sd_rd         (bg_cd_sd_rd),
         .cd_sd_ack           (cd_sd_ack),
-        .sd_buff_addr        (sd_buff_addr),
+        .sd_buff_addr        (sd_buff_addr[8:0]),
         .sd_buff_dout        (sd_buff_dout),
         .sd_buff_wr          (sd_buff_wr),
         .mp0e_we             (mp0e_we_pulse),
@@ -793,10 +799,13 @@ module ncr53c810_scsi #(
     wire        sh_cd_2k_scale    = is_cd && (cd_blk_mode == 2'd0);
     wire [31:0] sh_cdb_lba_scaled = sh_cd_2k_scale ? (sh_cdb_lba << 2) : sh_cdb_lba;
     wire [23:0] sh_cdb_cnt_scaled = sh_cd_2k_scale ? {sh_cdb_cnt[21:0], 2'b00} : sh_cdb_cnt[23:0];
-    wire [31:0] t_sd_lba_next     = t_sd_lba_cur + 32'd1;
-    wire [23:0] t_sd_blks_dec     = t_sd_blks_rem - 24'd1;
-    wire        t_more_blks       = (|t_sd_blks_rem[23:1]);
-    wire  [9:0] t_buf_idx_inc     = t_buf_idx + 10'd1;
+    wire [31:0] t_sd_lba_next     = t_sd_lba_cur + {29'd0, t_cur_burst};
+    wire [23:0] t_sd_blks_dec     = t_sd_blks_rem - {21'd0, t_cur_burst};
+    wire        t_more_blks       = (t_sd_blks_rem > {21'd0, t_cur_burst});
+    wire  [2:0] t_init_burst      = (|sh_cdb_cnt_scaled[23:2]) ? 3'd4 : sh_cdb_cnt_scaled[2:0];
+    wire  [2:0] t_next_burst      = t_dae_mode ? 3'd1 :
+                                    ((|t_sd_blks_dec[23:2]) ? 3'd4 : t_sd_blks_dec[2:0]);
+    wire [11:0] t_buf_idx_inc     = t_buf_idx + 12'd1;
 
     // Precomputed CDB response/parameter lengths (avoids wide blocking-local selectors in T_EXEC_CDB)
     wire [15:0] sh_cdb_plen = (t_cdb[0] == 8'h1D) ? {t_cdb[3], t_cdb[4]} :
@@ -1222,6 +1231,7 @@ module ncr53c810_scsi #(
             t_st           <= T_BUS_FREE;
             t_sense_key[0] <= SK_OK; t_sense_key[1] <= SK_OK;
             t_sense_asc[0] <= ASC_OK; t_sense_asc[1] <= ASC_OK;
+            t_cur_burst    <= 3'd1;
             t_dae_mode     <= 1'b0;
             hdd_sd_rd      <= 1'b0;
             hdd_sd_wr      <= 1'b0;
@@ -1281,6 +1291,7 @@ module ncr53c810_scsi #(
                 hdd_sd_wr    <= 1'b0;
                 fg_cd_sd_rd  <= 1'b0;
                 cdda_cmd_req <= 1'b0;
+                t_cur_burst  <= 3'd1;
                 t_dae_mode   <= 1'b0;
             end else if (gen_kind != GEN_NONE) begin
                 if (gen_idx >= gen_limit) begin
@@ -1327,6 +1338,7 @@ module ncr53c810_scsi #(
                                     hdd_sd_wr    <= 1'b0;
                                     fg_cd_sd_rd  <= 1'b0;
                                     cdda_cmd_req <= 1'b0;
+                                    t_cur_burst  <= 3'd1;
                                     t_dae_mode   <= 1'b0;
                                     t_st         <= T_WAIT_REL;
                                 end else if (!s_atn) begin
@@ -1623,19 +1635,21 @@ module ncr53c810_scsi #(
                                 gen_idx     <= 9'd0;
                                 gen_limit   <= sh_gen_limit;
                                 gen_rom_ptr <= sh_gen_rom_ptr;
-                                t_buf_len   <= {1'b0, sh_gen_limit};
+                                t_buf_len   <= {3'b000, sh_gen_limit};
                             end else if (go_dout) begin
                                 if (n_from_disk) begin
                                     t_lba_ld  = 1'b1; t_lba_sel  = 2'd0; // sh_cdb_lba_scaled
                                     t_blks_ld = 1'b1; t_blks_sel = 2'd0; // sh_cdb_cnt_scaled
                                 end
+                                t_cur_burst <= 3'd1;
                                 t_bidx_clr  = 1'b1;
-                                t_buf_len   <= sh_dout_len;
+                                t_buf_len   <= {2'b00, sh_dout_len};
                                 t_from_disk <= n_from_disk;
                                 s_phase     <= PH_DATA_OUT;
                                 t_st        <= T_DATA_OUT;
                             end else if (go_srd) begin
                                 t_dae_mode    <= n_dae;
+                                t_cur_burst   <= n_dae ? 3'd1 : t_init_burst;
                                 t_lba_ld      = 1'b1; t_lba_sel  = n_dae ? 2'd1 : 2'd0;
                                 t_blks_ld     = 1'b1; t_blks_sel = n_dae ? 2'd1 : 2'd0;
                                 t_from_disk   <= 1'b1;
@@ -1661,7 +1675,7 @@ module ncr53c810_scsi #(
                                 t_st           <= T_STATUS;
                             end else if (cdda_resp_len != 10'd0) begin
                                 t_bidx_clr  = 1'b1;
-                                t_buf_len   <= cdda_resp_len;
+                                t_buf_len   <= {2'b00, cdda_resp_len};
                                 t_from_disk <= 1'b0;
                                 s_phase     <= PH_DATA_IN;
                                 t_st        <= T_DATA_IN;
@@ -1679,7 +1693,7 @@ module ncr53c810_scsi #(
                         if (cd_sd_ack)  fg_cd_sd_rd <= 1'b0;
                         if (!hdd_sd_rd && !fg_cd_sd_rd && !hdd_sd_ack && !cd_sd_ack) begin
                             t_bidx_clr = 1'b1;
-                            t_buf_len  <= (t_dae_mode && t_dae_part == 3'd4) ? 10'd304 : 10'd512;
+                            t_buf_len  <= (t_dae_mode && t_dae_part == 3'd4) ? 12'd304 : {t_cur_burst, 9'd0};
                             s_phase    <= PH_DATA_IN;
                             t_st       <= T_DATA_IN;
                         end
@@ -1691,7 +1705,7 @@ module ncr53c810_scsi #(
                                 s_phase <= PH_MSG_OUT;
                                 t_st    <= T_MSG_OUT;
                             end else begin
-                                if (!t_from_disk && t_cdb[0] == 8'h12 && t_cdb[1][7:5] != 3'd0 && t_buf_idx == 10'd0)
+                                if (!t_from_disk && t_cdb[0] == 8'h12 && t_cdb[1][7:5] != 3'd0 && t_buf_idx == 12'd0)
                                     s_data_t2i <= 8'h7F;
                                 else
                                     s_data_t2i <= scsi_buf_cur;
@@ -1701,8 +1715,9 @@ module ncr53c810_scsi #(
                             s_req <= 1'b0;
                             if (t_buf_idx_inc >= t_buf_len) begin
                                 if (t_from_disk && t_more_blks) begin
-                                    t_blks_ld = 1'b1; t_blks_sel = 2'd2;
-                                    t_lba_ld  = 1'b1; t_lba_sel  = 2'd2;
+                                    t_cur_burst <= t_next_burst;
+                                    t_blks_ld   = 1'b1; t_blks_sel = 2'd2;
+                                    t_lba_ld    = 1'b1; t_lba_sel  = 2'd2;
                                     if (is_cd) begin
                                         if (t_dae_mode)
                                             t_dae_part <= (t_dae_part == 3'd4) ? 3'd0 : (t_dae_part + 3'd1);
@@ -1741,11 +1756,11 @@ module ncr53c810_scsi #(
 
                             is_msel6  = (t_cdb[0] == 8'h15);
                             is_msel10 = (t_cdb[0] == 8'h55);
-                            msel_adj  = is_msel10 ? (t_buf_idx - 10'd4) : t_buf_idx;
+                            msel_adj  = is_msel10 ? (t_buf_idx[9:0] - 10'd4) : t_buf_idx[9:0];
 
-                            if (t_buf_idx == 10'd2) msel_b2 <= r_sodl;
+                            if (t_buf_idx == 12'd2) msel_b2 <= r_sodl;
                             if (is_msel6 || is_msel10) begin
-                                if (!t_from_disk && is_cd && (t_buf_idx == (is_msel10 ? 10'd2 : 10'd1)))
+                                if (!t_from_disk && is_cd && (t_buf_idx == (is_msel10 ? 12'd2 : 12'd1)))
                                     cd_med_type <= r_sodl;
                                 if (msel_adj == 10'd3)
                                     msel_bdlen <= r_sodl;
@@ -1782,10 +1797,10 @@ module ncr53c810_scsi #(
                                 end
                             end
 
-                            if (!t_from_disk && t_cdb[0] == 8'h04 && t_buf_idx == 10'd3 && {msel_b2, r_sodl} != 16'd0) begin
+                            if (!t_from_disk && t_cdb[0] == 8'h04 && t_buf_idx == 12'd3 && {msel_b2, r_sodl} != 16'd0) begin
                                 logic [15:0] def_rem;
                                 def_rem    = {msel_b2, r_sodl};
-                                t_buf_len  <= 10'd4 + ((def_rem > 16'd252) ? 10'd252 : def_rem[9:0]);
+                                t_buf_len  <= {2'b00, 10'd4 + ((def_rem > 16'd252) ? 10'd252 : def_rem[9:0])};
                                 t_bidx_inc = 1'b1; // 3 + 1 == 4
                             end else if (t_buf_idx_inc >= t_buf_len) begin
                                 if (t_from_disk && !t_verify_only) begin
@@ -1862,7 +1877,7 @@ module ncr53c810_scsi #(
             end
 
             // Single-site target buffer index, LBA, and block-counter updates
-            if (t_bidx_clr)      t_buf_idx <= 10'd0;
+            if (t_bidx_clr)      t_buf_idx <= 12'd0;
             else if (t_bidx_inc) t_buf_idx <= t_buf_idx_inc;
 
             if (t_lba_ld) begin

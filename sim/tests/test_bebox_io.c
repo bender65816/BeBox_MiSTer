@@ -119,12 +119,13 @@ static __attribute__((noinline, minsize)) void vga_idx_wr(uint16_t port, uint8_t
     out8((uint16_t)(port + 1U), val);
 }
 
-static inline void cmos_write(uint8_t idx, uint8_t val) { vga_idx_wr(0x0070, idx, val); }
-
-static __attribute__((noinline)) uint8_t cmos_read(uint8_t idx) {
-    out8(0x0070, idx);
-    return in8(0x0071);
+static __attribute__((noinline, minsize)) uint8_t vga_idx_rd(uint16_t port, uint8_t idx) {
+    out8(port, idx);
+    return in8((uint16_t)(port + 1U));
 }
+
+static inline void cmos_write(uint8_t idx, uint8_t val) { vga_idx_wr(0x0070, idx, val); }
+static inline uint8_t cmos_read(uint8_t idx) { return vga_idx_rd(0x0070, idx); }
 
 static __attribute__((noinline, minsize)) uint8_t cmos_expected_byte(uint8_t idx) {
     static const uint8_t hdr[4] = {0x42, 0x65, 0x42, 0x58};
@@ -236,10 +237,20 @@ static __attribute__((noinline, minsize)) void scsi_nodata(
     scsi_chk(id, cdb, clen, 0, 0, 0, exp, err);
 }
 
+static __attribute__((noinline, minsize)) void scsi_nd6(
+    uint8_t id, const uint8_t *cdb, uint8_t exp, uint32_t err)
+{
+    scsi_nodata(id, cdb, 6, exp, err);
+}
+
 static __attribute__((noinline, minsize)) void scsi_rd_mbuf(
     uint8_t id, const uint8_t *cdb, uint32_t clen, uint32_t dlen, uint32_t err)
 {
     scsi_chk(id, cdb, clen, (void *)0x00020000U, dlen, 0, 0x00, err);
+}
+
+static __attribute__((noinline, minsize)) void scsi0_rd6(const uint8_t *cdb, uint8_t dlen, uint32_t err) {
+    scsi_rd_mbuf(0, cdb, 6, dlen, err);
 }
 
 static inline void wss_write(uint8_t reg, uint8_t val) { vga_idx_wr(0x0830, reg, val); }
@@ -260,9 +271,11 @@ static __attribute__((noinline, minsize)) void chk_toc_fmt1(const uint8_t *cdb, 
     for (uint32_t i = 0; i < 12U; i++) chk_byte(err + 1U, i, exp12[i], tbuf[i]);
 }
 
-static __attribute__((noinline)) uint8_t wss_read(uint8_t reg) {
-    out8(0x0830, reg);
-    return in8(0x0831);
+static inline uint8_t wss_read(uint8_t reg) { return vga_idx_rd(0x0830, reg); }
+
+static __attribute__((noinline, minsize)) void chk_cmos_extra(uint32_t err) {
+    if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U || cmos_read(127) != 0xC9U)
+        fail_io(err, cmos_read(127));
 }
 
 static __attribute__((noinline, minsize)) void verify_cmos_block(uint32_t err_base) {
@@ -336,7 +349,7 @@ static __attribute__((noinline, minsize)) void fill_vram(uint32_t off, uint32_t 
     for (uint32_t i = 0; i < len; i++) v[i] = val;
 }
 
-static __attribute__((noinline, minsize)) void run_svga_bitblt_tests(void) {
+static inline void run_svga_bitblt_tests(void) {
     volatile uint8_t *vram = (volatile uint8_t *)0xC0000000U;
 
     // 1. Unaligned forward (GR30=0x00, src_x=3->dst_x=7, 73x4) & backward (GR30=0x01, src_x=5->dst_x=2, 73x4)
@@ -424,12 +437,12 @@ static __attribute__((noinline, minsize)) void run_svga_bitblt_tests(void) {
 
     // 5. Throughput benchmark during active 640x480x32 scanout (4KB copy, 2KB ~D, 2KB 32-bpp mono)
     while ((in8(0x03DA) & 0x08U) != 0U) {}
-    uint32_t tb_copy = blt_exec(0x100000U, 0x108000U, 504U, 8U, 512U, 512U, 0x00U, 0x0DU, 0U);
-    uint32_t tb_inv  = blt_exec(0U,        0x108000U, 504U, 4U, 512U, 512U, 0x00U, 0x0BU, 0U);
-    uint32_t tb_mono = blt_exec(0x100000U, 0x10A000U, 512U, 4U, 16U,  512U, 0xB0U, 0x0DU, 0U);
-    puts_com4("(BLT tb cp="); puthex(tb_copy);
-    puts_com4(" inv=");       puthex(tb_inv);
-    puts_com4(" mono=");      puthex(tb_mono);
+    uint32_t tbs[3];
+    tbs[0] = blt_exec(0x100000U, 0x108000U, 504U, 8U, 512U, 512U, 0x00U, 0x0DU, 0U);
+    tbs[1] = blt_exec(0U,        0x108000U, 504U, 4U, 512U, 512U, 0x00U, 0x0BU, 0U);
+    tbs[2] = blt_exec(0x100000U, 0x10A000U, 512U, 4U, 16U,  512U, 0xB0U, 0x0DU, 0U);
+    puts_com4("(BLT");
+    for (uint32_t k = 0; k < 3U; k++) { putc_com4(' '); puthex(tbs[k]); }
     puts_com4(") ");
 }
 
@@ -539,7 +552,7 @@ static __attribute__((noinline, minsize)) void verify_set2_irq1_seq(uint32_t err
 }
 
 // r3.rom boot-menu 8042 raw Set-2 + 80/180 us delayed IBF poll + 8259A AEOI IRQ 1 (0xBFFFFFF0 IACK)
-static __attribute__((noinline, minsize)) void run_r3_kbd_pic_test(void) {
+static inline void run_r3_kbd_pic_test(void) {
     static const uint16_t dlys[2] = {660U, 1480U};
     uint8_t sts[4];
     pic_init_8259(0x0020, 0x00, 0x04, 0xFD);
@@ -678,7 +691,7 @@ static __attribute__((noinline, minsize)) void chk_pic_icw1_clears_irr(
     if (raw != 0U || irr != 0U) fail_io(err + 1U, ((uint32_t)raw << 8) | irr);
 }
 
-static __attribute__((noinline, minsize)) void run_soft_reboot_8042_pic_test(void) {
+static inline void run_soft_reboot_8042_pic_test(void) {
     volatile uint32_t *cpu0_mask = (volatile uint32_t *)0x7FFFF0F0U;
     volatile uint32_t *int_src   = (volatile uint32_t *)0x7FFFF2F0U;
 
@@ -782,27 +795,36 @@ __attribute__((minsize)) void c_io_main(void) {
         out8(0x0C00, 0x76);
         for (;;) {
             verify_cmos_block(0x9E0);
-            if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U || cmos_read(127) != 0xC9U)
-                fail_io(0x9E4, cmos_read(3));
+            chk_cmos_extra(0x9E4);
         }
     }
 
     if (boot_stage == 4U) {
         static const uint8_t cdb_ms_lba[10] = {0x43, 0x00, 0x01, 0, 0, 0, 0, 0, 12, 0x00};
         static const uint8_t cdb_ms_msf[10] = {0x43, 0x02, 0x00, 0, 0, 0, 0, 0, 12, 0x40};
-        static const uint8_t exp_ms_lba[12] = {0, 10, 1, 3, 0, 0x14, 3, 0, 0, 0x03, 0x2A, 0xA8};
-        static const uint8_t exp_ms_msf[12] = {0, 10, 1, 3, 0, 0x14, 3, 0, 0, 46, 9, 3};
-        puts_com4("[IO] B5... ");
+        static const uint8_t exp_ms_lba[12] = {0, 10, 1, 3, 0, 0x14, 3, 0, 0, 0x00, 0x03, 0x21};
+        static const uint8_t exp_ms_msf[12] = {0, 10, 1, 3, 0, 0x14, 3, 0, 0, 0, 12, 51};
+        static const uint8_t cdb_cap10[10]  = {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        static const uint8_t cdb_rd_t3[10]  = {0x28, 0, 0, 0, 0x03, 0x21, 0, 0, 2, 0};
+        puts_com4("[IO] B5 ");
         verify_cmos_block(0x9F0);
-        if (cmos_read(3) != 0x37U || cmos_read(6) != 0x05U ||
-            cmos_read(1) != 0x00U || cmos_read(5) != 0x00U ||
-            cmos_read(64) != 0x04U || cmos_read(127) != 0xC9U) {
-            fail_io(0x9F4, cmos_read(127));
-        }
-        delay_tb(1200U);
+        chk_cmos_extra(0x9F4);
+        if ((cmos_read(1) | cmos_read(5)) != 0x00U || cmos_read(64) != 0x04U)
+            fail_io(0x9F4, cmos_read(64));
+        delay_tb(8000U);
         scsi_host_init();
         chk_toc_fmt1(cdb_ms_lba, exp_ms_lba, 0x9F5);
         chk_toc_fmt1(cdb_ms_msf, exp_ms_msf, 0x9F7);
+        scsi_rd_mbuf(3, cdb_cap10, 10, 8, 0x9F9);
+        if (*(volatile uint32_t *)0x00020000U != 999U || *(volatile uint32_t *)0x00020004U != 2048U)
+            fail_io(0x9FA, *(volatile uint32_t *)0x00020000U);
+        scsi_rd_mbuf(3, cdb_rd_t3, 10, 4096, 0x9FB);
+        volatile uint8_t *rb = (volatile uint8_t *)0x00020000U;
+        static const char bfs_sig[4] = {'B', 'F', 'S', '1'};
+        for (uint32_t i = 0; i < 4096U; i++) {
+            uint8_t exp = (i >= 32U && i < 36U) ? (uint8_t)bfs_sig[i - 32U] : ov_pat_byte(i);
+            chk_byte(0x9FC, i, exp, rb[i]);
+        }
         puts_com4("OK\n[IO_TEST] ALL I/O TESTS PASSED!\n");
         out8(0x0C00, 0xA5);
         for (;;) {}
@@ -811,43 +833,41 @@ __attribute__((minsize)) void c_io_main(void) {
     if (cmos_read(50) != 0x19U || cmos_read(14) != 0x00U || cmos_read(63) != 0x00U || cmos_read(6) != 0x02U)
         fail_io(0x1F0, cmos_read(50));
 
-    puts_com4("[IO_TEST] BeBox I/O regression\n");
+    puts_com4("[IO] Start\n");
     scsi_host_init();
 
-    puts_com4("  1. SCSI Mode... ");
+    puts_com4("  1.Mode ");
     volatile uint8_t *mbuf = (volatile uint8_t *)0x00020000U;
     for (int i = 0; i < 128; i++) mbuf[i] = 0xCC;
 
     static const uint8_t cdb_ms3[6] = {0x1A, 0x00, 0x03, 0x00, 36, 0x00};
-    scsi_rd_mbuf(0, cdb_ms3, 6, 36, 0x201);
+    scsi0_rd6(cdb_ms3, 36, 0x201);
     if (mbuf[0] != 35 || mbuf[3] != 8 || mbuf[12] != 0x03 || mbuf[13] != 0x16) fail_io(0x202, mbuf[0]);
     if (mbuf[23] != 64 || mbuf[24] != 0x02 || mbuf[25] != 0x00) fail_io(0x203, mbuf[23]);
 
     static const uint8_t cdb_ms4[6] = {0x1A, 0x00, 0x04, 0x00, 36, 0x00};
-    scsi_rd_mbuf(0, cdb_ms4, 6, 36, 0x204);
+    scsi0_rd6(cdb_ms4, 36, 0x204);
     uint32_t cyls = ((uint32_t)mbuf[14] << 16) | ((uint32_t)mbuf[15] << 8) | mbuf[16];
     if (cyls != 16 || mbuf[17] != 16 || mbuf[32] != 0x15 || mbuf[33] != 0x18) fail_io(0x205, cyls);
 
     static const uint8_t cdb_ms3f_hdr[6] = {0x1A, 0x00, 0x3F, 0x00, 4, 0x00};
-    scsi_rd_mbuf(0, cdb_ms3f_hdr, 6, 4, 0x206);
+    scsi0_rd6(cdb_ms3f_hdr, 4, 0x206);
     if (mbuf[0] != 83) fail_io(0x207, mbuf[0]);
     static const uint8_t cdb_ms3f_all[6] = {0x1A, 0x00, 0x3F, 0x00, 84, 0x00};
-    scsi_rd_mbuf(0, cdb_ms3f_all, 6, 84, 0x208);
+    scsi0_rd6(cdb_ms3f_all, 84, 0x208);
     if (mbuf[12] != 0x01 || mbuf[24] != 0x03 || mbuf[48] != 0x04 || mbuf[72] != 0x08 || mbuf[53] != 16)
         fail_io(0x209, mbuf[12]);
 
     static const uint8_t cdb_ms4_dbd[6] = {0x1A, 0x08, 0x04, 0x00, 28, 0x00};
-    scsi_rd_mbuf(0, cdb_ms4_dbd, 6, 28, 0x20A);
+    scsi0_rd6(cdb_ms4_dbd, 28, 0x20A);
     if (mbuf[0] != 27 || mbuf[3] != 0 || mbuf[4] != 0x04 || mbuf[9] != 16) fail_io(0x20B, mbuf[0]);
 
     static const uint8_t cdb_evpd[6] = {0x12, 0x01, 0x80, 0x00, 36, 0x00};
     scsi_chk(0, cdb_evpd, 6, (void *)mbuf, 36, 0, 0x02, 0x20C);
     static const uint8_t cdb_sense[6] = {0x03, 0x00, 0x00, 0x00, 18, 0x00};
-    scsi_rd_mbuf(0, cdb_sense, 6, 18, 0x20D);
+    scsi0_rd6(cdb_sense, 18, 0x20D);
     if (mbuf[2] != 0x05 || mbuf[12] != 0x24) fail_io(0x20E, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
-    puts_com4("OK\n");
-
-    puts_com4("  2. SCSI HDD... ");
+    puts_com4("OK\n  2.HDD ");
     volatile uint8_t *wbuf  = (volatile uint8_t *)0x00030000U;
     volatile uint8_t *rbuf  = (volatile uint8_t *)0x00031000U;
     volatile uint8_t *cdbuf = (volatile uint8_t *)0x00032000U;
@@ -861,9 +881,9 @@ __attribute__((minsize)) void c_io_main(void) {
     static const uint8_t cdb_fmt[6] = {0x04, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t cdb_res[6] = {0x16, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t cdb_rel[6] = {0x17, 0x00, 0x00, 0x00, 0x00, 0x00};
-    scsi_nodata(0, cdb_fmt, 6, 0x00, 0x301);
-    scsi_nodata(0, cdb_res, 6, 0x00, 0x302);
-    scsi_nodata(0, cdb_rel, 6, 0x00, 0x303);
+    scsi_nd6(0, cdb_fmt, 0x00, 0x301);
+    scsi_nd6(0, cdb_res, 0x00, 0x302);
+    scsi_nd6(0, cdb_rel, 0x00, 0x303);
 
     static const uint8_t cdb_wr10[10] = {0x2A, 0x00, 0x00, 0x00, 0x00, 100, 0x00, 0x00, 4, 0x00};
     scsi_chk(0, cdb_wr10, 10, (void *)wbuf, 2048, 1, 0x00, 0x304);
@@ -883,30 +903,26 @@ __attribute__((minsize)) void c_io_main(void) {
 
     static const uint8_t cdb_oob[10] = {0x28, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 1, 0x00};
     scsi_chk(0, cdb_oob, 10, (void *)rbuf, 512, 0, 0x02, 0x30A);
-    scsi_chk(0, cdb_sense, 6, (void *)mbuf, 18, 0, 0x00, 0x30B);
+    scsi0_rd6(cdb_sense, 18, 0x30B);
     if (mbuf[2] != 0x05 || mbuf[12] != 0x21) fail_io(0x30C, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
-    puts_com4("OK\n");
-
-    puts_com4("  3. SCSI CD... ");
+    puts_com4("OK\n  3.CD ");
     static const uint8_t cdb_tur[6]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t cdb_inq[6]   = {0x12, 0x00, 0x00, 0x00, 36,   0x00};
     static const uint8_t cdb_eject[6] = {0x1B, 0x00, 0x00, 0x00, 0x02, 0x00};
     static const uint8_t cdb_spin[6]  = {0x1B, 0x00, 0x00, 0x00, 0x01, 0x00};
     static const uint8_t cdb_load[6]  = {0x1B, 0x00, 0x00, 0x00, 0x03, 0x00};
 
-    scsi_nodata(3, cdb_tur,   6, 0x00, 0x401);
-    scsi_nodata(3, cdb_eject, 6, 0x00, 0x402);
+    scsi_nd6(3, cdb_tur,   0x00, 0x401);
+    scsi_nd6(3, cdb_eject, 0x00, 0x402);
     scsi_rd_mbuf(3, cdb_inq, 6, 36, 0x403);
     if (mbuf[0] != 0x05) fail_io(0x403, mbuf[0]);
-    scsi_nodata(3, cdb_tur,   6, 0x02, 0x404);
+    scsi_nd6(3, cdb_tur,   0x02, 0x404);
     scsi_rd_mbuf(3, cdb_sense, 6, 18, 0x405);
     if (mbuf[2] != 0x02 || mbuf[12] != 0x3A) fail_io(0x406, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
-    scsi_nodata(3, cdb_spin,  6, 0x02, 0x407);
-    scsi_nodata(3, cdb_load,  6, 0x00, 0x408);
-    scsi_nodata(3, cdb_tur,   6, 0x00, 0x409);
-    puts_com4("OK\n");
-
-    puts_com4("  4. FDC/IDE/Geek/WSS... ");
+    scsi_nd6(3, cdb_spin,  0x02, 0x407);
+    scsi_nd6(3, cdb_load,  0x00, 0x408);
+    scsi_nd6(3, cdb_tur,   0x00, 0x409);
+    puts_com4("OK\n  4.ISA ");
     if ((in8(0x01F7) | in8(0x0177) | in8(0x0376)) != 0x00U) fail_io(0x501, in8(0x01F7));
 
     // FDC LOCK (0x94) -> 0x10 and DUMPREG (0x0E) -> 10 bytes with byte 7 bit 6 = 1
@@ -979,7 +995,7 @@ __attribute__((minsize)) void c_io_main(void) {
     // 5. Full-Duplex CS4231A Playback (DMA 6) + Post-Mix Capture (DMA 7)
     //    Under Concurrent NCR 53C810 SCSI DMA Contention
     // -----------------------------------------------------------------------
-    puts_com4("  5. WSS+SCSI... ");
+    puts_com4("  5.FDX ");
     volatile int16_t *play_fd = (volatile int16_t *)0x00041000U;
     volatile int16_t *cap_fd  = (volatile int16_t *)0x00042000U;
     for (int f = 0; f < 32; f++) {
@@ -1015,9 +1031,7 @@ __attribute__((minsize)) void c_io_main(void) {
     wss_write(24, 0x00);
     if ((in8(0x00D0) & 0x08U) == 0) fail_io(0x604, 0);
     if (cap_fd[12] < 12000 || cap_fd[13] > -9000) fail_io(0x605, (uint16_t)cap_fd[12]);
-    puts_com4("OK\n");
-
-    puts_com4("  6. SCSI CD-DA/DAE... ");
+    puts_com4("OK\n  6.CDDA ");
     static const uint8_t cdb_toc_lba[10] = {0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 28, 0x00};
     scsi_rd_mbuf(3, cdb_toc_lba, 10, 28, 0x701);
     if (mbuf[1] != 26 || mbuf[2] != 1 || mbuf[3] != 2 || mbuf[13] != 0x10 || mbuf[14] != 2 || mbuf[18] != 0x08)
@@ -1137,7 +1151,7 @@ __attribute__((minsize)) void c_io_main(void) {
     // -----------------------------------------------------------------------
     // 7. Cirrus CL-GD5434 32-bpp TrueColor Pitch (16B CR13) & 32x32 HW Cursor
     // -----------------------------------------------------------------------
-    puts_com4("  7. CL-GD5434 + BitBLT... ");
+    puts_com4("  7.SVGA ");
     svga_enable_640x480x32();
 
     // Write distinct B,G,R,A pixels on row 0 (offset 0 & 1320), row 1 (offset 2560), and blue backdrop under cursor
@@ -1179,9 +1193,9 @@ __attribute__((minsize)) void c_io_main(void) {
     // -----------------------------------------------------------------------
     // 8. Pre-Warm-Reset sound.c Multi-Buffer CS4231A Playback
     // -----------------------------------------------------------------------
-    puts_com4("  8. WSS pre-rst... ");
+    puts_com4("  8.WSS ");
     run_sound_c_playback(0x62, 0x63, 0x800);
-    puts_com4("OK\n  9. CMOS + 0xFE reboot\n");
+    puts_com4("OK\n  9.CMOS\n");
     {
         uint32_t sum = 0;
         for (uint8_t i = 14; i <= 62; i++) {

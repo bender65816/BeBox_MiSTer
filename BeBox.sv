@@ -135,7 +135,7 @@ wire       [5:0] sd_blk_cnt[VDNUM];
 wire [VDNUM-1:0] sd_rd;
 wire [VDNUM-1:0] sd_wr;
 wire [VDNUM-1:0] sd_ack;
-wire       [8:0] sd_buff_addr;
+wire      [13:0] sd_buff_addr;
 wire       [7:0] sd_buff_dout;
 wire       [7:0] sd_buff_din[VDNUM];
 wire             sd_buff_wr;
@@ -309,7 +309,7 @@ bebox_top #(.CLK_SYS_HZ(33_333_333), .VDNUM(VDNUM)) u_bebox
     .sd_rd          (sd_rd),
     .sd_wr          (sd_wr),
     .sd_ack         (sd_ack),
-    .sd_buff_addr   (sd_buff_addr),
+    .sd_buff_addr   (sd_buff_addr[10:0]),
     .sd_buff_dout   (sd_buff_dout),
     .sd_buff_din    (sd_buff_din),
     .sd_buff_wr     (sd_buff_wr),

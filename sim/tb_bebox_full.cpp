@@ -456,8 +456,10 @@ int main(int argc, char **argv) {
         uint32_t t2_start = 2048;
         memcpy(&mcda_toc[24 + 2], &t2_start, 4);
     }
-    int  sd_wr_phase   = 0;
-    int  audio_nz_samples = 0;
+    int      sd_wr_phase   = 0;
+    uint32_t sd_xfer_bytes = 512U;
+    bool     mcda_toc_en   = selftest_mode;
+    int      audio_nz_samples = 0;
 
     // Selftest stage hooks: PS/2 Set-2 injection, audio peak verification, & OSD warm_rst
     struct Ps2InjectEvent {
@@ -1143,23 +1145,24 @@ int main(int argc, char **argv) {
                     fflush(stdout);
                 }
 
-                // Service MiSTer SD Virtual Block Transfers (512 bytes per sector, clk_sys domain)
+                // Service MiSTer SD Virtual Block Transfers (512..2048 bytes per sd_blk_cnt burst, clk_sys domain)
                 top->sd_buff_wr = 0;
                 if (sd_active_vd < 0) {
                     for (int vd = 0; vd < 5; vd++) {
                         if ((top->sd_rd & (1U << vd)) || (top->sd_wr & (1U << vd))) {
-                            sd_active_vd = vd;
-                            sd_is_wr     = ((top->sd_wr & (1U << vd)) != 0);
-                            sd_lba_lat   = top->sd_lba[vd];
-                            sd_byte_idx  = 0;
-                            sd_wr_phase  = 0;
+                            sd_active_vd  = vd;
+                            sd_is_wr      = ((top->sd_wr & (1U << vd)) != 0);
+                            sd_lba_lat    = top->sd_lba[vd];
+                            sd_xfer_bytes = ((uint32_t)(top->sd_blk_cnt[vd] & 0x3FU) + 1U) * 512U;
+                            sd_byte_idx   = 0;
+                            sd_wr_phase   = 0;
                             top->sd_buff_addr = 0;
-                            top->sd_ack  = (1U << vd);
+                            top->sd_ack   = (1U << vd);
                             if (vd == 0 || vd == 1) scsi_reads++;
                             if (vd == 4 || scsi_reads <= 8 || (scsi_reads % 256ULL) == 0) {
-                                printf("[tb_bebox_full] [cyc %llu] *** BLOCK %s VD%d LBA=%u (total=%llu) ***\n",
+                                printf("[tb_bebox_full] [cyc %llu] *** BLOCK %s VD%d LBA=%u BLKS=%u (total=%llu) ***\n",
                                        (unsigned long long)cyc, sd_is_wr ? "WRITE" : "READ", vd, sd_lba_lat,
-                                       (unsigned long long)scsi_reads);
+                                       sd_xfer_bytes >> 9, (unsigned long long)scsi_reads);
                                 fflush(stdout);
                             }
                             break;
@@ -1169,15 +1172,17 @@ int main(int argc, char **argv) {
                     std::vector<uint8_t> *img = (sd_active_vd == 0) ? &vdisk0  :
                                                 (sd_active_vd == 1) ? &vcd1    :
                                                 (sd_active_vd == 4) ? &vnvram4 : nullptr;
-                    size_t byte_off = (size_t)sd_lba_lat * 512 + sd_byte_idx;
+                    uint32_t cur_lba = sd_lba_lat + (sd_byte_idx >> 9);
+                    uint32_t in_blk  = sd_byte_idx & 511U;
+                    size_t byte_off  = (size_t)sd_lba_lat * 512U + sd_byte_idx;
                     if (!sd_is_wr) {
                         uint8_t out_b = 0;
-                        if (sd_active_vd == 1 && selftest_mode && sd_lba_lat >= 0x7FFF0000U && sd_lba_lat < 0x7FFF0002U) {
-                            out_b = mcda_toc[(sd_lba_lat - 0x7FFF0000U) * 512U + sd_byte_idx];
-                        } else if (sd_active_vd == 1 && selftest_mode && sd_lba_lat >= 0x40000000U && sd_lba_lat < 0x7C000000U) {
-                            uint32_t rel      = sd_lba_lat - 0x40000000U;
+                        if (sd_active_vd == 1 && mcda_toc_en && cur_lba >= 0x7FFF0000U && cur_lba < 0x7FFF0002U) {
+                            out_b = mcda_toc[(cur_lba - 0x7FFF0000U) * 512U + in_blk];
+                        } else if (sd_active_vd == 1 && selftest_mode && cur_lba >= 0x40000000U && cur_lba < 0x7C000000U) {
+                            uint32_t rel      = cur_lba - 0x40000000U;
                             uint32_t disc_lba = rel / 5U;
-                            uint32_t f_off    = (rel % 5U) * 512U + sd_byte_idx;
+                            uint32_t f_off    = (rel % 5U) * 512U + in_blk;
                             if (disc_lba >= 2048U && disc_lba < 2200U && f_off < 2352U) {
                                 uint32_t s_idx = f_off >> 2;
                                 int16_t  s_l   = (int16_t)(12000 + (int)((s_idx & 15U) * 128U));
@@ -1198,7 +1203,7 @@ int main(int argc, char **argv) {
                         top->sd_buff_dout = out_b;
                         top->sd_buff_wr   = 1;
                         sd_byte_idx++;
-                        if (sd_byte_idx >= 512) {
+                        if (sd_byte_idx >= sd_xfer_bytes) {
                             top->sd_ack  = 0;
                             sd_active_vd = -1;
                         }
@@ -1213,7 +1218,7 @@ int main(int argc, char **argv) {
                             }
                             sd_wr_phase = 0;
                             sd_byte_idx++;
-                            if (sd_byte_idx >= 512) {
+                            if (sd_byte_idx >= sd_xfer_bytes) {
                                 int finished_vd = sd_active_vd;
                                 top->sd_ack  = 0;
                                 sd_active_vd = -1;
@@ -1302,15 +1307,41 @@ int main(int argc, char **argv) {
                                             delete top;
                                             return 1;
                                         }
-                                        // Switch VD1 MCDA TOC on Boot #5 to a 3-data-track hybrid disc (LBA 0, 48658, 207528)
+                                        // Mount a stock-mount_raw 1-track MCDA 3-session hybrid disc on Boot #5!
+                                        // Track 1: ISO9660 PVD @ LBA 16 (vol_blks = 200)
+                                        // Track 2: x86 BFS "1SFB" @ LBA 350 (+150 pregap, +512 superblock, num_blocks = 300)
+                                        // Track 3: PPC BFS "BFS1" @ LBA 801 (+151 pregap, +0 superblock, total = 1000 sectors)
+                                        mcda_toc_en = true;
                                         memset(mcda_toc, 0, sizeof(mcda_toc));
                                         memcpy(mcda_toc, "MCDA", 4);
-                                        mcda_toc[4] = 1; mcda_toc[5] = 1; mcda_toc[6] = 3; mcda_toc[7] = 1;
-                                        uint32_t ms_lo = 328360U, t2_lba = 48658U, t3_lba = 207528U;
-                                        memcpy(&mcda_toc[8], &ms_lo, 4);
+                                        mcda_toc[4] = 1; mcda_toc[5] = 1; mcda_toc[6] = 1; mcda_toc[7] = 1;
+                                        uint32_t raw_lo = 1000U;
+                                        memcpy(&mcda_toc[8], &raw_lo, 4);
                                         mcda_toc[16] = 0x14;
-                                        mcda_toc[24] = 0x14; memcpy(&mcda_toc[24 + 2], &t2_lba, 4);
-                                        mcda_toc[32] = 0x14; memcpy(&mcda_toc[32 + 2], &t3_lba, 4);
+                                        vcd1.assign(1000U * 2048U, 0x00U);
+                                        for (uint32_t fr = 801U; fr < 803U; fr++) {
+                                            uint8_t *fp = &vcd1[(size_t)fr * 2048U];
+                                            for (uint32_t b = 0; b < 2048U; b++) {
+                                                uint32_t c = ((fr - 801U) << 11) + b;
+                                                fp[b] = (uint8_t)(((c * 53U) + ((c >> 4) * 17U) + 0x29U) & 0xFFU);
+                                            }
+                                        }
+                                        // LBA 16: ISO9660 PVD (\x01CD001, big-endian vol_blks = 200 at +84..87)
+                                        {
+                                            uint8_t *p16 = &vcd1[16U * 2048U];
+                                            p16[0] = 0x01U; memcpy(p16 + 1, "CD001", 5);
+                                            p16[84] = 0x00U; p16[85] = 0x00U; p16[86] = 0x00U; p16[87] = 200U;
+                                        }
+                                        // LBA 350 (+512): x86 little-endian BFS ("1SFB", bshift=11, num_blocks=300)
+                                        {
+                                            uint8_t *p350 = &vcd1[350U * 2048U + 512U];
+                                            memcpy(p350 + 32, "1SFB", 4);
+                                            p350[44] = 11U;
+                                            p350[48] = (uint8_t)(300U & 0xFFU);
+                                            p350[49] = (uint8_t)(300U >> 8);
+                                        }
+                                        // LBA 801 (+0): PowerPC big-endian BFS ("BFS1" at +32..35; rest keeps test pattern)
+                                        memcpy(&vcd1[801U * 2048U + 32U], "BFS1", 4);
                                         mount_vd(0, vdisk0.size(), false);
                                         mount_vd(1, vcd1.size(),   true);
                                         prev_mach_rst         = false;

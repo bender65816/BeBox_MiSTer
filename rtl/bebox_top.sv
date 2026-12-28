@@ -65,7 +65,7 @@ module bebox_top #(
     output logic [VDNUM-1:0] sd_rd,
     output logic [VDNUM-1:0] sd_wr,
     input  logic [VDNUM-1:0] sd_ack,
-    input  logic       [8:0] sd_buff_addr,
+    input  logic      [10:0] sd_buff_addr,
     input  logic       [7:0] sd_buff_dout,
     output logic       [7:0] sd_buff_din[VDNUM],
     input  logic             sd_buff_wr,
@@ -1171,8 +1171,9 @@ module bebox_top #(
     //   VD2: IDE Primary Master Hard Disk
     //   VD3: 1.44M Floppy Disk
     //   VD4: 128B Benchmarq bq3285 CMOS NVRAM (/media/fat/saves/BeBox/nvram.sav)
-    assign sd_blk_cnt[0] = 6'd0;
-    assign sd_blk_cnt[1] = 6'd0;
+    logic [5:0] scsi_hdd_blk_cnt, scsi_cd_blk_cnt;
+    assign sd_blk_cnt[0] = scsi_hdd_blk_cnt;
+    assign sd_blk_cnt[1] = scsi_cd_blk_cnt;
     assign sd_blk_cnt[2] = 6'd0;
     assign sd_blk_cnt[3] = 6'd0;
     assign sd_blk_cnt[4] = 6'd0;
@@ -1186,7 +1187,7 @@ module bebox_top #(
     localparam logic [25:0] NV_AUTOSAVE_TICKS = (NVRAM_AUTOSAVE_CYC > 0) ? 26'(NVRAM_AUTOSAVE_CYC) :
                                                 ((CLK_SYS_HZ > 2048)     ? 26'(CLK_SYS_HZ)         : 26'd2048);
     wire nv_size_ok      = (img_size >= 64'd128) && (img_size <= 64'd512);
-    wire nv_load_byte_wr = (nv_st == NV_LOAD) && sd_ack_eff[4] && sd_buff_wr && (sd_buff_addr[8:7] == 2'b00);
+    wire nv_load_byte_wr = (nv_st == NV_LOAD) && sd_ack_eff[4] && sd_buff_wr && (sd_buff_addr[10:7] == 4'b0000);
     wire nv_rtc_we       = nv_load_byte_wr || (nv_st == NV_DEFAULT);
     wire nv_rtc_clr_alrm = (nv_st == NV_DEFAULT) && (nv_def_idx == 7'd0);
     wire [6:0] nv_rtc_addr  = (nv_st == NV_DEFAULT) ? nv_def_idx : sd_buff_addr[6:0];
@@ -1221,7 +1222,7 @@ module bebox_top #(
             nv_prev_ack       <= sd_ack[4];
             nv_prev_ack_eff   <= sd_ack_eff[4];
             nv_prev_save_btn  <= cfg_nvram_save;
-            nv_pad_zero_q     <= (sd_buff_addr[8:7] != 2'b00);
+            nv_pad_zero_q     <= (sd_buff_addr[10:7] != 4'b0000);
 
             if (sd_ack[4] && !nv_prev_ack) begin
                 nv_sd_rd <= 1'b0;
@@ -1348,6 +1349,7 @@ module bebox_top #(
         .hdd_readonly    (img_readonly),
         .hdd_img_size    (img_size),
         .hdd_sd_lba      (sd_lba[0]),
+        .hdd_sd_blk_cnt  (scsi_hdd_blk_cnt),
         .hdd_sd_rd       (sd_rd[0]),
         .hdd_sd_wr       (sd_wr[0]),
         .hdd_sd_ack      (sd_ack_eff[0]),
@@ -1355,6 +1357,7 @@ module bebox_top #(
         .cd_mounted      (img_mounted[1]),
         .cd_img_size     (img_size),
         .cd_sd_lba       (sd_lba[1]),
+        .cd_sd_blk_cnt   (scsi_cd_blk_cnt),
         .cd_sd_rd        (sd_rd[1]),
         .cd_sd_ack       (sd_ack_eff[1]),
         .sd_buff_addr    (sd_buff_addr),
@@ -1509,7 +1512,7 @@ module bebox_top #(
         .ide_sd_rd       (sd_rd[2]),
         .ide_sd_wr       (sd_wr[2]),
         .ide_sd_ack      (sd_ack_eff[2]),
-        .sd_buff_addr    (sd_buff_addr),
+        .sd_buff_addr    (sd_buff_addr[8:0]),
         .sd_buff_dout    (sd_buff_dout),
         .ide_sd_buff_din (sd_buff_din[2]),
         .sd_buff_wr      (sd_buff_wr),
