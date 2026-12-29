@@ -60,6 +60,8 @@ module mpc105_eagle (
 
     // Coherent L2 / Main DRAM Master Port
     output logic        ram_req,
+    output logic        ram_early_req,
+    output logic        ram_early_same_mb,
     output logic        ram_we,
     output logic        ram_dcbz,
     output logic [27:0] ram_addr,
@@ -295,6 +297,11 @@ module mpc105_eagle (
     logic [31:0] io_raw_addr_r;
     logic        nr_rvalid_r;
     logic [63:0] nr_rdata_r;
+    logic        last_ram_mb_valid_r;
+    logic  [9:0] last_ram_raw_mb_r;
+    logic  [7:0] last_ram_xlat_mb_r;
+
+    assign ram_early_same_mb = last_ram_mb_valid_r && (io_paddr_r[29:20] == last_ram_raw_mb_r);
 
     wire        cfg_host_wr_fire = !rst && !cfg_clr_busy && cfg_rd_rdy && (st == B_IO_LAUNCH) &&
                                    (io_reg_kind_r == IOK_CFG_DATA) && resp_is_write &&
@@ -473,11 +480,15 @@ module mpc105_eagle (
             memgo_r         <= 1'b0;
             config_address  <= 32'h0000_0000;
 
-            ram_req        <= 1'b0;
-            ram_we         <= 1'b0;
-            ram_dcbz       <= 1'b0;
-            ram_addr       <= 28'd0;
-            ram_burst4     <= 1'b0;
+            ram_req             <= 1'b0;
+            ram_early_req       <= 1'b0;
+            ram_we              <= 1'b0;
+            ram_dcbz            <= 1'b0;
+            ram_addr            <= 28'd0;
+            ram_burst4          <= 1'b0;
+            last_ram_mb_valid_r <= 1'b0;
+            last_ram_raw_mb_r   <= 10'd0;
+            last_ram_xlat_mb_r  <= 8'd0;
             glue_req       <= 1'b0;
             glue_we        <= 1'b0;
             rom_req        <= 1'b0;
@@ -501,6 +512,10 @@ module mpc105_eagle (
                     cfg_clr_idx <= cfg_clr_idx + 6'd1;
             end
 
+            ram_early_req <= 1'b0;
+            if (cfg_host_wr_fire)
+                last_ram_mb_valid_r <= 1'b0;
+
             unique case (st)
                 B_IDLE: begin
                     c0_snoop_inv <= dma_req ? dma_is_ram_wr : ((!c0_req || rr_cpu)  && c1_is_ram_wr);
@@ -513,6 +528,11 @@ module mpc105_eagle (
                         io_burst4_r   <= m_burst4;
                         io_dcbz_r     <= m_we && m_dcbz;
                         io_dma_oob_r  <= next_dma_oob;
+                        ram_early_req <= memgo && !next_dma_oob && (m_paddr[31:30] == 2'b00);
+                        ram_we        <= m_we;
+                        ram_dcbz      <= m_we && m_dcbz;
+                        ram_burst4    <= m_burst4 && !m_we;
+                        ram_addr      <= {last_ram_xlat_mb_r, m_paddr[19:5], ((m_burst4 || (m_we && m_dcbz)) ? 2'b00 : m_paddr[4:3]), 3'b000};
                         if (next_owner == M_CPU0) rr_cpu <= 1'b1;
                         if (next_owner == M_CPU1) rr_cpu <= 1'b0;
                         st            <= B_DEC;
@@ -535,13 +555,16 @@ module mpc105_eagle (
                         end
 
                         if (m_dram_dec[8]) begin
-                            ram_req    <= 1'b1;
-                            ram_we     <= resp_is_write;
-                            ram_dcbz   <= resp_is_write && io_dcbz_r;
-                            ram_addr   <= {m_dram_dec[7:0], io_paddr_r[19:5], ((io_burst4_r || io_dcbz_r) ? 2'b00 : io_paddr_r[4:3]), 3'b000};
-                            ram_burst4 <= io_burst4_r && !resp_is_write;
-                            beats_rem  <= (io_burst4_r && !resp_is_write) ? 2'd3 : 2'd0;
-                            st         <= B_RAM;
+                            ram_req             <= 1'b1;
+                            ram_we              <= resp_is_write;
+                            ram_dcbz            <= resp_is_write && io_dcbz_r;
+                            ram_addr            <= {m_dram_dec[7:0], io_paddr_r[19:5], ((io_burst4_r || io_dcbz_r) ? 2'b00 : io_paddr_r[4:3]), 3'b000};
+                            ram_burst4          <= io_burst4_r && !resp_is_write;
+                            last_ram_mb_valid_r <= 1'b1;
+                            last_ram_raw_mb_r   <= io_paddr_r[29:20];
+                            last_ram_xlat_mb_r  <= m_dram_dec[7:0];
+                            beats_rem           <= (io_burst4_r && !resp_is_write) ? 2'd3 : 2'd0;
+                            st                  <= B_RAM;
                         end else if (resp_is_write) begin
                             // Write to unpopulated SIMM bank completes silently
                             st <= B_DONE_1CYC;

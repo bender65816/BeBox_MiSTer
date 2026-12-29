@@ -622,7 +622,8 @@ module bebox_cpu_cluster #(
     // -----------------------------------------------------------------------
     // MPC105 ("Eagle") + Coherent L2 + BeBox Glue + Boot Nub/Flash
     // -----------------------------------------------------------------------
-    logic        ram_req, ram_we, ram_dcbz, ram_burst4, ram_ack, ram_rvalid;
+    logic        ram_req, ram_early_req, ram_early_same_mb;
+    logic        ram_we, ram_dcbz, ram_burst4, ram_ack, ram_rvalid;
     logic        l2_active;
     logic [27:0] ram_addr;
     logic  [7:0] ram_be;
@@ -674,9 +675,11 @@ module bebox_cpu_cluster #(
         .dma_wdata_be   (dma_wdata_be),
         .dma_ack        (dma_ack),
         .dma_rvalid     (dma_rvalid),
-        .dma_rdata_be   (dma_rdata_be),
-        .ram_req        (ram_req),
-        .ram_we         (ram_we),
+        .dma_rdata_be      (dma_rdata_be),
+        .ram_req           (ram_req),
+        .ram_early_req     (ram_early_req),
+        .ram_early_same_mb (ram_early_same_mb),
+        .ram_we            (ram_we),
         .ram_dcbz       (ram_dcbz),
         .ram_addr       (ram_addr),
         .ram_burst4     (ram_burst4),
@@ -767,6 +770,8 @@ module bebox_cpu_cluster #(
         .clk             (clk),
         .rst             (rst),
         .req             (ram_req),
+        .early_req       (ram_early_req),
+        .early_same_mb   (ram_early_same_mb),
         .we              (ram_we),
         .dcbz            (ram_dcbz),
         .addr            (ram_addr),

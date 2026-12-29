@@ -235,7 +235,6 @@ module ppc603e_fpu
     logic               do_mul, do_add, neg_b, neg_out;
     logic               unp_valid_mc_r, unp_a_force_one_r;
     logic               unp_use_a_sub_r, unp_use_b_sub_r, unp_use_c_sub_r;
-    logic               cmp_eq_r, cmp_lt_mag_r;
 
     // Reset-free 27x27 Cyclone V DSP partial product pipeline registers
     logic        [53:0] mul_hh_r, mul_hl_r, mul_lh_r, mul_ll_r;
@@ -277,9 +276,8 @@ module ppc603e_fpu
     logic               add_lg_sign, add_sm_sign;
     logic signed [13:0] add_lg_exp;
     logic       [107:0] add_lg_m, add_sm_m; // add_sm_m doubles as Stage-1->Stage-2 right-shift reg
-    logic               align_lo13_lt_r;
+    logic               align_lo13_lt_r, align_lo13_eq_r;
     (* maxfan = 32 *) logic align_exp_ge_r;
-    logic               align_swap_eq_r;
     logic               add_is_sub_r;
     logic               add_c54_r;
     logic               add_lo_nz_r;
@@ -347,18 +345,6 @@ module ppc603e_fpu
                                  (mul_csa_x[78:0] & mul_csa_z[78:0]) |
                                  (mul_csa_y[78:0] & mul_csa_z[78:0])), 1'b0};
     wire  [40:0] mul_lo41    = {1'b0, mul_csa_s[39:0]} + {1'b0, mul_csa_c[39:0]};
-
-    // Shared 55-bit adder across mutually exclusive FP_MUL3, FP_ADD1, and FP_ADD2 states
-    wire  [54:0] shared_add_a = (state == FP_ADD2) ? {1'b0, add_lg_m[107:54]} : {1'b0, add_lg_m[53:0]};
-    wire  [54:0] shared_add_b = (state == FP_ADD2) ? {1'b0, add_sm_m[107:54]} : {1'b0, add_sm_m[53:0]};
-    wire         shared_add_c = (state == FP_ADD2) ? add_c54_r :
-                                ((state == FP_MUL3) ? mul_c40_r : add_is_sub_r);
-    wire  [54:0] shared_sum55 = shared_add_a + shared_add_b + {54'd0, shared_add_c};
-
-    wire  [39:0] mul_hi40    = shared_sum55[39:0];
-    wire [105:0] mul_mp106   = {mul_hi40, prod_mant[65:0]};
-    wire  [54:0] fp_add_lo55 = shared_sum55;
-    wire  [53:0] fp_add_hi54 = shared_sum55[53:0];
 
     // Single shared 2-stage 108-bit left normalizer (subnormal in / add / pack)
     logic       [107:0] shl_s1_mant;
@@ -466,7 +452,11 @@ module ppc603e_fpu
     (* keep = 1 *) wire align_lt_mid  = (prod_mant[85:66]  <  ub_r.mant[32:13]);
     (* keep = 1 *) wire align_eq_mid  = (prod_mant[85:66]  == ub_r.mant[32:13]);
     wire               align_mant_lt  = align_lt_hi || (align_eq_hi && (align_lt_mid || (align_eq_mid && align_lo13_lt_r)));
+    wire               align_mant_eq  = align_eq_hi && align_eq_mid && align_lo13_eq_r;
     wire               align_swap_eq  = align_exp_eq && align_mant_lt;
+    wire               ua_ge_ub_exp_w  = (ua_r.exp >= ub_r.exp);
+    wire               ua_lt_ub_lo13_w = (ua_r.mant[12:0] <  ub_r.mant[12:0]);
+    wire               ua_eq_ub_lo13_w = (ua_r.mant[12:0] == ub_r.mant[12:0]);
 
     // Precompute subnormal right-shift amounts into sub_csh_r / sub_lo_r prior to FP_SUB_SHR1
     function automatic logic [6:0] calc_sub_shr7(input logic signed [13:0] exp_val, input logic is_sngl);
@@ -545,19 +535,87 @@ module ppc603e_fpu
         shr_s2_y = {q2[107:1], q2[0] | shr_s_r | s2a | s2b};
     end
 
-    // Fast single-cycle operations (fmr/fabs/fnabs/fneg/fsel/FPSCR)
-    wire is_fast_op = (is_op63 && !is_aform && (
-        xo10 == 10'd38  || // mtfsb1
-        xo10 == 10'd40  || // fneg
-        xo10 == 10'd64  || // mcrfs
-        xo10 == 10'd70  || // mtfsb0
-        xo10 == 10'd72  || // fmr
-        xo10 == 10'd134 || // mtfsfi
-        xo10 == 10'd136 || // fnabs
-        xo10 == 10'd264 || // fabs
-        xo10 == 10'd583 || // mffs
-        xo10 == 10'd711    // mtfsf
-    )) || (is_op63 && is_aform && xo5 == 5'd23); // fsel
+    // Shared 55-bit adder across FP_MUL3, FP_ADD1, FP_ADD2, FP_ROUND1, FP_CVT2, and FP_DIV
+    wire  [31:0] cvt2_int_abs32 = shr_s2_y[34:3];
+    wire         cvt2_g         = shr_s2_y[2];
+    wire         cvt2_r         = shr_s2_y[1];
+    wire         cvt2_s         = shr_s2_y[0];
+    wire         cvt2_xx        = cvt2_g | cvt2_r | cvt2_s;
+    logic        cvt2_inc;
+    always_comb begin
+        unique case (op_rn)
+            2'b00: cvt2_inc = cvt2_g && (cvt2_r || cvt2_s || cvt2_int_abs32[0]);
+            2'b01: cvt2_inc = 1'b0;
+            2'b10: cvt2_inc = !ub_r.sign && cvt2_xx;
+            2'b11: cvt2_inc =  ub_r.sign && cvt2_xx;
+        endcase
+    end
+
+    wire  [52:0] rnd1_in = op_single ? {round_grs56[55:32], 29'd0} : round_grs56[55:3];
+    logic [54:0] shared_add_a, shared_add_b;
+    logic        shared_add_c;
+    always_comb begin
+        unique case (state)
+            FP_ADD2: begin
+                shared_add_a = {1'b0, add_lg_m[107:54]};
+                shared_add_b = {1'b0, add_sm_m[107:54]};
+                shared_add_c = add_c54_r;
+            end
+            FP_MUL3: begin
+                shared_add_a = {1'b0, add_lg_m[53:0]};
+                shared_add_b = {1'b0, add_sm_m[53:0]};
+                shared_add_c = mul_c40_r;
+            end
+            FP_ROUND1: begin
+                shared_add_a = {2'b00, rnd1_in};
+                shared_add_b = {2'b00, (op_single ? 53'h00_2000_0000 : 53'd0)};
+                shared_add_c = ~op_single;
+            end
+            FP_CVT2: begin
+                shared_add_a = {23'd0, (ub_r.sign ? ~cvt2_int_abs32 : cvt2_int_abs32)};
+                shared_add_b = 55'd0;
+                shared_add_c = ub_r.sign ^ cvt2_inc;
+            end
+            FP_DIV: begin
+                shared_add_a = {1'b0, div_rem};
+                shared_add_b = {1'b1, add_sm_m[53:0]};
+                shared_add_c = 1'b1;
+            end
+            default: begin // FP_ADD1
+                shared_add_a = {1'b0, add_lg_m[53:0]};
+                shared_add_b = {1'b0, add_sm_m[53:0]};
+                shared_add_c = add_is_sub_r;
+            end
+        endcase
+    end
+    wire  [54:0] shared_sum55 = shared_add_a + shared_add_b + {54'd0, shared_add_c};
+
+    wire  [39:0] mul_hi40    = shared_sum55[39:0];
+    wire [105:0] mul_mp106   = {mul_hi40, prod_mant[65:0]};
+    wire  [54:0] fp_add_lo55 = shared_sum55;
+    wire  [53:0] fp_add_hi54 = shared_sum55[53:0];
+
+    // Fast operations skipping directly FP_IDLE -> FP_FINISH (fmr/fabs/fnabs/fneg/fsel/FPSCR)
+    wire [5:0] in_opcd  = insn[31:26];
+    wire [4:0] in_frd   = insn[25:21];
+    wire [9:0] in_xo10  = insn[10:1];
+    wire [4:0] in_xo5   = insn[5:1];
+    wire       in_rc    = insn[0];
+    wire       in_op63  = (in_opcd == 6'd63);
+    wire       in_aform = (in_opcd == 6'd59) || (in_op63 && in_xo10[4]);
+
+    wire is_fast_op = (in_op63 && !in_aform && (
+        in_xo10 == 10'd38  || // mtfsb1
+        in_xo10 == 10'd40  || // fneg
+        in_xo10 == 10'd64  || // mcrfs
+        in_xo10 == 10'd70  || // mtfsb0
+        in_xo10 == 10'd72  || // fmr
+        in_xo10 == 10'd134 || // mtfsfi
+        in_xo10 == 10'd136 || // fnabs
+        in_xo10 == 10'd264 || // fabs
+        in_xo10 == 10'd583 || // mffs
+        in_xo10 == 10'd711    // mtfsf
+    )) || (in_op63 && in_aform && in_xo5 == 5'd23); // fsel
 
     fp_unpacked_t ua_in, ub_in;
     always_comb begin
@@ -571,70 +629,72 @@ module ppc603e_fpu
     logic  [3:0] fast_mcrfs_cr4;
 
     always_comb begin
-        fp_unpacked_t ua_c;
-        logic [2:0]   crfd, crfs;
-        logic [31:0]  nf, clr_mask;
-        logic [3:0]   imm;
-        logic [7:0]   fm;
-        logic         fast_is_fsel, fast_is_mffs, fast_sel_c, fast_fpr_sign;
+        logic [2:0]  crfd, crfs;
+        logic [31:0] nf, clr_mask;
+        logic [3:0]  imm;
+        logic [7:0]  fm;
+        logic        fra_ez, fra_em, fra_fnz;
+        logic        fast_is_fsel, fast_is_mffs, fast_sel_c, fast_fpr_sign;
 
         fast_fpr_we      = 1'b0;
         fast_fpscr_we    = 1'b0;
         fast_mcrfs_cr_we = 1'b0;
         fast_mcrfs_cr4   = 4'd0;
 
-        ua_c         = ua_in;
-        crfd         = insn_r[25:23];
-        crfs         = insn_r[20:18];
-        nf           = fpscr_r;
+        fra_ez       = (fra[62:52] == 11'd0);
+        fra_em       = (fra[62:52] == 11'h7FF);
+        fra_fnz      = (fra[51:0]  != 52'd0);
+        crfd         = insn[25:23];
+        crfs         = insn[20:18];
+        nf           = fpscr_in;
         clr_mask     = 32'd0;
-        imm          = insn_r[15:12];
-        fm           = insn_r[24:17];
-        fast_is_fsel = is_op63 && is_aform && (xo5 == 5'd23);
-        fast_is_mffs = is_op63 && !is_aform && (xo10 == 10'd583);
-        fast_sel_c   = fast_is_fsel && (!ua_c.is_nan && (ua_c.is_zero || !ua_c.sign));
+        imm          = insn[15:12];
+        fm           = insn[24:17];
+        fast_is_fsel = in_op63 && in_aform && (in_xo5 == 5'd23);
+        fast_is_mffs = in_op63 && !in_aform && (in_xo10 == 10'd583);
+        fast_sel_c   = fast_is_fsel && !(fra_em && fra_fnz) && ((fra_ez && !fra_fnz) || !fra[63]);
 
         if (fast_sel_c)
-            fast_fpr_sign = frc_r[63];
+            fast_fpr_sign = frc[63];
         else if (fast_is_fsel)
-            fast_fpr_sign = frb_r[63];
-        else if (xo10 == 10'd40)
-            fast_fpr_sign = ~frb_r[63];
-        else if (xo10 == 10'd136 || fast_is_mffs)
+            fast_fpr_sign = frb[63];
+        else if (in_xo10 == 10'd40)
+            fast_fpr_sign = ~frb[63];
+        else if (in_xo10 == 10'd136 || fast_is_mffs)
             fast_fpr_sign = 1'b1;
-        else if (xo10 == 10'd264)
+        else if (in_xo10 == 10'd264)
             fast_fpr_sign = 1'b0;
         else
-            fast_fpr_sign = frb_r[63];
+            fast_fpr_sign = frb[63];
 
         fast_fpr_val = {
             fast_fpr_sign,
-            fast_sel_c ? frc_r[62:32] : (fast_is_mffs ? 31'h7FFF_FFFF : frb_r[62:32]),
-            fast_sel_c ? frc_r[31:0]  : (fast_is_mffs ? fpscr_r       : frb_r[31:0])
+            fast_sel_c ? frc[62:32] : (fast_is_mffs ? 31'h7FFF_FFFF : frb[62:32]),
+            fast_sel_c ? frc[31:0]  : (fast_is_mffs ? fpscr_in      : frb[31:0])
         };
 
         if (fast_is_fsel) begin
-            // fsel[.] frD, frA, frC, frB
             fast_fpr_we = 1'b1;
-        end else if (is_op63 && !is_aform) begin
-            unique case (xo10)
+        end else if (in_op63 && !in_aform) begin
+            unique case (in_xo10)
                 10'd40, 10'd72, 10'd136, 10'd264, 10'd583: begin // fneg/fmr/fnabs/fabs/mffs
                     fast_fpr_we = 1'b1;
                 end
 
                 10'd64: begin // mcrfs crfD, crfS
                     fast_mcrfs_cr_we = 1'b1;
-                    fast_mcrfs_cr4   = fpscr_r[(7 - crfs)*4 +: 4];
+                    fast_mcrfs_cr4   = fpscr_in[(7 - crfs)*4 +: 4];
                     clr_mask         = (32'hF << ((7 - crfs)*4)) & 32'h9FF8_0700;
-                    nf               = fpscr_r & ~clr_mask;
+                    nf               = fpscr_in & ~clr_mask;
                     fast_fpscr_we    = 1'b1;
                 end
 
                 10'd38, 10'd70: begin // mtfsb1 / mtfsb0 crbD
-                    if (frd != 5'd1 && frd != 5'd2) begin
-                        nf[31 - frd] = (xo10 == 10'd38);
+                    if (in_frd != 5'd1 && in_frd != 5'd2) begin
+                        nf[31 - in_frd] = (in_xo10 == 10'd38);
                     end
-                    if (xo10 == 10'd38 && frd >= 5'd3 && (31 - frd) >= 8 && ((32'd1 << (31 - frd)) & 32'h3FF8_0700) != 0 && !fpscr_r[31 - frd])
+                    if (in_xo10 == 10'd38 && in_frd >= 5'd3 && (31 - in_frd) >= 8 &&
+                        ((32'd1 << (31 - in_frd)) & 32'h3FF8_0700) != 0 && !fpscr_in[31 - in_frd])
                         nf[31] = 1'b1;
                     fast_fpscr_we = 1'b1;
                 end
@@ -653,10 +713,10 @@ module ppc603e_fpu
                     for (int f = 0; f < 8; f++) begin
                         if (fm[f]) begin
                             if (f == 7) begin
-                                nf[31] = frb_r[31];
-                                nf[28] = frb_r[28];
+                                nf[31] = frb[31];
+                                nf[28] = frb[28];
                             end else begin
-                                nf[f*4 +: 4] = frb_r[f*4 +: 4];
+                                nf[f*4 +: 4] = frb[f*4 +: 4];
                             end
                         end
                     end
@@ -703,11 +763,8 @@ module ppc603e_fpu
     wire [51:20] fin_mant_w  = pack_from_rsqrte_r ? rsqrte_m32 : rnd_m_r[51:20];
 
     wire [31:0] cvt_signed_w = cvt_signed_r;
-
-    // Reset-free unconditional alignment swap flag
-    always_ff @(posedge clk) begin
-        align_swap_eq_r <= align_swap_eq;
-    end
+    wire        fp_go        = start && (TRUST_START || is_fpu_op);
+    wire        fp_go_fast   = fp_go && is_fast_op;
 
     // Registered output & multi-cycle IEEE-754 execution FSM
     assign busy = (state != FP_IDLE);
@@ -715,7 +772,7 @@ module ppc603e_fpu
                                           ((state == FP_UNPACK2) && !unp_valid_mc_r) ||
                                           (state > FP_PACK);
     (* keep = 1 *) wire next_in_fp_idle = rst ||
-                                          (in_fp_idle_r ? !(start && (TRUST_START || is_fpu_op))
+                                          (in_fp_idle_r ? !fp_go
                                                         : fp_busy_to_idle);
 
     function automatic logic [63:0] calc_pack_res(
@@ -973,8 +1030,6 @@ module ppc603e_fpu
                 uc_exp_max_r      <= (frc_r[62:52] == 11'h7FF);
                 uc_fhi_nz_r       <= (frc_r[51:26] != 26'd0);
                 uc_flo_nz_r       <= (frc_r[25:0]  != 26'd0);
-                cmp_eq_r          <= (fra_r[62:0] == frb_r[62:0]);
-                cmp_lt_mag_r      <= (fra_r[62:0] <  frb_r[62:0]);
                 op_kind           <= nkind;
                 do_mul            <= nmul;
                 do_add            <= nadd;
@@ -987,20 +1042,7 @@ module ppc603e_fpu
                 unp_use_a_sub_r   <= nuse_a;
                 unp_use_b_sub_r   <= nuse_b;
                 unp_use_c_sub_r   <= nuse_c;
-
-                if (is_fast_op) begin
-                    fin_is_fast_r  <= 1'b1;
-                    fin_fpr_we_r   <= fast_fpr_we;
-                    fin_fpr_r      <= fast_fpr_val;
-                    fin_fpscr_we_r <= fast_fpscr_we;
-                    fin_cr_we_r    <= fast_mcrfs_cr_we || rc;
-                    fin_use_cr1_r  <= rc;
-                    fin_nf_r       <= fast_raw_nf;
-                    fin_cmp_cr4_r  <= fast_mcrfs_cr4;
-                    state          <= FP_FINISH;
-                end else begin
-                    state          <= FP_UNPACK2;
-                end
+                state             <= FP_UNPACK2;
             end
 
             FP_UNPACK2: begin
@@ -1026,8 +1068,13 @@ module ppc603e_fpu
                 uc_r.is_nan     <= uc_exp_max_r && uc_fnz;
                 uc_r.is_snan    <= uc_exp_max_r && uc_fnz && !uc_r.mant[51];
 
-                add_sm_m       <= {52'd0, ub_r.mant, 3'b000};
-                ub_m_hi31_z_r  <= (ub_r.mant[51:21] == 31'd0);
+                add_sm_m          <= {52'd0, ub_r.mant, 3'b000};
+                prod_exp          <= ua_r.exp;
+                prod_mant[105:53] <= ua_r.mant;
+                align_exp_ge_r    <= ua_ge_ub_exp_w;
+                align_lo13_lt_r   <= ua_lt_ub_lo13_w;
+                align_lo13_eq_r   <= ua_eq_ub_lo13_w;
+                ub_m_hi31_z_r     <= (ub_r.mant[51:21] == 31'd0);
                 ub_m_lo21_z_r  <= (ub_r.mant[20:0] == 21'd0);
                 cvt_exp_ge31_r <= (ub_r.exp >= 14'sd31);
                 cvt_exp_eq31_r <= (ub_r.exp == 14'sd31);
@@ -1196,8 +1243,8 @@ module ppc603e_fpu
                             prod_sign       <= p_sign;
                             prod_exp        <= ua_r.exp;
                             prod_mant       <= {ua_r.mant, 53'd0};
-                            align_lo13_lt_r <= (ua_r.mant[12:0] < ub_r.mant[12:0]);
-                            align_exp_ge_r  <= (ua_r.exp >= ub_r.exp);
+                            align_lo13_lt_r <= ua_lt_ub_lo13_w;
+                            align_exp_ge_r  <= ua_ge_ub_exp_w;
                             state           <= FP_ALIGN0;
                         end
                     end
@@ -1256,52 +1303,48 @@ module ppc603e_fpu
             end
 
             FP_ALIGN0: begin
-                logic [13:0] aln_diff;
-                logic        aln_sat_c;
-                aln_diff  = align_exp_ge ? $unsigned(prod_exp - ub_r.exp)
-                                         : $unsigned(ub_r.exp - prod_exp);
-                aln_sat_c = (|aln_diff[13:7]) ||
-                            (aln_diff[6] && aln_diff[5] && (aln_diff[4] || (aln_diff[3] && aln_diff[2])));
-                if (align_exp_ge) begin
-                    add_lg_exp  <= prod_exp;
-                    add_lg_sign <= prod_sign;
-                    add_lg_m    <= align_p_ext;
-                    add_sm_sign <= align_b_sign;
-                    add_sm_m    <= align_b_ext;
-                end else begin
-                    add_lg_exp  <= ub_r.exp;
-                    add_lg_sign <= align_b_sign;
-                    add_lg_m    <= align_b_ext;
-                    add_sm_sign <= prod_sign;
-                    add_sm_m    <= align_p_ext;
-                end
+                logic signed [13:0] lg_exp_c, sm_exp_c;
+                logic        [13:0] aln_diff;
+                logic               aln_sat_c, aln_p_ge_b, aln_is_sub;
+                logic       [107:0] sm_raw_c, sm_fast_c;
+
+                lg_exp_c   = align_exp_ge ? prod_exp : ub_r.exp;
+                sm_exp_c   = align_exp_ge ? ub_r.exp : prod_exp;
+                aln_diff   = $unsigned(lg_exp_c - sm_exp_c);
+                aln_sat_c  = (|aln_diff[13:7]) ||
+                             (aln_diff[6] && aln_diff[5] && (aln_diff[4] || (aln_diff[3] && aln_diff[2])));
+                aln_p_ge_b = align_exp_ge && !align_swap_eq;
+                aln_is_sub = (prod_sign != align_b_sign);
+                sm_raw_c   = aln_p_ge_b ? align_b_ext : align_p_ext;
+                sm_fast_c  = aln_sat_c  ? 108'd1      : sm_raw_c;
+
+                add_lg_exp   <= lg_exp_c;
+                add_lg_sign  <= aln_p_ge_b ? prod_sign    : align_b_sign;
+                add_sm_sign  <= aln_p_ge_b ? align_b_sign : prod_sign;
+                add_lg_m     <= aln_p_ge_b ? align_p_ext  : align_b_ext;
+                add_is_sub_r <= aln_is_sub;
                 shr_csh_r    <= aln_sat_c ? 3'd7 : aln_diff[6:4];
                 shr_lo_pre_r <= aln_sat_c ? 4'd0 : aln_diff[3:0];
-                state        <= FP_ALIGN1;
+
+                if (align_exp_eq || aln_sat_c) begin
+                    add_sm_m <= aln_is_sub ? ~sm_fast_c : sm_fast_c;
+                    state    <= FP_ADD1;
+                end else begin
+                    add_sm_m <= sm_raw_c;
+                    state    <= FP_ALIGN1;
+                end
             end
 
             FP_ALIGN1: begin
-                if (align_swap_eq_r) begin
-                    add_lg_m    <= add_sm_m;
-                    add_sm_m    <= add_lg_m;
-                    add_lg_sign <= add_sm_sign;
-                    add_sm_sign <= add_lg_sign;
-                    shr_s_r     <= 1'b0;
-                    shr_lo_r    <= 4'd0;
-                end else begin
-                    add_sm_m    <= shr_s1_out_m;
-                    shr_s_r     <= shr_s1_out_s;
-                    shr_lo_r    <= shr_s1_out_lo;
-                end
-                state <= FP_ALIGN2;
+                add_sm_m <= shr_s1_out_m;
+                shr_s_r  <= shr_s1_out_s;
+                shr_lo_r <= shr_s1_out_lo;
+                state    <= FP_ALIGN2;
             end
 
             FP_ALIGN2: begin
-                logic is_sub;
-                is_sub        = (add_lg_sign != add_sm_sign);
-                add_is_sub_r <= is_sub;
-                add_sm_m     <= is_sub ? ~shr_s2_y : shr_s2_y;
-                state        <= FP_ADD1;
+                add_sm_m <= add_is_sub_r ? ~shr_s2_y : shr_s2_y;
+                state    <= FP_ADD1;
             end
 
             FP_ADD1: begin
@@ -1345,7 +1388,7 @@ module ppc603e_fpu
 
             FP_ROUND1: begin
                 logic signed [13:0] e_post;
-                logic        [52:0] rnd_in, rnd_inc53, rnd_plus1, rnd_sum53, m_post;
+                logic        [52:0] rnd_sum53, m_post;
                 logic               rnd_all_ones, rnd_frac_ones, rnd_ovf_hi, m_post_zero, m_post_norm;
                 logic               lsb, g, r_b, s_b, xx, inc;
 
@@ -1368,16 +1411,13 @@ module ppc603e_fpu
                     2'b11: inc =  norm_sign && xx;
                 endcase
 
-                rnd_in        = op_single ? {round_grs56[55:32], 29'd0} : round_grs56[55:3];
-                rnd_inc53     = op_single ? 53'h00_2000_0000 : 53'd1;
-                rnd_plus1     = rnd_in + rnd_inc53;
-                rnd_sum53     = inc ? rnd_plus1 : rnd_in;
+                rnd_sum53     = inc ? shared_sum55[52:0] : rnd1_in;
                 rnd_all_ones  = op_single ? (&round_grs56[55:32]) : (&round_grs56[55:3]);
                 rnd_frac_ones = op_single ? (&round_grs56[54:32]) : (&round_grs56[54:3]);
                 rnd_ovf_hi    = inc && rnd_all_ones;
                 m_post        = rnd_ovf_hi ? {1'b1, 52'd0} : rnd_sum53;
                 e_post        = rnd_ovf_hi ? (round_exp + 14'sd1) : round_exp;
-                m_post_zero   = !inc && (rnd_in == 53'd0);
+                m_post_zero   = !inc && (rnd1_in == 53'd0);
                 m_post_norm   = round_grs56[55] || (inc && rnd_frac_ones);
 
                 rnd_zero_r   <= (round_grs56 == 56'd0);
@@ -1475,28 +1515,27 @@ module ppc603e_fpu
                     logic exact_p4;
                     exact_p4        = !ub_r.exp[0] && (ub_r.mant[51:0] == 52'd0);
                     rsqrte_exact_r <= exact_p4;
-                    div_exp        <= exact_p4 ? (14'sd1023 - (ub_r.exp >>> 1)) : (14'sd1022 - (ub_r.exp >>> 1));
+                    div_exp        <= (exact_p4 ? 14'sd1023 : 14'sd1022) - (ub_r.exp >>> 1);
                     state          <= FP_RSQRTE;
                 end else begin
-                    div_sign <= s;
-                    div_exp  <= ua_r.exp - ub_r.exp;
-                    div_rem  <= {1'b0, ua_r.mant};
-                    div_q    <= 55'd0;
-                    div_cnt  <= 6'd55;
-                    state    <= FP_DIV;
+                    div_sign        <= s;
+                    div_exp         <= ua_r.exp - ub_r.exp;
+                    div_rem         <= {1'b0, ua_r.mant};
+                    add_sm_m[53:0]  <= {1'b1, ~ub_r.mant};
+                    div_q           <= 55'd0;
+                    div_cnt         <= 6'd55;
+                    state           <= FP_DIV;
                 end
             end
 
             FP_DIV: begin
-                // 55-cycle Radix-2 restoring divider (1 quotient bit/cycle, IEEE Std 754-1985 sticky rem)
-                logic [54:0] sub1;
+                // 55-cycle Radix-2 restoring divider sharing shared_sum55
                 logic [53:0] rem_sub;
                 logic        q_bit;
 
-                sub1 = {1'b0, div_rem} - {2'b00, ub_r.mant};
-                if (!sub1[54]) begin
+                if (!shared_sum55[54]) begin
                     q_bit   = 1'b1;
-                    rem_sub = sub1[53:0];
+                    rem_sub = shared_sum55[53:0];
                 end else begin
                     q_bit   = 1'b0;
                     rem_sub = div_rem;
@@ -1593,26 +1632,10 @@ module ppc603e_fpu
             end
 
             FP_CVT2: begin
-                logic [31:0] int_abs32;
-                logic        g, r_b, s_b, xx_i, inc_i;
-
-                int_abs32 = shr_s2_y[34:3];
-                g         = shr_s2_y[2];
-                r_b       = shr_s2_y[1];
-                s_b       = shr_s2_y[0];
-                xx_i      = g | r_b | s_b;
-
-                unique case (op_rn)
-                    2'b00: inc_i = g && (r_b || s_b || int_abs32[0]);
-                    2'b01: inc_i = 1'b0;
-                    2'b10: inc_i = !ub_r.sign && xx_i;
-                    2'b11: inc_i =  ub_r.sign && xx_i;
-                endcase
-
-                cvt_signed_r  <= (ub_r.sign ? ~int_abs32 : int_abs32) + {31'd0, (ub_r.sign ^ inc_i)};
-                cvt_pos_ovf_r <= !ub_r.sign && (int_abs32[31] || (inc_i && (&int_abs32[30:0])));
-                saved_xx      <= xx_i;
-                saved_inc     <= inc_i;
+                cvt_signed_r  <= shared_sum55[31:0];
+                cvt_pos_ovf_r <= !ub_r.sign && (cvt2_int_abs32[31] || (cvt2_inc && (&cvt2_int_abs32[30:0])));
+                saved_xx      <= cvt2_xx;
+                saved_inc     <= cvt2_inc;
                 state         <= FP_CVT3;
             end
 
@@ -1632,11 +1655,13 @@ module ppc603e_fpu
             end
 
             FP_CMP: begin
-                // fcmpu / fcmpo (raw d[62:0] ordering is exact across normals & subnormals)
+                // fcmpu / fcmpo reusing FP_ALIGN0 exponent/mantissa magnitude comparator
                 logic [3:0] cc;
-                logic       a_lt_b;
+                logic       a_lt_b, cmp_mag_eq, cmp_mag_lt;
 
-                a_lt_b = 1'b0;
+                a_lt_b     = 1'b0;
+                cmp_mag_eq = align_exp_eq && align_mant_eq;
+                cmp_mag_lt = !align_exp_ge || (align_exp_eq && align_mant_lt);
                 if (ua_r.is_nan || ub_r.is_nan) begin
                     cc = 4'b0001; // FU
                     if (ua_r.is_snan || ub_r.is_snan) begin
@@ -1647,13 +1672,13 @@ module ppc603e_fpu
                     end
                 end else if (ua_r.is_zero && ub_r.is_zero) begin
                     cc = 4'b0010; // FE
-                end else if ((ua_r.sign == ub_r.sign) && cmp_eq_r) begin
+                end else if ((ua_r.sign == ub_r.sign) && cmp_mag_eq) begin
                     cc = 4'b0010; // FE
                 end else begin
                     if (ua_r.sign != ub_r.sign)
                         a_lt_b = ua_r.sign;
                     else
-                        a_lt_b = ua_r.sign ^ cmp_lt_mag_r;
+                        a_lt_b = ua_r.sign ^ cmp_mag_lt;
                     cc = a_lt_b ? 4'b1000 : 4'b0100;
                 end
                 pack_kind        = PACK_CMP;
@@ -1756,8 +1781,19 @@ module ppc603e_fpu
         shr_is_sub_ctrl_r <= go_sub_shr1 && !commit_mc;
 
         if (in_fp_idle_r) begin
-            state[3:0] <= 4'b0000;
-            state[4]   <= (start && (TRUST_START || is_fpu_op));
+            state[4]   <= fp_go;
+            state[3]   <= 1'b0;
+            state[2:0] <= {3{fp_go_fast}};
+            if (fp_go_fast) begin
+                fin_is_fast_r  <= 1'b1;
+                fin_fpr_we_r   <= fast_fpr_we;
+                fin_fpr_r      <= fast_fpr_val;
+                fin_fpscr_we_r <= fast_fpscr_we;
+                fin_cr_we_r    <= fast_mcrfs_cr_we || in_rc;
+                fin_use_cr1_r  <= in_rc;
+                fin_nf_r       <= fast_raw_nf;
+                fin_cmp_cr4_r  <= fast_mcrfs_cr4;
+            end
         end
         in_fp_idle_r <= next_in_fp_idle;
 
