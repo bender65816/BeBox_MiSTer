@@ -69,7 +69,7 @@ module ncr53c810_scsi #(
     output logic        cd_sd_rd,
     input  logic        cd_sd_ack,
 
-    input  logic [10:0] sd_buff_addr,
+    input  logic [11:0] sd_buff_addr,
     input  logic  [7:0] sd_buff_dout,
     input  logic        sd_buff_wr,
 
@@ -448,11 +448,11 @@ module ncr53c810_scsi #(
         endcase
     endfunction
 
-    (* ramstyle = "M10K" *) logic [7:0] scsi_buf [0:2047];
-    logic [11:0] t_buf_idx, t_buf_len;
+    (* ramstyle = "M10K" *) logic [7:0] scsi_buf [0:4095];
+    logic [12:0] t_buf_idx, t_buf_len;
     logic [31:0] t_sd_lba_cur;
     logic [23:0] t_sd_blks_rem;
-    logic  [2:0] t_cur_burst;
+    logic  [3:0] t_cur_burst;
     logic        t_from_disk;
     logic        t_verify_only;
     logic        t_dae_mode;
@@ -481,11 +481,11 @@ module ncr53c810_scsi #(
     logic  [8:0] cdda_resp_addr;
     logic  [7:0] cdda_resp_data;
 
-    wire [2:0] t_burst_m1     = t_cur_burst - 3'd1;
+    wire [3:0] t_burst_m1     = t_cur_burst - 4'd1;
     assign     hdd_sd_lba     = t_sd_lba_cur;
-    assign     hdd_sd_blk_cnt = (hdd_sd_rd || (hdd_sd_ack && !hdd_sd_wr)) ? {3'd0, t_burst_m1} : 6'd0;
+    assign     hdd_sd_blk_cnt = (hdd_sd_rd || (hdd_sd_ack && !hdd_sd_wr)) ? {2'd0, t_burst_m1} : 6'd0;
     assign     cd_sd_lba      = bg_cd_active ? bg_cd_sd_lba : t_sd_lba_cur;
-    assign     cd_sd_blk_cnt  = bg_cd_active ? 6'd0 : {3'd0, t_burst_m1};
+    assign     cd_sd_blk_cnt  = bg_cd_active ? 6'd0 : {2'd0, t_burst_m1};
     assign     cd_sd_rd       = bg_cd_active ? bg_cd_sd_rd  : fg_cd_sd_rd;
 
     // Procedural buffer write from CDB response generator or SD card or SCSI DATA OUT
@@ -497,21 +497,21 @@ module ncr53c810_scsi #(
     logic  [7:0] t_dout_data;
 
     logic        scsi_buf_we;
-    logic [10:0] scsi_buf_waddr, scsi_buf_raddr;
+    logic [11:0] scsi_buf_waddr, scsi_buf_raddr;
     logic  [7:0] scsi_buf_wdata, scsi_buf_q;
 
     always_comb begin
         scsi_buf_we    = 1'b1;
-        scsi_buf_waddr = {2'b00, t_dout_addr};
+        scsi_buf_waddr = {3'b000, t_dout_addr};
         scsi_buf_wdata = t_dout_data;
         if (sd_buff_wr && (hdd_sd_ack || (cd_sd_ack && !bg_cd_active))) begin
             scsi_buf_waddr = sd_buff_addr;
             scsi_buf_wdata = sd_buff_dout;
         end else if (cdda_resp_we) begin
-            scsi_buf_waddr = {2'b00, cdda_resp_addr};
+            scsi_buf_waddr = {3'b000, cdda_resp_addr};
             scsi_buf_wdata = cdda_resp_data;
         end else if (t_gen_we) begin
-            scsi_buf_waddr = {2'b00, t_gen_addr};
+            scsi_buf_waddr = {3'b000, t_gen_addr};
             scsi_buf_wdata = t_gen_data;
         end else if (!t_dout_we) begin
             scsi_buf_we = 1'b0;
@@ -519,8 +519,8 @@ module ncr53c810_scsi #(
     end
 
     assign scsi_buf_raddr = (t_st == T_SD_WR_WAIT) ? sd_buff_addr :
-                            (t_st == T_DATA_IN)    ? ((s_req && s_ack) ? (t_buf_idx[10:0] + 11'd1) : t_buf_idx[10:0]) :
-                                                     11'd0;
+                            (t_st == T_DATA_IN)    ? ((s_req && s_ack) ? (t_buf_idx[11:0] + 12'd1) : t_buf_idx[11:0]) :
+                                                     12'd0;
 
     always_ff @(posedge clk) begin
         if (scsi_buf_we)
@@ -565,6 +565,9 @@ module ncr53c810_scsi #(
                                      !(is_cd && (t_st == T_CMD || t_st == T_EXEC_CDB || t_st == T_CDDA_WAIT ||
                                                  t_st == T_SD_RD_WAIT || (t_st == T_DATA_IN && t_from_disk)));
 
+    logic [31:0] sh_cdb_lba, sh_cdb_cnt;
+    wire         sh_cdb_cnt_nz = (sh_cdb_cnt != 32'd0);
+
     scsi_cdda_engine #(.CLK_HZ(CLK_HZ)) u_cdda (
         .clk                 (clk),
         .pwr_rst             (pwr_rst),
@@ -593,15 +596,13 @@ module ncr53c810_scsi #(
         .mp0e_p1_vol         (mp0e_p1_vol),
         .cmd_req             (cdda_cmd_req),
         .cmd_op              (t_cdb[0]),
-        .cmd_cdb1            (t_cdb[1]),
-        .cmd_cdb2            (t_cdb[2]),
-        .cmd_cdb3            (t_cdb[3]),
-        .cmd_cdb4            (t_cdb[4]),
-        .cmd_cdb5            (t_cdb[5]),
+        .cmd_cdb1_msf        (t_cdb[1][1]),
+        .cmd_cdb1_rev        ((t_cdb[0] == 8'hCA) ? t_cdb[1][0] : t_cdb[1][4]),
+        .cmd_cdb_lba         (sh_cdb_lba),
         .cmd_cdb6            (t_cdb[6]),
-        .cmd_cdb7            (t_cdb[7]),
-        .cmd_cdb8            (t_cdb[8]),
-        .cmd_cdb9            (t_cdb[9]),
+        .cmd_cdb_cnt         (sh_cdb_cnt),
+        .cmd_cdb_cnt_nz      (sh_cdb_cnt_nz),
+        .cmd_cdb9_hi         (t_cdb[9][7:6]),
         .stop_on_data_read   (cdda_stop_trig),
         .cmd_done            (cdda_cmd_done),
         .cmd_err             (cdda_cmd_err),
@@ -734,7 +735,6 @@ module ncr53c810_scsi #(
     end
 
     // Shared CDB LBA/count pre-decoder, sequential BCD-MSF converter, capacity check, and DAE *5
-    logic [31:0] sh_cdb_lba, sh_cdb_cnt;
     logic  [7:0] a8_bcd_in;
     logic [20:0] a8_alu_res;
     logic [19:0] sh_dae_lba_in;
@@ -751,7 +751,7 @@ module ncr53c810_scsi #(
             sh_cdb_lba = {t_cdb[2], t_cdb[3], t_cdb[4], t_cdb[5]};
             if (t_cdb[0] == 8'hBE)
                 sh_cdb_cnt = {8'd0, t_cdb[6], t_cdb[7], t_cdb[8]};
-            else if (t_cdb[0] == 8'hA8 || t_cdb[0] == 8'hD8)
+            else if (t_cdb[0] == 8'hA8 || t_cdb[0] == 8'hD8 || t_cdb[0] == 8'hA5)
                 sh_cdb_cnt = {t_cdb[6], t_cdb[7], t_cdb[8], t_cdb[9]};
             else
                 sh_cdb_cnt = {16'd0, t_cdb[7], t_cdb[8]};
@@ -799,13 +799,13 @@ module ncr53c810_scsi #(
     wire        sh_cd_2k_scale    = is_cd && (cd_blk_mode == 2'd0);
     wire [31:0] sh_cdb_lba_scaled = sh_cd_2k_scale ? (sh_cdb_lba << 2) : sh_cdb_lba;
     wire [23:0] sh_cdb_cnt_scaled = sh_cd_2k_scale ? {sh_cdb_cnt[21:0], 2'b00} : sh_cdb_cnt[23:0];
-    wire [31:0] t_sd_lba_next     = t_sd_lba_cur + {29'd0, t_cur_burst};
-    wire [23:0] t_sd_blks_dec     = t_sd_blks_rem - {21'd0, t_cur_burst};
-    wire        t_more_blks       = (t_sd_blks_rem > {21'd0, t_cur_burst});
-    wire  [2:0] t_init_burst      = (|sh_cdb_cnt_scaled[23:2]) ? 3'd4 : sh_cdb_cnt_scaled[2:0];
-    wire  [2:0] t_next_burst      = t_dae_mode ? 3'd1 :
-                                    ((|t_sd_blks_dec[23:2]) ? 3'd4 : t_sd_blks_dec[2:0]);
-    wire [11:0] t_buf_idx_inc     = t_buf_idx + 12'd1;
+    wire [31:0] t_sd_lba_next     = t_sd_lba_cur + {28'd0, t_cur_burst};
+    wire [23:0] t_sd_blks_dec     = t_sd_blks_rem - {20'd0, t_cur_burst};
+    wire        t_more_blks       = (t_sd_blks_rem > {20'd0, t_cur_burst});
+    wire  [3:0] t_init_burst      = (|sh_cdb_cnt_scaled[23:3]) ? 4'd8 : {1'b0, sh_cdb_cnt_scaled[2:0]};
+    wire  [3:0] t_next_burst      = t_dae_mode ? 4'd1 :
+                                    ((|t_sd_blks_dec[23:3]) ? 4'd8 : {1'b0, t_sd_blks_dec[2:0]});
+    wire [12:0] t_buf_idx_inc     = t_buf_idx + 13'd1;
 
     // Precomputed CDB response/parameter lengths (avoids wide blocking-local selectors in T_EXEC_CDB)
     wire [15:0] sh_cdb_plen = (t_cdb[0] == 8'h1D) ? {t_cdb[3], t_cdb[4]} :
@@ -967,23 +967,52 @@ module ncr53c810_scsi #(
         SC_XFER_MEMWR  = 5'd13,
         SC_XFER_ACK    = 5'd14,
         SC_MMOVE_RD    = 5'd15,
-        SC_MMOVE_WR    = 5'd16
+        SC_MMOVE_WR    = 5'd16,
+        SC_XFER_FLUSH  = 5'd17
     } sc_state_t;
 
-    sc_state_t   sc_st;
+    (* syn_encoding = "user" *) sc_state_t sc_st;
     logic [31:0] sc_insn;
     logic [31:0] mm_src, mm_dst;
     logic  [7:0] mm_byte_latch;
     logic        first_xfer_byte;
+
+    // 32-bit aligned DMA write coalescer (PH_DATA_IN -> RAM) & read prefetcher (RAM -> PH_DATA_OUT/CMD)
+    logic [31:0] bm_wc_data;
+    logic  [3:0] bm_wc_be;
+    logic [29:0] bm_wc_addr;
+    logic        wc_pend_abrt, wc_pend_udc, wc_pend_rst;
+    logic        bm_rd_valid;
+    logic [29:0] bm_rd_tag;
+    logic [31:0] bm_rd_data;
+
+    wire [31:0]  bm_rdata_le     = bswap32(bm_rdata_be);
+    wire [23:0]  r_dbc_dec       = r_dbc - 24'd1;
+    wire         bm_wc_dirty     = (bm_wc_be != 4'b0000);
+    wire         bm_wr_inflight  = (sc_st == SC_XFER_MEMWR) || (sc_st == SC_XFER_FLUSH);
+    wire         wc_pend_any     = wc_pend_abrt || wc_pend_udc || wc_pend_rst;
+    wire         bm_rd_hit       = bm_rd_valid && (r_dnad[31:2] == bm_rd_tag);
+    wire         sc_wc_flush_now = (s_phase != PH_DATA_IN) || (r_dnad[1:0] == 2'd3) || (r_dbc_dec == 24'd0) || s_atn;
+    logic  [3:0] wc_next_be;
+    logic [31:0] wc_next_data;
+
+    always_comb begin
+        wc_next_be   = bm_wc_be | (4'b1000 >> r_dnad[1:0]);
+        wc_next_data = bm_wc_data;
+        unique case (r_dnad[1:0])
+            2'd0: wc_next_data[31:24] = s_data_t2i;
+            2'd1: wc_next_data[23:16] = s_data_t2i;
+            2'd2: wc_next_data[15:8]  = s_data_t2i;
+            2'd3: wc_next_data[7:0]   = s_data_t2i;
+        endcase
+    end
 
     assign sc_rreg_addr = (sc_st == SC_MMOVE_RD) ? mm_src[6:0] : sc_insn[22:16];
     wire  [7:0] sc_rreg_val = (sc_rreg_addr[1:0] == 2'd0) ? host_rb0 :
                               (sc_rreg_addr[1:0] == 2'd1) ? host_rb1 :
                               (sc_rreg_addr[1:0] == 2'd2) ? host_rb2 : host_rb3;
 
-    // Shared SCRIPTS address adders, byte-count decrementer, 8-bit REG ALU, and PCI read-lane mux
-    wire [31:0] bm_rdata_le   = bswap32(bm_rdata_be);
-    wire [23:0] r_dbc_dec     = r_dbc - 24'd1;
+    // Shared SCRIPTS address adders, 8-bit REG ALU, and PCI read-lane mux
     wire [31:0] sc_sext_dsps  = {{8{r_dsps[23]}}, r_dsps[23:0]};
     wire [31:0] sc_sext_insn  = {{8{sc_insn[23]}}, sc_insn[23:0]};
 
@@ -1016,11 +1045,7 @@ module ncr53c810_scsi #(
                 sc_ptr_a = mm_src;
                 sc_ptr_b = 32'd4;
             end
-            SC_XFER_CHECK: begin
-                sc_ptr_a = r_dnad;
-                sc_ptr_b = 32'd0;
-            end
-            SC_XFER_MEMRD, SC_XFER_MEMWR: begin
+            SC_XFER_CHECK, SC_XFER_MEMRD, SC_XFER_MEMWR: begin
                 sc_ptr_a = r_dnad;
                 sc_ptr_b = 32'd1;
             end
@@ -1034,12 +1059,16 @@ module ncr53c810_scsi #(
             end
         endcase
 
-        unique case (sc_rd_lane)
-            2'd0: sc_bm_rd_byte = bm_rdata_be[31:24];
-            2'd1: sc_bm_rd_byte = bm_rdata_be[23:16];
-            2'd2: sc_bm_rd_byte = bm_rdata_be[15:8];
-            2'd3: sc_bm_rd_byte = bm_rdata_be[7:0];
-        endcase
+        begin
+            logic [31:0] sc_rd_src_dw;
+            sc_rd_src_dw = (sc_st == SC_XFER_CHECK) ? bm_rd_data : bm_rdata_be;
+            unique case (sc_rd_lane)
+                2'd0: sc_bm_rd_byte = sc_rd_src_dw[31:24];
+                2'd1: sc_bm_rd_byte = sc_rd_src_dw[23:16];
+                2'd2: sc_bm_rd_byte = sc_rd_src_dw[15:8];
+                2'd3: sc_bm_rd_byte = sc_rd_src_dw[7:0];
+            endcase
+        end
 
         imm8 = sc_insn[15:8];
         opnd = (sc_insn[29:27] == 3'd5) ? r_sfbr :
@@ -1231,7 +1260,7 @@ module ncr53c810_scsi #(
             t_st           <= T_BUS_FREE;
             t_sense_key[0] <= SK_OK; t_sense_key[1] <= SK_OK;
             t_sense_asc[0] <= ASC_OK; t_sense_asc[1] <= ASC_OK;
-            t_cur_burst    <= 3'd1;
+            t_cur_burst    <= 4'd1;
             t_dae_mode     <= 1'b0;
             hdd_sd_rd      <= 1'b0;
             hdd_sd_wr      <= 1'b0;
@@ -1291,7 +1320,7 @@ module ncr53c810_scsi #(
                 hdd_sd_wr    <= 1'b0;
                 fg_cd_sd_rd  <= 1'b0;
                 cdda_cmd_req <= 1'b0;
-                t_cur_burst  <= 3'd1;
+                t_cur_burst  <= 4'd1;
                 t_dae_mode   <= 1'b0;
             end else if (gen_kind != GEN_NONE) begin
                 if (gen_idx >= gen_limit) begin
@@ -1338,7 +1367,7 @@ module ncr53c810_scsi #(
                                     hdd_sd_wr    <= 1'b0;
                                     fg_cd_sd_rd  <= 1'b0;
                                     cdda_cmd_req <= 1'b0;
-                                    t_cur_burst  <= 3'd1;
+                                    t_cur_burst  <= 4'd1;
                                     t_dae_mode   <= 1'b0;
                                     t_st         <= T_WAIT_REL;
                                 end else if (!s_atn) begin
@@ -1635,21 +1664,21 @@ module ncr53c810_scsi #(
                                 gen_idx     <= 9'd0;
                                 gen_limit   <= sh_gen_limit;
                                 gen_rom_ptr <= sh_gen_rom_ptr;
-                                t_buf_len   <= {3'b000, sh_gen_limit};
+                                t_buf_len   <= {4'b0000, sh_gen_limit};
                             end else if (go_dout) begin
                                 if (n_from_disk) begin
                                     t_lba_ld  = 1'b1; t_lba_sel  = 2'd0; // sh_cdb_lba_scaled
                                     t_blks_ld = 1'b1; t_blks_sel = 2'd0; // sh_cdb_cnt_scaled
                                 end
-                                t_cur_burst <= 3'd1;
+                                t_cur_burst <= 4'd1;
                                 t_bidx_clr  = 1'b1;
-                                t_buf_len   <= {2'b00, sh_dout_len};
+                                t_buf_len   <= {3'b000, sh_dout_len};
                                 t_from_disk <= n_from_disk;
                                 s_phase     <= PH_DATA_OUT;
                                 t_st        <= T_DATA_OUT;
                             end else if (go_srd) begin
                                 t_dae_mode    <= n_dae;
-                                t_cur_burst   <= n_dae ? 3'd1 : t_init_burst;
+                                t_cur_burst   <= n_dae ? 4'd1 : t_init_burst;
                                 t_lba_ld      = 1'b1; t_lba_sel  = n_dae ? 2'd1 : 2'd0;
                                 t_blks_ld     = 1'b1; t_blks_sel = n_dae ? 2'd1 : 2'd0;
                                 t_from_disk   <= 1'b1;
@@ -1675,7 +1704,7 @@ module ncr53c810_scsi #(
                                 t_st           <= T_STATUS;
                             end else if (cdda_resp_len != 10'd0) begin
                                 t_bidx_clr  = 1'b1;
-                                t_buf_len   <= {2'b00, cdda_resp_len};
+                                t_buf_len   <= {3'b000, cdda_resp_len};
                                 t_from_disk <= 1'b0;
                                 s_phase     <= PH_DATA_IN;
                                 t_st        <= T_DATA_IN;
@@ -1693,7 +1722,7 @@ module ncr53c810_scsi #(
                         if (cd_sd_ack)  fg_cd_sd_rd <= 1'b0;
                         if (!hdd_sd_rd && !fg_cd_sd_rd && !hdd_sd_ack && !cd_sd_ack) begin
                             t_bidx_clr = 1'b1;
-                            t_buf_len  <= (t_dae_mode && t_dae_part == 3'd4) ? 12'd304 : {t_cur_burst, 9'd0};
+                            t_buf_len  <= (t_dae_mode && t_dae_part == 3'd4) ? 13'd304 : {t_cur_burst, 9'd0};
                             s_phase    <= PH_DATA_IN;
                             t_st       <= T_DATA_IN;
                         end
@@ -1705,7 +1734,7 @@ module ncr53c810_scsi #(
                                 s_phase <= PH_MSG_OUT;
                                 t_st    <= T_MSG_OUT;
                             end else begin
-                                if (!t_from_disk && t_cdb[0] == 8'h12 && t_cdb[1][7:5] != 3'd0 && t_buf_idx == 12'd0)
+                                if (!t_from_disk && t_cdb[0] == 8'h12 && t_cdb[1][7:5] != 3'd0 && t_buf_idx == 13'd0)
                                     s_data_t2i <= 8'h7F;
                                 else
                                     s_data_t2i <= scsi_buf_cur;
@@ -1758,9 +1787,9 @@ module ncr53c810_scsi #(
                             is_msel10 = (t_cdb[0] == 8'h55);
                             msel_adj  = is_msel10 ? (t_buf_idx[9:0] - 10'd4) : t_buf_idx[9:0];
 
-                            if (t_buf_idx == 12'd2) msel_b2 <= r_sodl;
+                            if (t_buf_idx == 13'd2) msel_b2 <= r_sodl;
                             if (is_msel6 || is_msel10) begin
-                                if (!t_from_disk && is_cd && (t_buf_idx == (is_msel10 ? 12'd2 : 12'd1)))
+                                if (!t_from_disk && is_cd && (t_buf_idx == (is_msel10 ? 13'd2 : 13'd1)))
                                     cd_med_type <= r_sodl;
                                 if (msel_adj == 10'd3)
                                     msel_bdlen <= r_sodl;
@@ -1797,10 +1826,10 @@ module ncr53c810_scsi #(
                                 end
                             end
 
-                            if (!t_from_disk && t_cdb[0] == 8'h04 && t_buf_idx == 12'd3 && {msel_b2, r_sodl} != 16'd0) begin
+                            if (!t_from_disk && t_cdb[0] == 8'h04 && t_buf_idx == 13'd3 && {msel_b2, r_sodl} != 16'd0) begin
                                 logic [15:0] def_rem;
                                 def_rem    = {msel_b2, r_sodl};
-                                t_buf_len  <= {2'b00, 10'd4 + ((def_rem > 16'd252) ? 10'd252 : def_rem[9:0])};
+                                t_buf_len  <= {3'b000, 10'd4 + ((def_rem > 16'd252) ? 10'd252 : def_rem[9:0])};
                                 t_bidx_inc = 1'b1; // 3 + 1 == 4
                             end else if (t_buf_idx_inc >= t_buf_len) begin
                                 if (t_from_disk && !t_verify_only) begin
@@ -1877,7 +1906,7 @@ module ncr53c810_scsi #(
             end
 
             // Single-site target buffer index, LBA, and block-counter updates
-            if (t_bidx_clr)      t_buf_idx <= 12'd0;
+            if (t_bidx_clr)      t_buf_idx <= 13'd0;
             else if (t_bidx_inc) t_buf_idx <= t_buf_idx_inc;
 
             if (t_lba_ld) begin
@@ -1980,11 +2009,22 @@ module ncr53c810_scsi #(
             r_dcmd             <= 8'h00;
             r_sidl             <= 8'h00;
             r_sodl             <= 8'h00;
+            bm_wc_be           <= 4'b0000;
+            bm_wc_data         <= 32'd0;
+            bm_wc_addr         <= 30'd0;
+            wc_pend_abrt       <= 1'b0;
+            wc_pend_udc        <= 1'b0;
+            wc_pend_rst        <= 1'b0;
+            bm_rd_valid        <= 1'b0;
+            bm_rd_tag          <= 30'd0;
+            bm_rd_data         <= 32'd0;
         end else begin
             logic        sc_wl_en;
             logic  [3:0] wl_be;
-            logic        bm_addr_ld, bm_be_byte;
-            logic  [1:0] bm_addr_sel;
+            logic        bm_addr_ld;
+            logic  [1:0] bm_be_mode; // 0=4'hF, 1=byte lane, 2=wc_next_be, 3=bm_wc_be
+            logic  [2:0] bm_addr_sel;
+            logic        bm_wc_started_now, bm_wc_cleared_now;
             logic        mm_src_ld, mm_src_sum, mm_dst_ld, mm_dst_sum;
             logic        sc_dsp_we;
             logic  [1:0] sc_dsp_sel;
@@ -1997,31 +2037,35 @@ module ncr53c810_scsi #(
             logic        fire_dma_irq, fire_scsi_irq, fire_fin_insn;
             logic  [7:0] fire_dma_cause, fire_sist0, fire_sist1;
 
-            sc_wl_en        = 1'b0;
-            bm_addr_ld      = 1'b0;
-            bm_be_byte      = 1'b0;
-            bm_addr_sel     = 2'd0;
-            mm_src_ld       = 1'b0;
-            mm_src_sum      = 1'b0;
-            mm_dst_ld       = 1'b0;
-            mm_dst_sum      = 1'b0;
-            sc_dsp_we       = 1'b0;
-            sc_dsp_sel      = 2'd0;
-            sc_dnad_we      = 1'b0;
-            sc_dnad_sel     = 2'd0;
-            sc_dbc_we       = 1'b0;
-            sc_dbc_from_dec = 1'b0;
-            sc_dfifo_we     = 1'b0;
-            sc_dfifo_sel    = 2'd0;
-            do_finish_sc    = 1'b0;
-            set_intfly      = 1'b0;
-            clr_sigp        = 1'b0;
-            fire_dma_irq    = 1'b0;
-            fire_dma_cause  = 8'h00;
-            fire_scsi_irq   = 1'b0;
-            fire_sist0      = 8'h00;
-            fire_sist1      = 8'h00;
-            fire_fin_insn   = 1'b0;
+            sc_wl_en          = 1'b0;
+            bm_addr_ld        = 1'b0;
+            bm_be_mode        = 2'd0;
+            bm_addr_sel       = 3'd0;
+            bm_wc_started_now = 1'b0;
+            bm_wc_cleared_now = 1'b0;
+            mm_src_ld         = 1'b0;
+            mm_src_sum        = 1'b0;
+            mm_dst_ld         = 1'b0;
+            mm_dst_sum        = 1'b0;
+            sc_dsp_we         = 1'b0;
+            sc_dsp_sel        = 2'd0;
+            sc_dnad_we        = 1'b0;
+            sc_dnad_sel       = 2'd0;
+            sc_dbc_we         = 1'b0;
+            sc_dbc_from_dec   = 1'b0;
+            sc_dfifo_we       = 1'b0;
+            sc_dfifo_sel      = 2'd0;
+            do_finish_sc      = 1'b0;
+            set_intfly        = 1'b0;
+            clr_sigp          = 1'b0;
+            fire_dma_irq      = 1'b0;
+            fire_dma_cause    = 8'h00;
+            fire_scsi_irq     = 1'b0;
+            fire_sist0        = 8'h00;
+            fire_sist1        = 8'h00;
+            fire_fin_insn     = 1'b0;
+
+            if (s_rst) bm_rd_valid <= 1'b0;
 
             // Promote stacked interrupts once active status is cleared
             if (r_dstat_bits == 4'd0 && !scsi_pend &&
@@ -2056,7 +2100,16 @@ module ncr53c810_scsi #(
 
             // NCR 53C810 SCRIPTS Processor State Machine
             if (scripts_running && pci_bm_en) begin
-                unique case (sc_st)
+                if (wc_pend_any && bm_wc_dirty && !bm_wr_inflight) begin
+                    bm_req      <= 1'b1;
+                    bm_we       <= 1'b1;
+                    bm_addr_ld   = 1'b1;
+                    bm_addr_sel  = 3'd5; // bm_wc_addr
+                    bm_be_mode   = 2'd3; // bm_wc_be
+                    bm_wdata_be <= bm_wc_data;
+                    bm_rd_valid <= 1'b0;
+                    sc_st       <= SC_XFER_FLUSH;
+                end else unique case (sc_st)
                     SC_IDLE: begin
                         if (r_dsp[1:0] != 2'b00) begin
                             fire_dma_irq   = 1'b1;
@@ -2065,12 +2118,13 @@ module ncr53c810_scsi #(
                             bm_req      <= 1'b1;
                             bm_we       <= 1'b0;
                             bm_addr_ld  = 1'b1;
-                            bm_addr_sel = 2'd2; // r_dsp directly
+                            bm_addr_sel = 3'd2; // r_dsp directly
                             sc_st       <= SC_FETCH_CMD;
                         end
                     end
 
                     SC_FETCH_CMD: begin
+                        bm_rd_valid <= 1'b0;
                         if (bm_rvalid) begin
                             sc_insn     <= bm_rdata_le;
                             sc_dbc_we   = 1'b1;
@@ -2078,7 +2132,7 @@ module ncr53c810_scsi #(
                             bm_req      <= 1'b1;
                             bm_we       <= 1'b0;
                             bm_addr_ld  = 1'b1;
-                            bm_addr_sel = 2'd0; // r_dsp + 4
+                            bm_addr_sel = 3'd0; // r_dsp + 4
                             sc_st       <= SC_FETCH_DSPS;
                         end
                     end
@@ -2095,7 +2149,7 @@ module ncr53c810_scsi #(
                                 bm_req      <= 1'b1;
                                 bm_we       <= 1'b0;
                                 bm_addr_ld  = 1'b1;
-                                bm_addr_sel = 2'd0; // r_dsp + 8
+                                bm_addr_sel = 3'd0; // r_dsp + 8
                                 sc_st       <= SC_FETCH_MM3;
                             end else begin
                                 sc_st <= SC_DECODE;
@@ -2130,7 +2184,7 @@ module ncr53c810_scsi #(
                                     bm_req      <= 1'b1;
                                     bm_we       <= 1'b0;
                                     bm_addr_ld  = 1'b1;
-                                    bm_addr_sel = 2'd1; // sc_ptr_sum
+                                    bm_addr_sel = 3'd1; // sc_ptr_sum
                                     mm_src_ld   = 1'b1;
                                     mm_src_sum  = 1'b1;
                                     sc_st       <= SC_BM_TBL_CBC;
@@ -2138,7 +2192,7 @@ module ncr53c810_scsi #(
                                     bm_req      <= 1'b1;
                                     bm_we       <= 1'b0;
                                     bm_addr_ld  = 1'b1;
-                                    bm_addr_sel = 2'd3; // r_dsps directly
+                                    bm_addr_sel = 3'd3; // r_dsps directly
                                     sc_st       <= SC_BM_TBL_ADR;
                                 end else begin
                                     sc_dnad_we  = 1'b1;
@@ -2191,7 +2245,7 @@ module ncr53c810_scsi #(
                                             bm_req      <= 1'b1;
                                             bm_we       <= 1'b0;
                                             bm_addr_ld  = 1'b1;
-                                            bm_addr_sel = 2'd1; // sc_ptr_sum
+                                            bm_addr_sel = 3'd1; // sc_ptr_sum
                                             sc_st       <= SC_SEL_TBL;
                                         end else begin
                                             r_sdid <= sc_insn[18:16];
@@ -2224,7 +2278,7 @@ module ncr53c810_scsi #(
                             bm_req      <= 1'b1;
                             bm_we       <= 1'b0;
                             bm_addr_ld  = 1'b1;
-                            bm_addr_sel = 2'd1; // mm_src + 4
+                            bm_addr_sel = 3'd1; // mm_src + 4
                             sc_st       <= SC_BM_TBL_ADR;
                         end
                     end
@@ -2348,23 +2402,66 @@ module ncr53c810_scsi #(
                     SC_XFER_CHECK: begin
                         if (s_req && !s_ack) begin
                             if (s_phase != r_dcmd[2:0]) begin
-                                fire_scsi_irq = 1'b1;
-                                fire_sist0    = fire_sist0 | SIST0_MA;
+                                if (bm_wc_dirty) begin
+                                    bm_req            <= 1'b1;
+                                    bm_we             <= 1'b1;
+                                    bm_addr_ld         = 1'b1;
+                                    bm_addr_sel        = 3'd5; // bm_wc_addr
+                                    bm_be_mode         = 2'd3; // bm_wc_be
+                                    bm_wdata_be       <= bm_wc_data;
+                                    bm_rd_valid       <= 1'b0;
+                                    bm_wc_started_now  = 1'b1;
+                                    sc_st             <= SC_XFER_FLUSH;
+                                end else begin
+                                    fire_scsi_irq = 1'b1;
+                                    fire_sist0    = fire_sist0 | SIST0_MA;
+                                end
                             end else begin
                                 first_xfer_byte <= 1'b0;
-                                bm_req          <= 1'b1;
-                                bm_addr_ld      = 1'b1;
-                                bm_addr_sel     = 2'd1; // r_dnad + 0
                                 if (s_phase[0]) begin
                                     r_sidl <= s_data_t2i;
                                     if (first_xfer_byte) r_sfbr <= s_data_t2i;
-                                    bm_we       <= 1'b1;
-                                    bm_be_byte  = 1'b1;
-                                    bm_wdata_be <= {4{s_data_t2i}};
-                                    sc_st       <= SC_XFER_MEMWR;
+                                    bm_wc_data        <= wc_next_data;
+                                    bm_wc_be          <= wc_next_be;
+                                    bm_wc_addr        <= r_dnad[31:2];
+                                    bm_wc_started_now  = 1'b1;
+                                    bm_rd_valid       <= 1'b0;
+                                    if (sc_wc_flush_now) begin
+                                        bm_req      <= 1'b1;
+                                        bm_we       <= 1'b1;
+                                        bm_addr_ld   = 1'b1;
+                                        bm_addr_sel  = 3'd4; // r_dnad[31:2]
+                                        bm_be_mode   = 2'd2; // wc_next_be
+                                        bm_wdata_be <= wc_next_data;
+                                        sc_st       <= SC_XFER_MEMWR;
+                                    end else begin
+                                        sc_dnad_we      = 1'b1;
+                                        sc_dnad_sel     = 2'd2; // r_dnad + 1
+                                        sc_dbc_we       = 1'b1;
+                                        sc_dbc_from_dec = 1'b1;
+                                        sc_dfifo_we     = 1'b1;
+                                        sc_dfifo_sel    = 2'd2; // r_dbc_dec[6:0]
+                                        s_ack           <= 1'b1;
+                                        sc_st           <= SC_XFER_ACK;
+                                    end
+                                end else if (bm_rd_hit) begin
+                                    r_sodl <= sc_bm_rd_byte;
+                                    if (r_dbc_dec == 24'd0 && s_phase == PH_MSG_OUT)
+                                        s_atn <= 1'b0;
+                                    sc_dnad_we      = 1'b1;
+                                    sc_dnad_sel     = 2'd2; // r_dnad + 1
+                                    sc_dbc_we       = 1'b1;
+                                    sc_dbc_from_dec = 1'b1;
+                                    sc_dfifo_we     = 1'b1;
+                                    sc_dfifo_sel    = 2'd2; // r_dbc_dec[6:0]
+                                    s_ack           <= 1'b1;
+                                    sc_st           <= SC_XFER_ACK;
                                 end else begin
-                                    bm_we <= 1'b0;
-                                    sc_st <= SC_XFER_MEMRD;
+                                    bm_req      <= 1'b1;
+                                    bm_we       <= 1'b0;
+                                    bm_addr_ld   = 1'b1;
+                                    bm_addr_sel  = 3'd4; // r_dnad[31:2]
+                                    sc_st       <= SC_XFER_MEMRD;
                                 end
                             end
                         end
@@ -2373,6 +2470,9 @@ module ncr53c810_scsi #(
                     SC_XFER_MEMRD: begin
                         if (bm_rvalid) begin
                             bm_req          <= 1'b0;
+                            bm_rd_valid     <= 1'b1;
+                            bm_rd_tag       <= r_dnad[31:2];
+                            bm_rd_data      <= bm_rdata_be;
                             r_sodl          <= sc_bm_rd_byte;
                             if (r_dbc_dec == 24'd0 && s_phase == PH_MSG_OUT)
                                 s_atn <= 1'b0;
@@ -2389,16 +2489,58 @@ module ncr53c810_scsi #(
 
                     SC_XFER_MEMWR: begin
                         if (bm_ack) begin
-                            bm_req          <= 1'b0;
-                            bm_we           <= 1'b0;
-                            sc_dnad_we      = 1'b1;
-                            sc_dnad_sel     = 2'd2; // r_dnad + 1
-                            sc_dbc_we       = 1'b1;
-                            sc_dbc_from_dec = 1'b1;
-                            sc_dfifo_we     = 1'b1;
-                            sc_dfifo_sel    = 2'd2; // r_dbc_dec[6:0]
-                            s_ack           <= 1'b1;
-                            sc_st           <= SC_XFER_ACK;
+                            bm_req            <= 1'b0;
+                            bm_we             <= 1'b0;
+                            bm_wc_be          <= 4'b0000;
+                            bm_wc_cleared_now  = 1'b1;
+                            sc_dnad_we         = 1'b1;
+                            sc_dnad_sel        = 2'd2; // r_dnad + 1
+                            sc_dbc_we          = 1'b1;
+                            sc_dbc_from_dec    = 1'b1;
+                            sc_dfifo_we        = 1'b1;
+                            sc_dfifo_sel       = 2'd2; // r_dbc_dec[6:0]
+                            if (wc_pend_any) begin
+                                if (wc_pend_abrt) begin
+                                    fire_dma_irq   = 1'b1;
+                                    fire_dma_cause = fire_dma_cause | DSTAT_ABRT;
+                                end
+                                if (wc_pend_udc || wc_pend_rst) begin
+                                    fire_scsi_irq = 1'b1;
+                                    fire_sist0    = fire_sist0 | (wc_pend_udc ? SIST0_UDC : 8'h00) |
+                                                    (wc_pend_rst ? SIST0_RST : 8'h00);
+                                end
+                                wc_pend_abrt <= 1'b0;
+                                wc_pend_udc  <= 1'b0;
+                                wc_pend_rst  <= 1'b0;
+                            end else begin
+                                s_ack <= 1'b1;
+                                sc_st <= SC_XFER_ACK;
+                            end
+                        end
+                    end
+
+                    SC_XFER_FLUSH: begin
+                        if (bm_ack) begin
+                            bm_req            <= 1'b0;
+                            bm_we             <= 1'b0;
+                            bm_wc_be          <= 4'b0000;
+                            bm_wc_cleared_now  = 1'b1;
+                            if (wc_pend_any) begin
+                                if (wc_pend_abrt) begin
+                                    fire_dma_irq   = 1'b1;
+                                    fire_dma_cause = fire_dma_cause | DSTAT_ABRT;
+                                end
+                                if (wc_pend_udc || wc_pend_rst) begin
+                                    fire_scsi_irq = 1'b1;
+                                    fire_sist0    = fire_sist0 | (wc_pend_udc ? SIST0_UDC : 8'h00) |
+                                                    (wc_pend_rst ? SIST0_RST : 8'h00);
+                                end
+                                wc_pend_abrt <= 1'b0;
+                                wc_pend_udc  <= 1'b0;
+                                wc_pend_rst  <= 1'b0;
+                            end else begin
+                                sc_st <= SC_XFER_CHECK;
+                            end
                         end
                     end
 
@@ -2429,7 +2571,7 @@ module ncr53c810_scsi #(
                             bm_req      <= 1'b1;
                             bm_we       <= 1'b0;
                             bm_addr_ld  = !bm_rvalid;
-                            bm_addr_sel = 2'd1; // mm_src + 0
+                            bm_addr_sel = 3'd1; // mm_src + 0
                             if (bm_rvalid) begin
                                 bm_req        <= 1'b0;
                                 mm_byte_latch <= sc_bm_rd_byte;
@@ -2457,8 +2599,8 @@ module ncr53c810_scsi #(
                             bm_req      <= 1'b1;
                             bm_we       <= 1'b1;
                             bm_addr_ld  = !bm_ack;
-                            bm_addr_sel = 2'd1; // mm_dst + 0
-                            bm_be_byte  = 1'b1;
+                            bm_addr_sel = 3'd1; // mm_dst + 0
+                            bm_be_mode  = 2'd1; // byte lane
                             bm_wdata_be <= {4{mm_byte_latch}};
                             if (bm_ack) begin
                                 bm_req          <= 1'b0;
@@ -2479,12 +2621,19 @@ module ncr53c810_scsi #(
 
             // Shared single-site SCRIPTS pointer & counter register updates
             if (bm_addr_ld) begin
-                bm_be <= bm_be_byte ? (4'b1000 >> ((sc_st == SC_MMOVE_WR) ? mm_dst[1:0] : r_dnad[1:0])) : 4'hF;
+                unique case (bm_be_mode)
+                    2'd0: bm_be <= 4'hF;
+                    2'd1: bm_be <= (4'b1000 >> ((sc_st == SC_MMOVE_WR) ? mm_dst[1:0] : r_dnad[1:0]));
+                    2'd2: bm_be <= wc_next_be;
+                    2'd3: bm_be <= bm_wc_be;
+                endcase
                 unique case (bm_addr_sel)
-                    2'd0: bm_addr <= {sc_dsp_sum[31:2], 2'b00};
-                    2'd1: bm_addr <= {sc_ptr_sum[31:2], 2'b00};
-                    2'd2: bm_addr <= {r_dsp[31:2],      2'b00};
-                    2'd3: bm_addr <= {r_dsps[31:2],     2'b00};
+                    3'd0:    bm_addr <= {sc_dsp_sum[31:2], 2'b00};
+                    3'd1:    bm_addr <= {sc_ptr_sum[31:2], 2'b00};
+                    3'd2:    bm_addr <= {r_dsp[31:2],      2'b00};
+                    3'd3:    bm_addr <= {r_dsps[31:2],     2'b00};
+                    3'd4:    bm_addr <= {r_dnad[31:2],     2'b00};
+                    default: bm_addr <= {bm_wc_addr,       2'b00};
                 endcase
             end
             if (mm_src_ld) mm_src <= mm_src_sum ? sc_ptr_sum : bm_rdata_le;
@@ -2538,6 +2687,19 @@ module ncr53c810_scsi #(
             if (set_intfly) r_istat_intf <= 1'b1;
             if (clr_sigp)   r_istat_sigp <= 1'b0;
 
+            // Defer abort/disconnect/reset IRQs until any dirty coalesced write is bm_ack'd
+            if ((bm_wc_dirty || bm_wr_inflight || bm_wc_started_now) && !bm_wc_cleared_now) begin
+                if (fire_dma_irq) begin
+                    if (fire_dma_cause[4]) wc_pend_abrt <= 1'b1;
+                    fire_dma_irq = 1'b0;
+                end
+                if (fire_scsi_irq) begin
+                    if (fire_sist0[2]) wc_pend_udc <= 1'b1;
+                    if (fire_sist0[1]) wc_pend_rst <= 1'b1;
+                    fire_scsi_irq = 1'b0;
+                end
+            end
+
             // Single shared SCRIPTS completion, SCSI IRQ, and DMA IRQ execution blocks
             if (fire_fin_insn || do_finish_sc) begin
                 if ((do_finish_sc && wl_be[3] && wl_dw_comb == 5'd14) ? wl_data_cmb[28] : r_dcntl_bits[2]) begin
@@ -2565,6 +2727,7 @@ module ncr53c810_scsi #(
             end
             if (fire_dma_irq) begin
                 scripts_running <= 1'b0;
+                bm_rd_valid     <= 1'b0;
                 sc_st           <= SC_IDLE;
                 if (r_dstat_bits != 4'd0 || scsi_pend) begin
                     stacked_dstat_bits <= stacked_dstat_bits | {fire_dma_cause[4:2], fire_dma_cause[0]};

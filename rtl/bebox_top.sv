@@ -65,7 +65,7 @@ module bebox_top #(
     output logic [VDNUM-1:0] sd_rd,
     output logic [VDNUM-1:0] sd_wr,
     input  logic [VDNUM-1:0] sd_ack,
-    input  logic      [10:0] sd_buff_addr,
+    input  logic      [11:0] sd_buff_addr,
     input  logic       [7:0] sd_buff_dout,
     output logic       [7:0] sd_buff_din[VDNUM],
     input  logic             sd_buff_wr,
@@ -1187,7 +1187,7 @@ module bebox_top #(
     localparam logic [25:0] NV_AUTOSAVE_TICKS = (NVRAM_AUTOSAVE_CYC > 0) ? 26'(NVRAM_AUTOSAVE_CYC) :
                                                 ((CLK_SYS_HZ > 2048)     ? 26'(CLK_SYS_HZ)         : 26'd2048);
     wire nv_size_ok      = (img_size >= 64'd128) && (img_size <= 64'd512);
-    wire nv_load_byte_wr = (nv_st == NV_LOAD) && sd_ack_eff[4] && sd_buff_wr && (sd_buff_addr[10:7] == 4'b0000);
+    wire nv_load_byte_wr = (nv_st == NV_LOAD) && sd_ack_eff[4] && sd_buff_wr && (sd_buff_addr[11:7] == 5'b00000);
     wire nv_rtc_we       = nv_load_byte_wr || (nv_st == NV_DEFAULT);
     wire nv_rtc_clr_alrm = (nv_st == NV_DEFAULT) && (nv_def_idx == 7'd0);
     wire [6:0] nv_rtc_addr  = (nv_st == NV_DEFAULT) ? nv_def_idx : sd_buff_addr[6:0];
@@ -1223,7 +1223,7 @@ module bebox_top #(
             nv_prev_ack       <= sd_ack[4];
             nv_prev_ack_eff   <= sd_ack_eff[4];
             nv_prev_save_btn  <= cfg_nvram_save;
-            nv_pad_zero_q     <= (sd_buff_addr[10:7] != 4'b0000);
+            nv_pad_zero_q     <= (sd_buff_addr[11:7] != 5'b00000);
 
             if (sd_ack[4] && !nv_prev_ack) begin
                 nv_sd_rd <= 1'b0;
@@ -1457,12 +1457,24 @@ module bebox_top #(
         .de_out        (vga_de)
     );
 
-    // Super I/O 82091AA
+    // Super I/O 82091AA + Shared Physical Wire Serial PHY Signals
     logic        sio2_handled;
     logic [15:0] sio2_rdata;
     logic        com1_txv;
     logic  [7:0] com1_txb;
-    logic        com1_txd, com1_rts_n, com1_dtr_n;
+    logic        com1_rts_n, com1_dtr_n;
+    logic [15:0] com1_phy_div, quad_phy_div;
+    logic  [7:0] com1_phy_lcr, quad_phy_lcr;
+    logic        com1_phy_lb,  quad_phy_lb;
+    logic        com1_phy_txl, quad_phy_txl;
+    logic  [7:0] com1_phy_txd, quad_phy_txd;
+    logic        com1_phy_cti, quad_phy_cti;
+    logic        quad_phy_rts_n, quad_phy_dtr_n;
+
+    logic        uart_phy_cts_n, uart_phy_dsr_n;
+    logic        uart_phy_tx_ready, uart_phy_tx_busy, uart_phy_pace_tick;
+    logic        uart_phy_rx_push, uart_phy_cti_fire;
+    logic [10:0] uart_phy_rx_val;
 
     wire hps_flow_mode = (hps_uart_mode == 8'd1) || (hps_uart_mode == 8'd4);
     wire sel_com4      = (cfg_uart_sel == 2'd0);
@@ -1470,62 +1482,72 @@ module bebox_top #(
     wire sel_midi1     = (cfg_uart_sel == 2'd2);
     wire sel_midi2     = (cfg_uart_sel == 2'd3);
 
-    i82091aa_superio #(.CLK_HZ(CLK_SYS_HZ), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_superio (
-        .clk             (clk_sys),
-        .pwr_rst         (pwr_rst),
-        .rst             (mach_rst),
-        .io_cs           (isa_cs && !cs_vga_io),
-        .io_we           (isa_we),
-        .io_port         (isa_port),
-        .io_is_16b       (isa_is_16b),
-        .io_wdata        (isa_wdata),
-        .io_rdata        (sio2_rdata),
-        .io_handled      (sio2_handled),
-        .irq_com1        (irq_com1),
-        .irq_com2        (irq_com2),
-        .irq_fdc         (irq_fdc),
-        .irq_lpt         (irq_lpt),
-        .irq_ide         (irq_ide),
-        .fdc_dreq        (fdc_dreq),
-        .fdc_dack        (dma_dack[2]),
-        .dma_tc          (dma_tc),
-        .fdc_dma_wdata   (dma_dev_wdata[7:0]),
-        .fdc_dma_rdata   (fdc_dma_rdata),
-        .ide_dreq        (ide_dreq),
-        .ide_dack        (dma_dack[5]),
-        .ide_dma_wdata   (dma_dev_wdata),
-        .ide_dma_rdata   (ide_dma_rdata),
-        .com1_flow_en    (sel_com1 && hps_flow_mode),
-        .com1_uart_speed (hps_uart_speed),
-        .com1_rxd        (sel_com1 ? uart_rxd : 1'b1),
-        .com1_txd        (com1_txd),
-        .com1_cts_n      (sel_com1 ? uart_cts : 1'b0),
-        .com1_rts_n      (com1_rts_n),
-        .com1_dtr_n      (com1_dtr_n),
-        .com1_dsr_n      (sel_com1 ? uart_dsr : 1'b0),
-        .com1_tx_valid   (com1_txv),
-        .com1_tx_byte    (com1_txb),
-        .com1_rx_valid   (1'b0),
-        .com1_rx_byte    (8'h00),
-        .ide_mounted     (img_mounted[2]),
-        .ide_img_size    (img_size),
-        .ide_sd_lba      (sd_lba[2]),
-        .ide_sd_rd       (sd_rd[2]),
-        .ide_sd_wr       (sd_wr[2]),
-        .ide_sd_ack      (sd_ack_eff[2]),
-        .sd_buff_addr    (sd_buff_addr[8:0]),
-        .sd_buff_dout    (sd_buff_dout),
-        .ide_sd_buff_din (sd_buff_din[2]),
-        .sd_buff_wr      (sd_buff_wr),
-        .fdd_mounted     (img_mounted[3]),
-        .fdd_readonly    (img_readonly),
-        .fdd_img_size    (img_size),
-        .fdd_sd_lba      (sd_lba[3]),
-        .fdd_sd_rd       (sd_rd[3]),
-        .fdd_sd_wr       (sd_wr[3]),
-        .fdd_sd_ack      (sd_ack_eff[3]),
-        .fdd_sd_buff_din (sd_buff_din[3]),
-        .disk_act        (superio_disk_act)
+    i82091aa_superio u_superio (
+        .clk                (clk_sys),
+        .pwr_rst            (pwr_rst),
+        .rst                (mach_rst),
+        .io_cs              (isa_cs && !cs_vga_io),
+        .io_we              (isa_we),
+        .io_port            (isa_port),
+        .io_is_16b          (isa_is_16b),
+        .io_wdata           (isa_wdata),
+        .io_rdata           (sio2_rdata),
+        .io_handled         (sio2_handled),
+        .irq_com1           (irq_com1),
+        .irq_com2           (irq_com2),
+        .irq_fdc            (irq_fdc),
+        .irq_lpt            (irq_lpt),
+        .irq_ide            (irq_ide),
+        .fdc_dreq           (fdc_dreq),
+        .fdc_dack           (dma_dack[2]),
+        .dma_tc             (dma_tc),
+        .fdc_dma_wdata      (dma_dev_wdata[7:0]),
+        .fdc_dma_rdata      (fdc_dma_rdata),
+        .ide_dreq           (ide_dreq),
+        .ide_dack           (dma_dack[5]),
+        .ide_dma_wdata      (dma_dev_wdata),
+        .ide_dma_rdata      (ide_dma_rdata),
+        .com1_flow_en       (sel_com1 && hps_flow_mode),
+        .com1_phy_sel       (sel_com1),
+        .com1_phy_cts_n     (uart_phy_cts_n),
+        .com1_phy_dsr_n     (uart_phy_dsr_n),
+        .com1_phy_tx_ready  (uart_phy_tx_ready),
+        .com1_phy_tx_busy   (uart_phy_tx_busy),
+        .com1_phy_pace_tick (uart_phy_pace_tick),
+        .com1_phy_rx_push   (uart_phy_rx_push),
+        .com1_phy_rx_val    (uart_phy_rx_val),
+        .com1_phy_cti_fire  (uart_phy_cti_fire),
+        .com1_phy_divisor   (com1_phy_div),
+        .com1_phy_lcr       (com1_phy_lcr),
+        .com1_phy_loopback  (com1_phy_lb),
+        .com1_phy_tx_load   (com1_phy_txl),
+        .com1_phy_tx_data   (com1_phy_txd),
+        .com1_phy_cti_arm   (com1_phy_cti),
+        .com1_rts_n         (com1_rts_n),
+        .com1_dtr_n         (com1_dtr_n),
+        .com1_tx_valid      (com1_txv),
+        .com1_tx_byte       (com1_txb),
+        .com1_rx_valid      (1'b0),
+        .com1_rx_byte       (8'h00),
+        .ide_mounted        (img_mounted[2]),
+        .ide_img_size       (img_size),
+        .ide_sd_lba         (sd_lba[2]),
+        .ide_sd_rd          (sd_rd[2]),
+        .ide_sd_wr          (sd_wr[2]),
+        .ide_sd_ack         (sd_ack_eff[2]),
+        .sd_buff_addr       (sd_buff_addr[8:0]),
+        .sd_buff_dout       (sd_buff_dout),
+        .ide_sd_buff_din    (sd_buff_din[2]),
+        .sd_buff_wr         (sd_buff_wr),
+        .fdd_mounted        (img_mounted[3]),
+        .fdd_readonly       (img_readonly),
+        .fdd_img_size       (img_size),
+        .fdd_sd_lba         (sd_lba[3]),
+        .fdd_sd_rd          (sd_rd[3]),
+        .fdd_sd_wr          (sd_wr[3]),
+        .fdd_sd_ack         (sd_ack_eff[3]),
+        .fdd_sd_buff_din    (sd_buff_din[3]),
+        .disk_act           (superio_disk_act)
     );
 
     // 8042 PS/2 Keyboard & Mouse (0x60 / 0x64)
@@ -1661,91 +1683,83 @@ module bebox_top #(
     logic       midi1_txv, midi2_txv;
     logic [7:0] midi1_txb, midi2_txb;
 
-    logic [3:0] quad_txd, quad_rts_n, quad_dtr_n;
-    wire  [3:0] quad_rxd = {
-        sel_midi2 ? uart_rxd : 1'b1,
-        sel_midi1 ? uart_rxd : 1'b1,
-        sel_com4  ? uart_rxd : 1'b1,
-        1'b1
-    };
-    wire  [3:0] quad_cts_n = {
-        sel_midi2 ? uart_cts : 1'b0,
-        sel_midi1 ? uart_cts : 1'b0,
-        sel_com4  ? uart_cts : 1'b0,
-        1'b0
-    };
-    wire  [3:0] quad_dsr_n = {
-        sel_midi2 ? uart_dsr : 1'b0,
-        sel_midi1 ? uart_dsr : 1'b0,
-        sel_com4  ? uart_dsr : 1'b0,
-        1'b0
-    };
-    wire  [3:0] quad_flow_en = {2'b00, (sel_com4 && hps_flow_mode), 1'b0};
-
-    tl16c554_quad_uart #(.CLK_HZ(CLK_SYS_HZ), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_quad_uart (
-        .clk            (clk_sys),
-        .rst            (mach_rst),
-        .io_cs          (isa_cs),
-        .io_we          (isa_we),
-        .io_port        (isa_port),
-        .io_wdata       (isa_wdata[7:0]),
-        .io_rdata       (quad_rdata),
-        .io_handled     (quad_handled),
-        .irq_com3       (irq_com3),
-        .irq_com4       (irq_com4),
-        .irq_midi1      (irq_midi1),
-        .irq_midi2      (irq_midi2),
-        .com4_tx_valid  (dbg_com4_tx_valid),
-        .com4_tx_byte   (dbg_com4_tx_byte),
-        .com4_rx_valid  (1'b0),
-        .com4_rx_byte   (8'h00),
-        .midi1_tx_valid (midi1_txv),
-        .midi1_tx_byte  (midi1_txb),
-        .midi1_rx_valid (1'b0),
-        .midi1_rx_byte  (8'h00),
-        .midi2_tx_valid (midi2_txv),
-        .midi2_tx_byte  (midi2_txb),
-        .midi2_rx_valid (1'b0),
-        .midi2_rx_byte  (8'h00),
-        .flow_en_in      (quad_flow_en),
-        .uart_speed_in   (hps_uart_speed),
+    tl16c554_quad_uart u_quad_uart (
+        .clk             (clk_sys),
+        .rst             (mach_rst),
+        .io_cs           (isa_cs),
+        .io_we           (isa_we),
+        .io_port         (isa_port),
+        .io_wdata        (isa_wdata[7:0]),
+        .io_rdata        (quad_rdata),
+        .io_handled      (quad_handled),
+        .irq_com3        (irq_com3),
+        .irq_com4        (irq_com4),
+        .irq_midi1       (irq_midi1),
+        .irq_midi2       (irq_midi2),
+        .com4_tx_valid   (dbg_com4_tx_valid),
+        .com4_tx_byte    (dbg_com4_tx_byte),
+        .com4_rx_valid   (1'b0),
+        .com4_rx_byte    (8'h00),
+        .midi1_tx_valid  (midi1_txv),
+        .midi1_tx_byte   (midi1_txb),
+        .midi1_rx_valid  (1'b0),
+        .midi1_rx_byte   (8'h00),
+        .midi2_tx_valid  (midi2_txv),
+        .midi2_tx_byte   (midi2_txb),
+        .midi2_rx_valid  (1'b0),
+        .midi2_rx_byte   (8'h00),
+        .com4_flow_en    (sel_com4 && hps_flow_mode),
         .midi1_msr_strap (cfg_cpu_603e ? 4'h8 : 4'h4), // 0x8 = Dual603e-133 Rev 6, 0x4 = Dual603-66 Rev 10
-        .rxd_in         (quad_rxd),
-        .txd_out        (quad_txd),
-        .cts_n_in       (quad_cts_n),
-        .rts_n_out      (quad_rts_n),
-        .dtr_n_out      (quad_dtr_n),
-        .dsr_n_in       (quad_dsr_n)
+        .phy_sel         ({sel_midi2, sel_midi1, sel_com4}),
+        .phy_cts_n       (uart_phy_cts_n),
+        .phy_dsr_n       (uart_phy_dsr_n),
+        .phy_tx_ready    (uart_phy_tx_ready),
+        .phy_tx_busy     (uart_phy_tx_busy),
+        .phy_pace_tick   (uart_phy_pace_tick),
+        .phy_rx_push     (uart_phy_rx_push),
+        .phy_rx_val      (uart_phy_rx_val),
+        .phy_cti_fire    (uart_phy_cti_fire),
+        .phy_divisor     (quad_phy_div),
+        .phy_lcr         (quad_phy_lcr),
+        .phy_loopback    (quad_phy_lb),
+        .phy_tx_load     (quad_phy_txl),
+        .phy_tx_data     (quad_phy_txd),
+        .phy_cti_arm     (quad_phy_cti),
+        .phy_rts_n       (quad_phy_rts_n),
+        .phy_dtr_n       (quad_phy_dtr_n)
     );
 
-    wire _unused_uarts = com1_txv | (|com1_txb) | midi1_txv | (|midi1_txb) | midi2_txv | (|midi2_txb) |
-                         quad_txd[0] | quad_rts_n[0] | quad_dtr_n[0];
+    wire _unused_uarts = com1_txv | (|com1_txb) | midi1_txv | (|midi1_txb) | midi2_txv | (|midi2_txb);
 
-    // cfg_uart_sel: 0 = COM4 (Debug), 1 = COM1 (PPP/Modem), 2 = MIDI 1, 3 = MIDI 2
-    always_comb begin
-        unique case (cfg_uart_sel)
-            2'd0: begin
-                uart_txd = quad_txd[1];
-                uart_rts = quad_rts_n[1];
-                uart_dtr = quad_dtr_n[1];
-            end
-            2'd1: begin
-                uart_txd = com1_txd;
-                uart_rts = com1_rts_n;
-                uart_dtr = com1_dtr_n;
-            end
-            2'd2: begin
-                uart_txd = quad_txd[2];
-                uart_rts = quad_rts_n[2];
-                uart_dtr = quad_dtr_n[2];
-            end
-            2'd3: begin
-                uart_txd = quad_txd[3];
-                uart_rts = quad_rts_n[3];
-                uart_dtr = quad_dtr_n[3];
-            end
-        endcase
-    end
+    // Single Shared Physical Wire Serial PHY (cfg_uart_sel: 0=COM4, 1=COM1, 2=MIDI1, 3=MIDI2)
+    uart_wire_phy #(.CLK_HZ(CLK_SYS_HZ), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_uart_phy (
+        .clk            (clk_sys),
+        .rst            (mach_rst),
+        .port_sel       (cfg_uart_sel),
+        .ext_flow_en    ((sel_com4 || sel_com1) && hps_flow_mode),
+        .ext_uart_speed (hps_uart_speed),
+        .divisor        (sel_com1 ? com1_phy_div : quad_phy_div),
+        .lcr            (sel_com1 ? com1_phy_lcr : quad_phy_lcr),
+        .loopback       (sel_com1 ? com1_phy_lb  : quad_phy_lb),
+        .tx_load        (sel_com1 ? com1_phy_txl : quad_phy_txl),
+        .tx_data        (sel_com1 ? com1_phy_txd : quad_phy_txd),
+        .cti_arm        (sel_com1 ? com1_phy_cti : quad_phy_cti),
+        .tx_ready       (uart_phy_tx_ready),
+        .tx_busy        (uart_phy_tx_busy),
+        .pace_tick      (uart_phy_pace_tick),
+        .rx_push        (uart_phy_rx_push),
+        .rx_val         (uart_phy_rx_val),
+        .cti_fire       (uart_phy_cti_fire),
+        .cts_n_sync_out (uart_phy_cts_n),
+        .dsr_n_sync_out (uart_phy_dsr_n),
+        .rxd            (uart_rxd),
+        .txd            (uart_txd),
+        .cts_n          (uart_cts),
+        .dsr_n          (uart_dsr)
+    );
+
+    assign uart_rts = sel_com1 ? com1_rts_n : quad_phy_rts_n;
+    assign uart_dtr = sel_com1 ? com1_dtr_n : quad_phy_dtr_n;
 
     // BeBox GeekPort + MAX186 ADC + 4-Joystick Mux + MAX505 DAC
     logic       geek_handled;
@@ -1900,13 +1914,17 @@ module bebox_top #(
     //    - 256 MB Main DRAM (L2) : word 29'h0600_0000+ (DDR3 byte 0x3000_0000..0x3FFF_FFFF)
     // -----------------------------------------------------------------------
     // 7a. clk_sys Arbiter (Flash Download > SVGA VRAM > Ethernet Bridge) -> u_sys_ddr_cdc
-    wire vga_req_any = vga_ddr_rd | vga_ddr_we;
+    wire vga_req_any       = vga_ddr_rd | vga_ddr_we;
+    wire sddr_vga_wr_ready = (sddr_owner == SDDR_WRITE) && !sys_ddr_busy &&
+                             !fl_dl_pend && (wr_st == WR_IDLE) &&
+                             !vga_ddr_rd && (!vga_ddr_we || (vga_ddr_burstcnt == 8'd1));
 
-    assign vga_ddr_busy   = (sddr_owner != SDDR_IDLE) || fl_dl_pend || (wr_st != WR_IDLE);
-    assign vga_ddr_rvalid = (sddr_owner == SDDR_VGA_RD) && sys_ddr_rvalid;
-    assign vga_ddr_rdata  = sys_ddr_rdata;
-    assign enet_ddr_ack   = ((sddr_owner == SDDR_ENET_WR) && !sys_ddr_busy) ||
-                            ((sddr_owner == SDDR_ENET_RD) && sys_ddr_rvalid);
+    assign vga_ddr_busy    = ((sddr_owner != SDDR_IDLE) && !sddr_vga_wr_ready) ||
+                             fl_dl_pend || (wr_st != WR_IDLE);
+    assign vga_ddr_rvalid  = (sddr_owner == SDDR_VGA_RD) && sys_ddr_rvalid;
+    assign vga_ddr_rdata   = sys_ddr_rdata;
+    assign enet_ddr_ack    = ((sddr_owner == SDDR_ENET_WR) && !sys_ddr_busy) ||
+                             ((sddr_owner == SDDR_ENET_RD) && sys_ddr_rvalid);
 
     always_ff @(posedge clk_sys) begin
         if (sys_ddr_rst) begin
@@ -1950,7 +1968,25 @@ module bebox_top #(
                     end
                 end
 
-                SDDR_WRITE, SDDR_ENET_WR: begin
+                SDDR_WRITE: begin
+                    if (!sys_ddr_busy) begin
+                        if (!fl_dl_pend && (wr_st == WR_IDLE) && vga_ddr_we && !vga_ddr_rd &&
+                            (vga_ddr_burstcnt == 8'd1)) begin
+                            sys_ddr_rd       <= 1'b0;
+                            sys_ddr_we       <= 1'b1;
+                            sys_ddr_burstcnt <= 8'd1;
+                            sys_ddr_addr     <= 29'h0480_0000 | {10'd0, vga_ddr_waddr};
+                            sys_ddr_be       <= vga_ddr_be;
+                            sys_ddr_wdata    <= vga_ddr_wdata;
+                            sddr_beats_rem   <= 8'd1;
+                        end else begin
+                            sys_ddr_we <= 1'b0;
+                            sddr_owner <= SDDR_IDLE;
+                        end
+                    end
+                end
+
+                SDDR_ENET_WR: begin
                     if (!sys_ddr_busy) begin
                         sys_ddr_we <= 1'b0;
                         sddr_owner <= SDDR_IDLE;

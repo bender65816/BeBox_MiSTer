@@ -12,10 +12,7 @@
 //    - BeBox Hardware Reference (Be, Inc., 1996 -- I/O Board Serial & MIDI Clocks)
 //============================================================================
 
-module tl16c554_quad_uart #(
-    parameter int CLK_HZ        = 33_333_333,
-    parameter bit SIM_REAL_BAUD = 1'b0
-)(
+module tl16c554_quad_uart (
     input  logic        clk,
     input  logic        rst,
 
@@ -47,16 +44,26 @@ module tl16c554_quad_uart #(
     input  logic        midi2_rx_valid,
     input  logic  [7:0] midi2_rx_byte,
 
-    // Per-channel Serial Wire & Modem Handshake ([0]=COM3, [1]=COM4, [2]=MIDI1, [3]=MIDI2)
-    input  logic  [3:0] flow_en_in,
-    input  logic [31:0] uart_speed_in,
+    // Shared Wire PHY Client Interface ([0]=COM4, [1]=MIDI1, [2]=MIDI2)
+    input  logic        com4_flow_en,
     input  logic  [3:0] midi1_msr_strap,
-    input  logic  [3:0] rxd_in,
-    output logic  [3:0] txd_out,
-    input  logic  [3:0] cts_n_in,
-    output logic  [3:0] rts_n_out,
-    output logic  [3:0] dtr_n_out,
-    input  logic  [3:0] dsr_n_in
+    input  logic  [2:0] phy_sel,
+    input  logic        phy_cts_n,
+    input  logic        phy_dsr_n,
+    input  logic        phy_tx_ready,
+    input  logic        phy_tx_busy,
+    input  logic        phy_pace_tick,
+    input  logic        phy_rx_push,
+    input  logic [10:0] phy_rx_val,
+    input  logic        phy_cti_fire,
+    output logic [15:0] phy_divisor,
+    output logic  [7:0] phy_lcr,
+    output logic        phy_loopback,
+    output logic        phy_tx_load,
+    output logic  [7:0] phy_tx_data,
+    output logic        phy_cti_arm,
+    output logic        phy_rts_n,
+    output logic        phy_dtr_n
 );
 
     wire cs_com3  = io_cs && (io_port[15:3] == 13'h070); // 0x0380..0x0387
@@ -65,52 +72,100 @@ module tl16c554_quad_uart #(
     wire cs_midi2 = io_cs && (io_port[15:3] == 13'h075); // 0x03A8..0x03AF
 
     logic [7:0] rd_com3, rd_com4, rd_midi1, rd_midi2;
-    logic       com3_txv;
-    logic [7:0] com3_txb;
-    wire        _unused_com3 = com3_txv | (|com3_txb);
+    logic       com3_txv, com3_rts, com3_dtr, com3_lb, com3_txl, com3_cti;
+    logic [7:0] com3_txb, com3_lcr, com3_txd;
+    logic [15:0] com3_div;
+    wire        _unused_com3 = &{1'b0, com3_txv, com3_txb, com3_rts, com3_dtr,
+                                 com3_div, com3_lcr, com3_lb, com3_txl, com3_txd, com3_cti};
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(8_000_000), .SIM_REAL_BAUD(SIM_REAL_BAUD), .ENABLE_SERIAL_RX(1'b0)) u_com3 (
+    logic [15:0] c_div [0:2];
+    logic  [7:0] c_lcr [0:2];
+    logic  [2:0] c_lb, c_txl, c_cti, c_rts, c_dtr;
+    logic  [7:0] c_txd [0:2];
+
+    uart_16550 #(.ENABLE_EXT_PHY(1'b0)) u_com3 (
         .clk(clk), .rst(rst), .cs(cs_com3), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_com3), .irq(irq_com3),
-        .ext_flow_en(flow_en_in[0]), .ext_uart_speed(uart_speed_in), .msr_strap(4'h0),
-        .rxd(rxd_in[0]), .txd(txd_out[0]),
-        .cts_n(cts_n_in[0]), .rts_n(rts_n_out[0]), .dtr_n(dtr_n_out[0]), .dsr_n(dsr_n_in[0]),
+        .ext_flow_en(1'b0), .msr_strap(4'h0), .rts_n(com3_rts), .dtr_n(com3_dtr),
+        .phy_sel(1'b0), .phy_cts_n(1'b0), .phy_dsr_n(1'b0),
+        .phy_tx_ready(1'b0), .phy_tx_busy(1'b0), .phy_pace_tick(1'b0),
+        .phy_rx_push(1'b0), .phy_rx_val(11'd0), .phy_cti_fire(1'b0),
+        .phy_divisor(com3_div), .phy_lcr(com3_lcr), .phy_loopback(com3_lb),
+        .phy_tx_load(com3_txl), .phy_tx_data(com3_txd), .phy_cti_arm(com3_cti),
         .tx_byte_valid(com3_txv), .tx_byte_out(com3_txb),
         .rx_byte_valid(1'b0), .rx_byte_in(8'h00)
     );
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(8_000_000), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_com4 (
+    uart_16550 #(.ENABLE_EXT_PHY(1'b1)) u_com4 (
         .clk(clk), .rst(rst), .cs(cs_com4), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_com4), .irq(irq_com4),
-        .ext_flow_en(flow_en_in[1]), .ext_uart_speed(uart_speed_in), .msr_strap(4'h0),
-        .rxd(rxd_in[1]), .txd(txd_out[1]),
-        .cts_n(cts_n_in[1]), .rts_n(rts_n_out[1]), .dtr_n(dtr_n_out[1]), .dsr_n(dsr_n_in[1]),
+        .ext_flow_en(com4_flow_en), .msr_strap(4'h0), .rts_n(c_rts[0]), .dtr_n(c_dtr[0]),
+        .phy_sel(phy_sel[0]), .phy_cts_n(phy_cts_n), .phy_dsr_n(phy_dsr_n),
+        .phy_tx_ready(phy_tx_ready), .phy_tx_busy(phy_tx_busy), .phy_pace_tick(phy_pace_tick),
+        .phy_rx_push(phy_rx_push), .phy_rx_val(phy_rx_val), .phy_cti_fire(phy_cti_fire),
+        .phy_divisor(c_div[0]), .phy_lcr(c_lcr[0]), .phy_loopback(c_lb[0]),
+        .phy_tx_load(c_txl[0]), .phy_tx_data(c_txd[0]), .phy_cti_arm(c_cti[0]),
         .tx_byte_valid(com4_tx_valid), .tx_byte_out(com4_tx_byte),
         .rx_byte_valid(com4_rx_valid), .rx_byte_in(com4_rx_byte)
     );
 
     // MIDI 1 MSR[7:4] (ISA 0x3A6) straps the 4-bit BeBox motherboard ID ({DCD,RI,DSR,CTS})
-    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(500_000), .SIM_REAL_BAUD(SIM_REAL_BAUD), .USE_MSR_STRAP(1'b1)) u_midi1 (
+    uart_16550 #(.ENABLE_EXT_PHY(1'b1), .USE_MSR_STRAP(1'b1)) u_midi1 (
         .clk(clk), .rst(rst), .cs(cs_midi1), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_midi1), .irq(irq_midi1),
-        .ext_flow_en(1'b0), .ext_uart_speed(32'd0), .msr_strap(midi1_msr_strap),
-        .rxd(rxd_in[2]), .txd(txd_out[2]),
-        .cts_n(cts_n_in[2]), .rts_n(rts_n_out[2]), .dtr_n(dtr_n_out[2]), .dsr_n(dsr_n_in[2]),
+        .ext_flow_en(1'b0), .msr_strap(midi1_msr_strap), .rts_n(c_rts[1]), .dtr_n(c_dtr[1]),
+        .phy_sel(phy_sel[1]), .phy_cts_n(phy_cts_n), .phy_dsr_n(phy_dsr_n),
+        .phy_tx_ready(phy_tx_ready), .phy_tx_busy(phy_tx_busy), .phy_pace_tick(phy_pace_tick),
+        .phy_rx_push(phy_rx_push), .phy_rx_val(phy_rx_val), .phy_cti_fire(phy_cti_fire),
+        .phy_divisor(c_div[1]), .phy_lcr(c_lcr[1]), .phy_loopback(c_lb[1]),
+        .phy_tx_load(c_txl[1]), .phy_tx_data(c_txd[1]), .phy_cti_arm(c_cti[1]),
         .tx_byte_valid(midi1_tx_valid), .tx_byte_out(midi1_tx_byte),
         .rx_byte_valid(midi1_rx_valid), .rx_byte_in(midi1_rx_byte)
     );
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .UART_CLK_HZ(500_000), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_midi2 (
+    uart_16550 #(.ENABLE_EXT_PHY(1'b1)) u_midi2 (
         .clk(clk), .rst(rst), .cs(cs_midi2), .we(io_we), .addr(io_port[2:0]),
         .wdata(io_wdata), .rdata(rd_midi2), .irq(irq_midi2),
-        .ext_flow_en(1'b0), .ext_uart_speed(32'd0), .msr_strap(4'h0),
-        .rxd(rxd_in[3]), .txd(txd_out[3]),
-        .cts_n(cts_n_in[3]), .rts_n(rts_n_out[3]), .dtr_n(dtr_n_out[3]), .dsr_n(dsr_n_in[3]),
+        .ext_flow_en(1'b0), .msr_strap(4'h0), .rts_n(c_rts[2]), .dtr_n(c_dtr[2]),
+        .phy_sel(phy_sel[2]), .phy_cts_n(phy_cts_n), .phy_dsr_n(phy_dsr_n),
+        .phy_tx_ready(phy_tx_ready), .phy_tx_busy(phy_tx_busy), .phy_pace_tick(phy_pace_tick),
+        .phy_rx_push(phy_rx_push), .phy_rx_val(phy_rx_val), .phy_cti_fire(phy_cti_fire),
+        .phy_divisor(c_div[2]), .phy_lcr(c_lcr[2]), .phy_loopback(c_lb[2]),
+        .phy_tx_load(c_txl[2]), .phy_tx_data(c_txd[2]), .phy_cti_arm(c_cti[2]),
         .tx_byte_valid(midi2_tx_valid), .tx_byte_out(midi2_tx_byte),
         .rx_byte_valid(midi2_rx_valid), .rx_byte_in(midi2_rx_byte)
     );
 
     always_comb begin
+        if (phy_sel[2]) begin
+            phy_divisor  = c_div[2];
+            phy_lcr      = c_lcr[2];
+            phy_loopback = c_lb[2];
+            phy_tx_load  = c_txl[2];
+            phy_tx_data  = c_txd[2];
+            phy_cti_arm  = c_cti[2];
+            phy_rts_n    = c_rts[2];
+            phy_dtr_n    = c_dtr[2];
+        end else if (phy_sel[1]) begin
+            phy_divisor  = c_div[1];
+            phy_lcr      = c_lcr[1];
+            phy_loopback = c_lb[1];
+            phy_tx_load  = c_txl[1];
+            phy_tx_data  = c_txd[1];
+            phy_cti_arm  = c_cti[1];
+            phy_rts_n    = c_rts[1];
+            phy_dtr_n    = c_dtr[1];
+        end else begin
+            phy_divisor  = c_div[0];
+            phy_lcr      = c_lcr[0];
+            phy_loopback = c_lb[0];
+            phy_tx_load  = c_txl[0];
+            phy_tx_data  = c_txd[0];
+            phy_cti_arm  = c_cti[0];
+            phy_rts_n    = c_rts[0];
+            phy_dtr_n    = c_dtr[0];
+        end
+
         io_handled = cs_com3 | cs_com4 | cs_midi1 | cs_midi2;
         if (cs_com3)       io_rdata = rd_com3;
         else if (cs_com4)  io_rdata = rd_com4;

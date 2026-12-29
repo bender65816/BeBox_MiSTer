@@ -51,18 +51,16 @@ module scsi_cdda_engine #(
     output logic  [3:0] mp0e_p1_sel,
     output logic  [7:0] mp0e_p1_vol,
 
-    // Foreground CDB Command Request Interface
+    // Foreground CDB Command Request Interface (shares pre-decoded LBA/count from ncr53c810_scsi)
     input  logic        cmd_req,
     input  logic  [7:0] cmd_op,
-    input  logic  [7:0] cmd_cdb1,
-    input  logic  [7:0] cmd_cdb2,
-    input  logic  [7:0] cmd_cdb3,
-    input  logic  [7:0] cmd_cdb4,
-    input  logic  [7:0] cmd_cdb5,
+    input  logic        cmd_cdb1_msf,
+    input  logic        cmd_cdb1_rev,
+    input  logic [31:0] cmd_cdb_lba,         // {cdb[2], cdb[3], cdb[4], cdb[5]}
     input  logic  [7:0] cmd_cdb6,
-    input  logic  [7:0] cmd_cdb7,
-    input  logic  [7:0] cmd_cdb8,
-    input  logic  [7:0] cmd_cdb9,
+    input  logic [31:0] cmd_cdb_cnt,         // {16'd0, cdb[7], cdb[8]} or {cdb[6..9]} for 0xA5
+    input  logic        cmd_cdb_cnt_nz,
+    input  logic  [1:0] cmd_cdb9_hi,         // cdb[9][7:6]
     input  logic        stop_on_data_read,   // Asserted when host issues data READ(6/10/12) or eject
 
     output logic        cmd_done,
@@ -129,8 +127,8 @@ module scsi_cdda_engine #(
     logic [19:0] msf_rem;
     logic  [7:0] msf_m, msf_s, msf_f;
 
-    wire  [7:0] msf_in_s = msf_use_end ? cmd_cdb7 : cmd_cdb4;
-    wire  [7:0] msf_in_f = msf_use_end ? cmd_cdb8 : cmd_cdb5;
+    wire  [7:0] msf_in_s = msf_use_end ? cmd_cdb_cnt[15:8] : cmd_cdb_lba[15:8];
+    wire  [7:0] msf_in_f = msf_use_end ? cmd_cdb_cnt[7:0]  : cmd_cdb_lba[7:0];
 
     wire msf_ge4500 = (msf_rem >= 20'd4500);
     wire msf_ge75   = (msf_rem >= 20'd75);
@@ -264,26 +262,23 @@ module scsi_cdda_engine #(
     wire [19:0] lba_scan_step   = scan_active ? (scan_rev ? 20'hFFFF1 : 20'd15) : 20'd1;
     wire [19:0] fetch_lba_next  = fetch_lba + lba_scan_step;
     wire [19:0] head_lba_next   = head_lba  + lba_scan_step;
-    wire  [9:0] cmd_alloc_clamp = ({cmd_cdb7, cmd_cdb8} > 16'd512) ? 10'd512 : {cmd_cdb7[1:0], cmd_cdb8};
+    wire  [9:0] cmd_alloc_clamp = (|cmd_cdb_cnt[15:9]) ? 10'd512 : {1'b0, cmd_cdb_cnt[8:0]};
     wire  [9:0] c_out_idx_p1    = {1'b0, c_out_idx} + 10'd1;
     wire  [7:0] trk_inc_in      = (c_st == C_IDLE) ? eff_num_trks :
                                   (c_st == C_RD_ENT && c_rd_caller == 2'd2) ? c_trk_end : c_trk_idx;
     wire  [7:0] trk_inc_p1      = trk_inc_in + 8'd1;
     wire  [9:0] toc_raddr_step  = toc_raddr + ((c_rd_sub == 3'd0) ? 10'd2 : 10'd1);
     wire  [6:0] toc_trk_base_in = (c_st == C_IDLE && cmd_op == 8'h42) ? 7'd1 :
-                                  (c_st == C_IDLE) ? cmd_cdb4[6:0] :
+                                  (c_st == C_IDLE) ? cmd_cdb_lba[14:8] :
                                   (c_st == C_RD_ENT && c_rd_caller == 2'd2) ? c_trk_end[6:0] : c_trk_idx[6:0];
     wire  [6:0] toc_trk_slot    = toc_trk_base_in + ((c_st == C_IDLE || c_st == C_TOC_HDR) ? 7'd1 : 7'd2);
     wire  [9:0] toc_trk_raddr   = {toc_trk_slot, 3'b000};
     wire [19:0] ent_tlba        = {toc_rdata[3:0], c_cur_lba[15:0]};
 
-    wire [31:0] idle_raw_s   = {cmd_cdb2, cmd_cdb3, cmd_cdb4, cmd_cdb5};
-    wire [31:0] idle_len_lba = (cmd_op == 8'h45) ? {16'd0, cmd_cdb7, cmd_cdb8} :
-                                                   {cmd_cdb6, cmd_cdb7, cmd_cdb8, cmd_cdb9};
-    wire [19:0] idle_s_lba   = (cmd_op == 8'hCA || (cmd_op != 8'hBA && idle_raw_s == 32'hFFFF_FFFF)) ?
-                               head_lba : idle_raw_s[19:0];
-    wire [20:0] idle_end_sum = {1'b0, idle_s_lba} + ((|idle_len_lba[31:20]) ? 21'h10_0000 : {1'b0, idle_len_lba[19:0]});
-    wire        msf_start_ff = ({cmd_cdb3, cmd_cdb4, cmd_cdb5} == 24'hFF_FFFF);
+    wire [19:0] idle_s_lba   = (cmd_op == 8'hCA || (cmd_op != 8'hBA && cmd_cdb_lba == 32'hFFFF_FFFF)) ?
+                               head_lba : cmd_cdb_lba[19:0];
+    wire [20:0] idle_end_sum = {1'b0, idle_s_lba} + ((|cmd_cdb_cnt[31:20]) ? 21'h10_0000 : {1'b0, cmd_cdb_cnt[19:0]});
+    wire        msf_start_ff = (cmd_cdb_lba[23:0] == 24'hFF_FFFF);
 
     // Pre-decoded CD-DA CDB opcode class (breaks 256-way cmd_op mux fan-in in C_IDLE)
     logic [3:0] cmd_op_cls;
@@ -335,14 +330,14 @@ module scsi_cdda_engine #(
             C_SUB_ABS_MSF: msf_init_val = head_lba;
             C_SUB_REL_MSF: msf_init_val = head_rel_lba;
             C_MSF_START:   msf_init_val = {12'd0, cmd_cdb6};
-            default:       msf_init_val = {12'd0, (cmd_op == 8'h47 && msf_start_ff) ? cmd_cdb6 : cmd_cdb3};
+            default:       msf_init_val = {12'd0, (cmd_op == 8'h47 && msf_start_ff) ? cmd_cdb6 : cmd_cdb_lba[23:16]};
         endcase
 
         unique case (c_st)
             C_IDLE:     play_s_val = idle_s_lba;
             C_MSF_END:  play_s_val = c_play_start;
             C_SCAN_MSF: play_s_val = msf_rem;
-            default:    play_s_val = (c_trk_idx == cmd_cdb4) ? ent_tlba : c_play_start;
+            default:    play_s_val = (c_trk_idx == cmd_cdb_lba[15:8]) ? ent_tlba : c_play_start;
         endcase
 
         unique case (c_st)
@@ -350,14 +345,14 @@ module scsi_cdda_engine #(
                                      (fg_cmp2_ge ? eff_leadout_lba : stop_lba);
             C_MSF_END:  play_e_val = fg_cmp2_ge ? eff_leadout_lba : msf_rem;
             C_SCAN_MSF: play_e_val = fg_cmp2_ge ? eff_leadout_lba : stop_lba;
-            default:    play_e_val = (c_trk_idx != cmd_cdb4 && !fg_cmp2_ge) ? ent_tlba : eff_leadout_lba;
+            default:    play_e_val = (c_trk_idx != cmd_cdb_lba[15:8] && !fg_cmp2_ge) ? ent_tlba : eff_leadout_lba;
         endcase
     end
 
     // Compact combinational response byte generator (shared 3-byte MSF/LBA field picker)
     logic  [7:0] resp_data_next;
-    wire         is_mcn_isrc  = (cmd_cdb3 == 8'h02 || cmd_cdb3 == 8'h03);
-    wire   [9:0] sub_full_len = !cmd_cdb2[6] ? 10'd4 : (is_mcn_isrc ? 10'd24 : 10'd16);
+    wire         is_mcn_isrc  = (cmd_cdb_lba[23:16] == 8'h02 || cmd_cdb_lba[23:16] == 8'h03);
+    wire   [9:0] sub_full_len = !cmd_cdb_lba[30] ? 10'd4 : (is_mcn_isrc ? 10'd24 : 10'd16);
 
     wire        emit_is_sub_abs = (c_st != C_TOC_EMIT) && !c_out_idx[2];
     wire [19:0] emit_lba_src    = (c_st == C_TOC_EMIT) ? c_cur_lba : (emit_is_sub_abs ? head_lba : head_rel_lba);
@@ -383,10 +378,10 @@ module scsi_cdda_engine #(
         end else begin
             unique case (c_out_idx[2:0])
                 3'd1: sub_b = c_ast_snap;
-                3'd3: sub_b = cmd_cdb2[6] ? (is_mcn_isrc ? 8'd20 : 8'd12) : 8'd0;
-                3'd4: sub_b = is_mcn_isrc ? cmd_cdb3 : 8'h01;
+                3'd3: sub_b = cmd_cdb_lba[30] ? (is_mcn_isrc ? 8'd20 : 8'd12) : 8'd0;
+                3'd4: sub_b = is_mcn_isrc ? cmd_cdb_lba[23:16] : 8'h01;
                 3'd5: sub_b = is_mcn_isrc ? 8'h00 : c_sub_ctrl;
-                3'd6: sub_b = is_mcn_isrc ? ((cmd_cdb3 == 8'h03) ? cmd_cdb6 : 8'h00) : c_sub_trk;
+                3'd6: sub_b = is_mcn_isrc ? ((cmd_cdb_lba[23:16] == 8'h03) ? cmd_cdb6 : 8'h00) : c_sub_trk;
                 3'd7: sub_b = is_mcn_isrc ? 8'h00 : 8'h01;
                 default: sub_b = 8'h00;
             endcase
@@ -885,11 +880,11 @@ module scsi_cdda_engine #(
                         unique case (cmd_op_cls)
                             4'd1: begin // READ TOC
                                 logic [1:0] tfmt;
-                                tfmt        = (cmd_cdb2[1:0] != 2'd0) ? cmd_cdb2[1:0] : cmd_cdb9[7:6];
-                                c_msf       <= cmd_cdb1[1];
+                                tfmt        = (cmd_cdb_lba[25:24] != 2'd0) ? cmd_cdb_lba[25:24] : cmd_cdb9_hi;
+                                c_msf       <= cmd_cdb1_msf;
                                 c_toc_fmt   <= tfmt;
                                 c_alloc_len <= cmd_alloc_clamp;
-                                if ({cmd_cdb7, cmd_cdb8} == 16'd0) begin
+                                if (!cmd_cdb_cnt_nz) begin
                                     c_st <= C_DONE;
                                 end else if (tfmt == 2'd1) begin
                                     trk_idx_ld      = 1'b1; trk_idx_sel = 2'd0;
@@ -916,7 +911,7 @@ module scsi_cdda_engine #(
                             end
 
                             4'd2: begin // READ SUB-CHANNEL
-                                c_msf       <= cmd_cdb1[1];
+                                c_msf       <= cmd_cdb1_msf;
                                 c_alloc_len <= cmd_alloc_clamp;
                                 unique case (play_state)
                                     AST_PLAYING:   c_ast_snap <= 8'h11;
@@ -927,9 +922,9 @@ module scsi_cdda_engine #(
                                     end
                                     default:       c_ast_snap <= 8'h15;
                                 endcase
-                                if ({cmd_cdb7, cmd_cdb8} == 16'd0) begin
+                                if (!cmd_cdb_cnt_nz) begin
                                     c_st <= C_DONE;
-                                end else if (cmd_cdb3 > 8'h03) begin
+                                end else if (cmd_cdb_lba[23:16] > 8'h03) begin
                                     do_cmd_err     = 1'b1;
                                     cmd_err_asc_in = 8'h24;
                                 end else if (is_mcn_isrc) begin
@@ -948,8 +943,8 @@ module scsi_cdda_engine #(
                             end
 
                             4'd3: begin // PLAY AUDIO (10) / (12)
-                                if (idle_len_lba != 32'd0) begin
-                                    if ((idle_raw_s != 32'hFFFF_FFFF && |idle_raw_s[31:20]) || !fg_cmp1_lt) begin
+                                if (cmd_cdb_cnt_nz) begin
+                                    if ((cmd_cdb_lba != 32'hFFFF_FFFF && |cmd_cdb_lba[31:20]) || !fg_cmp1_lt) begin
                                         do_cmd_err     = 1'b1;
                                         cmd_err_asc_in = 8'h21;
                                     end else begin
@@ -972,7 +967,7 @@ module scsi_cdda_engine #(
                             end
 
                             4'd5: begin // PLAY AUDIO TRACK/INDEX
-                                if (cmd_cdb4 == 8'd0 || cmd_cdb4 > eff_num_trks || cmd_cdb7 < cmd_cdb4) begin
+                                if (cmd_cdb_lba[15:8] == 8'd0 || cmd_cdb_lba[15:8] > eff_num_trks || cmd_cdb_cnt[15:8] < cmd_cdb_lba[15:8]) begin
                                     do_cmd_err     = 1'b1;
                                     cmd_err_asc_in = 8'h24;
                                 end else if (!toc_mcda_valid) begin
@@ -980,7 +975,7 @@ module scsi_cdda_engine #(
                                     cmd_err_asc_in = 8'h64;
                                 end else begin
                                     trk_idx_ld       = 1'b1; trk_idx_sel = 2'd2; // cmd_cdb4
-                                    c_trk_end        <= (cmd_cdb7 > eff_num_trks) ? eff_num_trks : cmd_cdb7;
+                                    c_trk_end        <= (cmd_cdb_cnt[15:8] > eff_num_trks) ? eff_num_trks : cmd_cdb_cnt[15:8];
                                     c_rd_sub         <= 3'd0;
                                     c_rd_caller      <= 2'd2;
                                     toc_raddr_ld_trk = 1'b1;
@@ -989,7 +984,7 @@ module scsi_cdda_engine #(
                             end
 
                             4'd6: begin // PAUSE / RESUME
-                                if (cmd_cdb8[0]) begin
+                                if (cmd_cdb_cnt[0]) begin
                                     if (play_state == AST_PAUSED || scan_active) begin
                                         scan_active   <= 1'b0;
                                         fetch_lba     <= head_lba;
@@ -1011,7 +1006,7 @@ module scsi_cdda_engine #(
                             end
 
                             4'd8: begin // SCAN
-                                if (cmd_op == 8'hBA && cmd_cdb9[7:6] == 2'b01) begin
+                                if (cmd_op == 8'hBA && cmd_cdb9_hi == 2'b01) begin
                                     msf_go_m2l = 1'b1;
                                     msf_go_end = 1'b0;
                                     c_st       <= C_SCAN_MSF;
@@ -1019,7 +1014,7 @@ module scsi_cdda_engine #(
                                     if (fg_cmp1_lt) begin
                                         do_start_play = 1'b1;
                                         do_start_scan = 1'b1;
-                                        do_scan_rev   = (cmd_op == 8'hCA) ? cmd_cdb1[0] : cmd_cdb1[4];
+                                        do_scan_rev   = cmd_cdb1_rev;
                                     end
                                     c_st <= C_DONE;
                                 end
@@ -1058,7 +1053,7 @@ module scsi_cdda_engine #(
                         if (fg_cmp1_lt) begin
                             do_start_play = 1'b1;
                             do_start_scan = 1'b1;
-                            do_scan_rev   = cmd_cdb1[4];
+                            do_scan_rev   = cmd_cdb1_rev;
                         end
                         c_st <= C_DONE;
                     end
@@ -1128,7 +1123,7 @@ module scsi_cdda_engine #(
                                 end
 
                                 default: begin
-                                    if (c_trk_idx == cmd_cdb4) begin
+                                    if (c_trk_idx == cmd_cdb_lba[15:8]) begin
                                         if (c_cur_ctrl[2]) begin
                                             do_cmd_err     = 1'b1;
                                             cmd_err_asc_in = 8'h64;
@@ -1240,11 +1235,11 @@ module scsi_cdda_engine #(
             if (trk_idx_ld) begin
                 logic is_toc_fmt1;
                 is_toc_fmt1 = (c_st == C_IDLE) && (cmd_op_cls == 4'd1) &&
-                              (((cmd_cdb2[1:0] != 2'd0) ? cmd_cdb2[1:0] : cmd_cdb9[7:6]) == 2'd1);
+                              (((cmd_cdb_lba[25:24] != 2'd0) ? cmd_cdb_lba[25:24] : cmd_cdb9_hi) == 2'd1);
                 unique case (trk_idx_sel)
                     2'd0: c_trk_idx <= is_toc_fmt1 ? eff_last_sess_trk : 8'd1;
                     2'd1: c_trk_idx <= cmd_cdb6;
-                    2'd2: c_trk_idx <= cmd_cdb4;
+                    2'd2: c_trk_idx <= cmd_cdb_lba[15:8];
                     2'd3: c_trk_idx <= trk_inc_p1;
                 endcase
             end

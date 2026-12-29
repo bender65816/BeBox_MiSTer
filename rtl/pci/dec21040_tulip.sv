@@ -94,31 +94,17 @@ module dec21040_tulip #(
         return {v[7:0], v[15:8], v[23:16], v[31:24]};
     endfunction
 
-    function automatic logic [31:0] crc32_byte_le(
+    function automatic logic [31:0] crc32_2b_le(
         input logic [31:0] crc_in,
-        input logic  [7:0] data_byte
+        input logic  [1:0] data_2b
     );
         logic [31:0] c;
-        c = crc_in ^ {24'd0, data_byte};
-        for (int i = 0; i < 8; i++) begin
+        c = crc_in ^ {30'd0, data_2b};
+        for (int i = 0; i < 2; i++) begin
             if (c[0]) c = (c >> 1) ^ 32'hEDB8_8320;
             else      c = (c >> 1);
         end
         return c;
-    endfunction
-
-    function automatic logic [15:0] calc_dec_rom_csum(input logic [47:0] m);
-        logic [17:0] sum;
-        logic [15:0] w0, w1, w2;
-        w0  = {m[39:32], m[47:40]};
-        w1  = {m[23:16], m[31:24]};
-        w2  = {m[7:0],   m[15:8]};
-        sum = {2'b00, w0[14:0], w0[15]};
-        sum = (sum + {2'd0, w1}) << 1;
-        if (|sum[17:16]) sum = sum - 18'h0_FFFF;
-        sum = sum + {2'd0, w2};
-        if (|sum[17:16]) sum = sum - 18'h0_FFFF;
-        return sum[15:0];
     endfunction
 
     function automatic logic [7:0] dec_id_rom_byte(
@@ -233,8 +219,50 @@ module dec21040_tulip #(
 
     assign irq = enable && (|({csr5_nis, csr5_ais, csr5_lat} & csr7));
 
-    wire [47:0] rom_mac  = host_mac_valid ? host_mac : DEFAULT_MAC;
-    wire [15:0] rom_csum = calc_dec_rom_csum(rom_mac);
+    // Sequential 6-cycle DEC SROM end-around-carry checksum on reset or MAC update
+    wire [47:0] rom_mac = host_mac_valid ? host_mac : DEFAULT_MAC;
+    logic [47:0] rom_mac_lat;
+    logic [17:0] csum_acc;
+    logic  [2:0] csum_step;
+
+    wire [15:0] csum_w0  = {rom_mac_lat[39:32], rom_mac_lat[47:40]};
+    wire [15:0] csum_w1  = {rom_mac_lat[23:16], rom_mac_lat[31:24]};
+    wire [15:0] csum_w2  = {rom_mac_lat[7:0],   rom_mac_lat[15:8]};
+    wire [17:0] csum_lhs = (csum_step == 3'd2) ? {csum_acc[16:0], 1'b0} : csum_acc;
+    wire [17:0] csum_rhs = (csum_step == 3'd2) ? {1'b0, csum_w1, 1'b0}  :
+                           (csum_step == 3'd4) ? {2'd0, csum_w2}        :
+                                                 18'h0_FFFF;
+    wire [17:0] csum_alu = csum_step[0] ? (csum_lhs - csum_rhs) : (csum_lhs + csum_rhs);
+    wire [15:0] rom_csum = csum_acc[15:0];
+
+    always_ff @(posedge clk) begin
+        if (rst) begin
+            rom_mac_lat <= DEFAULT_MAC;
+            csum_acc    <= 18'd0;
+            csum_step   <= 3'd0;
+        end else begin
+            unique case (csum_step)
+                3'd0: begin
+                    csum_acc  <= {1'b0, csum_w0, 1'b0};
+                    csum_step <= 3'd1;
+                end
+                3'd1, 3'd3, 3'd5: begin
+                    if (|csum_acc[17:16]) csum_acc <= csum_alu;
+                    csum_step <= csum_step + 3'd1;
+                end
+                3'd2, 3'd4: begin
+                    csum_acc  <= csum_alu;
+                    csum_step <= csum_step + 3'd1;
+                end
+                default: begin
+                    if (rom_mac != rom_mac_lat) begin
+                        rom_mac_lat <= rom_mac;
+                        csum_step   <= 3'd0;
+                    end
+                end
+            endcase
+        end
+    end
 
     // Setup Frame Filter State (backed by reset-free M10Ks to save ~1,280 FFs & ~930 ALUTs)
     // filter_mode: 00 = Perfect (16 MACs), 01 = Hash + 1 Perfect, 10 = Inverse, 11 = Hash-Only
@@ -315,7 +343,7 @@ module dec21040_tulip #(
             4'd6:  csr_rdata_le = {csr6[31:5], (filter_mode == 2'b10), csr6[3], (filter_mode == 2'b11), csr6[1], filter_mode[0]};
             4'd7:  csr_rdata_le = {15'd0, csr7};
             4'd8:  csr_rdata_le = {15'd0, csr8};
-            4'd9:  csr_rdata_le = {24'd0, dec_id_rom_byte(rom_mac, rom_csum, csr9_idx)};
+            4'd9:  csr_rdata_le = {24'd0, dec_id_rom_byte(rom_mac_lat, rom_csum, csr9_idx)};
             4'd11: csr_rdata_le = {15'd0, csr11};
             4'd12: csr_rdata_le = link_up ? 32'h0000_0000 : 32'h0000_0006;
             4'd13: csr_rdata_le = {16'd0, csr13};
@@ -342,8 +370,10 @@ module dec21040_tulip #(
     logic        rx_is_bcast;
     logic [31:0] shared_crc;
 
-    // Sequential 16-cycle M10K MAC/Hash filter scanner (runs after byte 5 header capture)
+    // Sequential 24-cycle MAC CRC-32 + 16-cycle M10K MAC/Hash filter scanner
     logic        filt_scanning;
+    logic        filt_crc_busy;
+    logic  [4:0] filt_crc_step;
     logic  [4:0] filt_step;
     logic  [4:0] filt_hash_addr;
     logic  [3:0] filt_hash_bit;
@@ -444,6 +474,8 @@ module dec21040_tulip #(
     logic [10:0] lb_rd_idx;
     logic [10:0] lb_pad_len;
     logic  [1:0] lb_fcs_idx;
+    logic  [1:0] lb_crc_sub;
+    logic        lb_primed;
 
     // RX scatter cursors
     logic [10:0] rx_pkt_pos;
@@ -453,9 +485,7 @@ module dec21040_tulip #(
     logic  [1:0] rx_pack_lane;
     logic  [2:0] rx_pack_rem;
 
-    // M10K read/write address muxing & single-instance combinational CRC-32 engine
-    logic [31:0] crc_comb_in;
-    logic  [7:0] crc_comb_byte;
+    // M10K read/write address muxing & single-instance 2-bit/cycle CRC-32 engine
     logic [31:0] crc_comb_out;
     logic  [7:0] setup_b0, setup_b1;
     logic  [7:0] unpack_sel_b;
@@ -500,8 +530,13 @@ module dec21040_tulip #(
     wire [31:0] dma_addr_sum = dma_add_a + dma_add_b;
 
     always_comb begin
-        if (dma_st == D_TX_LOOP_INIT || dma_st == D_TX_LOOP_BODY)
-            tx_ram_raddr = lb_rd_idx;
+        logic [7:0] filt_mac_byte, crc_src_byte;
+        logic [1:0] crc_sub_sel, crc_comb_2b;
+
+        if (dma_st == D_TX_LOOP_INIT)
+            tx_ram_raddr = 11'd0;
+        else if (dma_st == D_TX_LOOP_BODY)
+            tx_ram_raddr = (lb_primed && (lb_crc_sub == 2'd3)) ? lb_rd_idx_p1 : lb_rd_idx;
         else
             tx_ram_raddr = btx_addr;
 
@@ -540,17 +575,31 @@ module dec21040_tulip #(
         pmac_ram_waddr = filter_mode[0] ? 4'd0 : setup_ent;
         pmac_ram_wdata = {setup_mac_hi, setup_b0, setup_b1};
 
+        unique case (filt_crc_step[4:2])
+            3'd0:    filt_mac_byte = rx_in_dst[47:40];
+            3'd1:    filt_mac_byte = rx_in_dst[39:32];
+            3'd2:    filt_mac_byte = rx_in_dst[31:24];
+            3'd3:    filt_mac_byte = rx_in_dst[23:16];
+            3'd4:    filt_mac_byte = rx_in_dst[15:8];
+            default: filt_mac_byte = rx_in_dst[7:0];
+        endcase
         if (dma_st == D_TX_LOOP_BODY) begin
-            crc_comb_in   = (lb_rd_idx == 11'd1) ? 32'hFFFF_FFFF : shared_crc;
-            crc_comb_byte = tx_ram_q;
+            crc_src_byte = tx_ram_q;
+            crc_sub_sel  = lb_crc_sub;
         end else if (dma_st == D_TX_LOOP_PAD) begin
-            crc_comb_in   = shared_crc;
-            crc_comb_byte = 8'h00;
+            crc_src_byte = 8'h00;
+            crc_sub_sel  = lb_crc_sub;
         end else begin
-            crc_comb_in   = (rx_in_pos == 11'd0) ? 32'hFFFF_FFFF : shared_crc;
-            crc_comb_byte = rx_src_data;
+            crc_src_byte = filt_mac_byte;
+            crc_sub_sel  = filt_crc_step[1:0];
         end
-        crc_comb_out = crc32_byte_le(crc_comb_in, crc_comb_byte);
+        unique case (crc_sub_sel)
+            2'd0: crc_comb_2b = crc_src_byte[1:0];
+            2'd1: crc_comb_2b = crc_src_byte[3:2];
+            2'd2: crc_comb_2b = crc_src_byte[5:4];
+            2'd3: crc_comb_2b = crc_src_byte[7:6];
+        endcase
+        crc_comb_out = crc32_2b_le(shared_crc, crc_comb_2b);
     end
 
     // CSR Write Decode Helpers
@@ -644,9 +693,13 @@ module dec21040_tulip #(
             rx_rd_slot      <= 1'b0;
             rx_in_active    <= 1'b0;
             filt_scanning   <= 1'b0;
+            filt_crc_busy   <= 1'b0;
+            filt_crc_step   <= 5'd0;
             filt_done       <= 1'b0;
             rx_commit_pend  <= 1'b0;
             lb_active       <= 1'b0;
+            lb_crc_sub      <= 2'd0;
+            lb_primed       <= 1'b0;
 
             if (rst) begin
                 filter_mode     <= 2'b00;
@@ -721,37 +774,48 @@ module dec21040_tulip #(
                 btx_req <= 1'b0;
             end
 
-            // RX Ingress Capture & Sequential M10K Hardware MAC Filtering
+            // RX Ingress Capture & Sequential 2b/cyc CRC-32 + M10K Hardware MAC Filtering
             if (filt_scanning) begin
-                logic next_perf, next_hash;
-                next_perf = filt_perf_hit;
-                next_hash = filt_hash_hit;
-
-                if (filt_step == 5'd0) begin
-                    if (!setup_done && (filt_mac_eq || rx_is_bcast))
-                        filt_perf_hit <= 1'b1;
-                    filt_step <= 5'd1;
-                end else begin
-                    if (filt_step == 5'd1) begin
-                        next_hash     = hash_ram_q[filt_hash_bit];
-                        filt_hash_hit <= next_hash;
-                    end
-                    if (setup_done && (filt_step == 5'd1 || !filter_mode[0]) && filt_mac_eq) begin
-                        next_perf     = 1'b1;
-                        filt_perf_hit <= 1'b1;
-                    end
-
-                    if (filt_step == 5'd16) begin
-                        filt_scanning <= 1'b0;
-                        filt_done     <= 1'b1;
-                        if (rx_commit_pend) begin
-                            rx_commit_pend <= 1'b0;
-                            rx_try_commit  = 1'b1;
-                            rx_try_perf    = next_perf;
-                            rx_try_hash    = next_hash;
-                        end
+                if (filt_crc_busy) begin
+                    shared_crc <= crc_comb_out;
+                    if (filt_crc_step == 5'd23) begin
+                        filt_crc_busy  <= 1'b0;
+                        filt_hash_addr <= crc_comb_out[8:4];
+                        filt_hash_bit  <= crc_comb_out[3:0];
                     end else begin
-                        filt_step <= filt_step + 5'd1;
+                        filt_crc_step <= filt_crc_step + 5'd1;
+                    end
+                end else begin
+                    logic next_perf, next_hash;
+                    next_perf = filt_perf_hit;
+                    next_hash = filt_hash_hit;
+
+                    if (filt_step == 5'd0) begin
+                        if (!setup_done && (filt_mac_eq || rx_is_bcast))
+                            filt_perf_hit <= 1'b1;
+                        filt_step <= 5'd1;
+                    end else begin
+                        if (filt_step == 5'd1) begin
+                            next_hash     = hash_ram_q[filt_hash_bit];
+                            filt_hash_hit <= next_hash;
+                        end
+                        if (setup_done && (filt_step == 5'd1 || !filter_mode[0]) && filt_mac_eq) begin
+                            next_perf     = 1'b1;
+                            filt_perf_hit <= 1'b1;
+                        end
+
+                        if (filt_step == 5'd16) begin
+                            filt_scanning <= 1'b0;
+                            filt_done     <= 1'b1;
+                            if (rx_commit_pend) begin
+                                rx_commit_pend <= 1'b0;
+                                rx_try_commit  = 1'b1;
+                                rx_try_perf    = next_perf;
+                                rx_try_hash    = next_hash;
+                            end
+                        end else begin
+                            filt_step <= filt_step + 5'd1;
+                        end
                     end
                 end
             end
@@ -760,33 +824,34 @@ module dec21040_tulip #(
                 rx_in_active  <= (rx_src_len >= 11'd18 && rx_src_len <= 11'd2040);
                 rx_in_target  <= rx_src_len;
                 rx_in_pos     <= 11'd0;
-                if (!lb_active) shared_crc <= 32'hFFFF_FFFF;
                 filt_scanning <= 1'b0;
+                filt_crc_busy <= 1'b0;
                 filt_done     <= 1'b0;
             end
 
             if (rx_in_active && rx_src_valid) begin
                 logic [47:0] next_dst;
-                logic [31:0] next_crc;
 
                 next_dst = rx_in_dst;
-                next_crc = shared_crc;
                 if (rx_in_pos < 11'd6) begin
                     next_dst = {rx_in_dst[39:0], rx_src_data};
                     rx_in_dst <= next_dst;
-                    if (!lb_active) begin
-                        next_crc   = crc_comb_out;
-                        shared_crc <= next_crc;
-                    end
                     if (rx_in_pos == 11'd5) begin
-                        rx_is_bcast    <= (&next_dst);
-                        filt_scanning  <= 1'b1;
-                        filt_step      <= 5'd0;
-                        filt_hash_addr <= next_crc[8:4];
-                        filt_hash_bit  <= next_crc[3:0];
-                        filt_perf_hit  <= 1'b0;
-                        filt_hash_hit  <= 1'b0;
-                        filt_done      <= 1'b0;
+                        rx_is_bcast   <= (&next_dst);
+                        filt_scanning <= 1'b1;
+                        filt_step     <= 5'd0;
+                        filt_perf_hit <= 1'b0;
+                        filt_hash_hit <= 1'b0;
+                        filt_done     <= 1'b0;
+                        if (lb_active) begin
+                            filt_crc_busy  <= 1'b0;
+                            filt_hash_addr <= shared_crc[8:4];
+                            filt_hash_bit  <= shared_crc[3:0];
+                        end else begin
+                            filt_crc_busy <= 1'b1;
+                            filt_crc_step <= 5'd0;
+                            shared_crc    <= 32'hFFFF_FFFF;
+                        end
                     end
                 end
 
@@ -1114,7 +1179,7 @@ module dec21040_tulip #(
                     end
                 end
 
-                // ---- Loopback Serializer + CRC-32 FCS ----
+                // ---- Loopback Serializer + 2b/cyc CRC-32 FCS ----
                 D_TX_LOOP_INIT: begin
                     logic [10:0] body_len;
                     logic [10:0] fcs_extra;
@@ -1126,6 +1191,8 @@ module dec21040_tulip #(
                         lb_total_len <= body_len + fcs_extra;
                         lb_pad_len   <= body_len;
                         lb_idx_clr   = 1'b1;
+                        lb_crc_sub   <= 2'd0;
+                        lb_primed    <= 1'b0;
                         shared_crc   <= 32'hFFFF_FFFF;
                         dma_st       <= D_TX_LOOP_BODY;
                     end else begin
@@ -1134,16 +1201,41 @@ module dec21040_tulip #(
                 end
 
                 D_TX_LOOP_BODY: begin
-                    if (lb_rd_idx == 11'd0) begin
-                        lb_idx_inc = 1'b1;
+                    if (!lb_primed) begin
+                        lb_primed <= 1'b1;
                     end else begin
+                        shared_crc <= crc_comb_out;
+                        if (lb_crc_sub == 2'd3) begin
+                            lb_crc_sub    <= 2'd0;
+                            lb_byte_valid <= 1'b1;
+                            lb_byte_data  <= tx_ram_q;
+                            if (lb_rd_idx_p1 >= tx_pkt_len) begin
+                                if (tx_pkt_len < lb_pad_len) begin
+                                    lb_idx_inc = 1'b1;
+                                    dma_st     <= D_TX_LOOP_PAD;
+                                end else if (!des1[26]) begin
+                                    lb_fcs_idx <= 2'd0;
+                                    dma_st     <= D_TX_LOOP_FCS;
+                                end else begin
+                                    dma_st <= D_TX_WB_REQ;
+                                end
+                            end else begin
+                                lb_idx_inc = 1'b1;
+                            end
+                        end else begin
+                            lb_crc_sub <= lb_crc_sub + 2'd1;
+                        end
+                    end
+                end
+
+                D_TX_LOOP_PAD: begin
+                    shared_crc <= crc_comb_out;
+                    if (lb_crc_sub == 2'd3) begin
+                        lb_crc_sub    <= 2'd0;
                         lb_byte_valid <= 1'b1;
-                        lb_byte_data  <= tx_ram_q;
-                        shared_crc    <= crc_comb_out;
-                        if (lb_rd_idx >= tx_pkt_len) begin
-                            if (tx_pkt_len < lb_pad_len) begin
-                                dma_st <= D_TX_LOOP_PAD;
-                            end else if (!des1[26]) begin
+                        lb_byte_data  <= 8'h00;
+                        if (lb_rd_idx_p1 >= lb_pad_len) begin
+                            if (!des1[26]) begin
                                 lb_fcs_idx <= 2'd0;
                                 dma_st     <= D_TX_LOOP_FCS;
                             end else begin
@@ -1152,22 +1244,8 @@ module dec21040_tulip #(
                         end else begin
                             lb_idx_inc = 1'b1;
                         end
-                    end
-                end
-
-                D_TX_LOOP_PAD: begin
-                    lb_byte_valid <= 1'b1;
-                    lb_byte_data  <= 8'h00;
-                    shared_crc    <= crc_comb_out;
-                    if (lb_rd_idx_p1 >= lb_pad_len) begin
-                        if (!des1[26]) begin
-                            lb_fcs_idx <= 2'd0;
-                            dma_st     <= D_TX_LOOP_FCS;
-                        end else begin
-                            dma_st <= D_TX_WB_REQ;
-                        end
                     end else begin
-                        lb_idx_inc = 1'b1;
+                        lb_crc_sub <= lb_crc_sub + 2'd1;
                     end
                 end
 

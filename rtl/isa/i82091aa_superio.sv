@@ -13,10 +13,7 @@
 //    - BeBox Hardware Reference (Be, Inc., 1996 -- Straight DS1 Floppy Cable)
 //============================================================================
 
-module i82091aa_superio #(
-    parameter int CLK_HZ        = 33_333_333,
-    parameter bit SIM_REAL_BAUD = 1'b0
-)(
+module i82091aa_superio (
     input  logic        clk,
     input  logic        pwr_rst,
     input  logic        rst,
@@ -48,15 +45,25 @@ module i82091aa_superio #(
     input  logic [15:0] ide_dma_wdata,// Mem -> IDE
     output logic [15:0] ide_dma_rdata,// IDE -> Mem
 
-    // COM1 Serial Wire, Handshake & Byte Streams
+    // COM1 Shared Wire PHY Client, Handshake & Byte Streams
     input  logic        com1_flow_en,
-    input  logic [31:0] com1_uart_speed,
-    input  logic        com1_rxd,
-    output logic        com1_txd,
-    input  logic        com1_cts_n,
+    input  logic        com1_phy_sel,
+    input  logic        com1_phy_cts_n,
+    input  logic        com1_phy_dsr_n,
+    input  logic        com1_phy_tx_ready,
+    input  logic        com1_phy_tx_busy,
+    input  logic        com1_phy_pace_tick,
+    input  logic        com1_phy_rx_push,
+    input  logic [10:0] com1_phy_rx_val,
+    input  logic        com1_phy_cti_fire,
+    output logic [15:0] com1_phy_divisor,
+    output logic  [7:0] com1_phy_lcr,
+    output logic        com1_phy_loopback,
+    output logic        com1_phy_tx_load,
+    output logic  [7:0] com1_phy_tx_data,
+    output logic        com1_phy_cti_arm,
     output logic        com1_rts_n,
     output logic        com1_dtr_n,
-    input  logic        com1_dsr_n,
     output logic        com1_tx_valid,
     output logic  [7:0] com1_tx_byte,
     input  logic        com1_rx_valid,
@@ -116,10 +123,13 @@ module i82091aa_superio #(
     logic [7:0] rdata_com1, rdata_com2;
     logic com2_tx_unused_v;
     logic [7:0] com2_tx_unused_b;
-    logic u2_txd, u2_rts, u2_dtr;
-    wire _unused_u2 = u2_txd | u2_rts | u2_dtr;
+    logic u2_rts, u2_dtr, u2_lb, u2_txl, u2_cti;
+    logic [15:0] u2_div;
+    logic [7:0] u2_lcr, u2_txd_b;
+    wire _unused_u2 = &{1'b0, com2_tx_unused_v, com2_tx_unused_b, u2_rts, u2_dtr,
+                        u2_div, u2_lcr, u2_lb, u2_txl, u2_txd_b, u2_cti};
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .SIM_REAL_BAUD(SIM_REAL_BAUD)) u_com1 (
+    uart_16550 #(.ENABLE_EXT_PHY(1'b1)) u_com1 (
         .clk            (clk),
         .rst            (rst),
         .cs             (cs_com1),
@@ -129,21 +139,31 @@ module i82091aa_superio #(
         .rdata          (rdata_com1),
         .irq            (irq_com1),
         .ext_flow_en    (com1_flow_en),
-        .ext_uart_speed (com1_uart_speed),
         .msr_strap      (4'h0),
-        .rxd            (com1_rxd),
-        .txd            (com1_txd),
-        .cts_n          (com1_cts_n),
         .rts_n          (com1_rts_n),
         .dtr_n          (com1_dtr_n),
-        .dsr_n          (com1_dsr_n),
+        .phy_sel        (com1_phy_sel),
+        .phy_cts_n      (com1_phy_cts_n),
+        .phy_dsr_n      (com1_phy_dsr_n),
+        .phy_tx_ready   (com1_phy_tx_ready),
+        .phy_tx_busy    (com1_phy_tx_busy),
+        .phy_pace_tick  (com1_phy_pace_tick),
+        .phy_rx_push    (com1_phy_rx_push),
+        .phy_rx_val     (com1_phy_rx_val),
+        .phy_cti_fire   (com1_phy_cti_fire),
+        .phy_divisor    (com1_phy_divisor),
+        .phy_lcr        (com1_phy_lcr),
+        .phy_loopback   (com1_phy_loopback),
+        .phy_tx_load    (com1_phy_tx_load),
+        .phy_tx_data    (com1_phy_tx_data),
+        .phy_cti_arm    (com1_phy_cti_arm),
         .tx_byte_valid  (com1_tx_valid),
         .tx_byte_out    (com1_tx_byte),
         .rx_byte_valid  (com1_rx_valid),
         .rx_byte_in     (com1_rx_byte)
     );
 
-    uart_16550 #(.CLK_HZ(CLK_HZ), .SIM_REAL_BAUD(SIM_REAL_BAUD), .ENABLE_SERIAL_RX(1'b0)) u_com2 (
+    uart_16550 #(.ENABLE_EXT_PHY(1'b0)) u_com2 (
         .clk            (clk),
         .rst            (rst),
         .cs             (cs_com2),
@@ -153,14 +173,24 @@ module i82091aa_superio #(
         .rdata          (rdata_com2),
         .irq            (irq_com2),
         .ext_flow_en    (1'b0),
-        .ext_uart_speed (32'd0),
         .msr_strap      (4'h0),
-        .rxd            (1'b1),
-        .txd            (u2_txd),
-        .cts_n          (1'b0),
         .rts_n          (u2_rts),
         .dtr_n          (u2_dtr),
-        .dsr_n          (1'b0),
+        .phy_sel        (1'b0),
+        .phy_cts_n      (1'b0),
+        .phy_dsr_n      (1'b0),
+        .phy_tx_ready   (1'b0),
+        .phy_tx_busy    (1'b0),
+        .phy_pace_tick  (1'b0),
+        .phy_rx_push    (1'b0),
+        .phy_rx_val     (11'd0),
+        .phy_cti_fire   (1'b0),
+        .phy_divisor    (u2_div),
+        .phy_lcr        (u2_lcr),
+        .phy_loopback   (u2_lb),
+        .phy_tx_load    (u2_txl),
+        .phy_tx_data    (u2_txd_b),
+        .phy_cti_arm    (u2_cti),
         .tx_byte_valid  (com2_tx_unused_v),
         .tx_byte_out    (com2_tx_unused_b),
         .rx_byte_valid  (1'b0),

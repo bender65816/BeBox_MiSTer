@@ -309,7 +309,7 @@ bebox_top #(.CLK_SYS_HZ(33_333_333), .VDNUM(VDNUM)) u_bebox
     .sd_rd          (sd_rd),
     .sd_wr          (sd_wr),
     .sd_ack         (sd_ack),
-    .sd_buff_addr   (sd_buff_addr[10:0]),
+    .sd_buff_addr   (sd_buff_addr[11:0]),
     .sd_buff_dout   (sd_buff_dout),
     .sd_buff_din    (sd_buff_din),
     .sd_buff_wr     (sd_buff_wr),
