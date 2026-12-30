@@ -1140,6 +1140,7 @@ module ppc603e_core
     logic        mem_gpr_we_e, mem_gpr_we_o;
     logic  [4:0] mem_gpr_wa_e, mem_gpr_wa_o;
     logic [31:0] mem_gpr_wd;
+    logic [31:0] m2_ld_sh32_r;
     logic [31:0] m2_slow_ld_wd_r;
     (* preserve, dont_merge *) logic [31:28] m2_slow_ld_sr_r;
     logic        mem_fpr_we;
@@ -3124,7 +3125,6 @@ module ppc603e_core
     wire  [31:0] mem_load_lo32 = mem_sh120[87:56];
     wire  [63:0] mem_load_ext  = (mem_lsu_size == 4'd8) ? {mem_load_hi32, mem_load_lo32}
                                                         : {32'd0, mem_load_hi32};
-    wire  [31:0] mem_load_gval = fmt_gval32_hi(mem_lsu_size, mem_is_byterev, mem_is_signed, mem_load_hi32);
 
     wire        m2_need_lfs_stg     = !m2_lfs_stage_r &&
                                       (m2_is_lfs_r || m2_is_lfd_unalg_r || (m2_is_lfd_r && dc_inflight_r));
@@ -3158,6 +3158,38 @@ module ppc603e_core
         mem_str_next_acc = (mem_str_bidx == 2'd0) ? 32'd0 : lsw_accum_r;
         mem_str_next_acc[{3'd0, (2'd3 - mem_str_bidx)}*8 +: 8] = mem_str_ld_byte;
     end
+
+    // 2-stage MEM2 slow-load formatting:
+    //   Cycle 1 (!m2_fast_ld_staged_r): register byte-shifted mem_load_hi32 into m2_ld_sh32_r,
+    //     plus aligned dc_rdata extract into m2_slow_ld_wd_r for 0-stall inflight MEM2->EX bypass.
+    //   Cycle 2 (m2_fast_ld_staged_r): sign-extend, byte-reverse, or merge lsw byte into WB/lsw_accum_r.
+    logic [15:0] m2_inf_hw;
+    always_comb begin
+        unique case (mem_ea_lo_r[2:1])
+            2'b00:   m2_inf_hw = dc_rdata[63:48];
+            2'b01:   m2_inf_hw = dc_rdata[47:32];
+            2'b10:   m2_inf_hw = dc_rdata[31:16];
+            default: m2_inf_hw = dc_rdata[15:0];
+        endcase
+    end
+    wire  [7:0] m2_inf_by = mem_ea_lo_r[0] ? m2_inf_hw[7:0] : m2_inf_hw[15:8];
+    logic [31:0] m2_inf_fast_ld32;
+    always_comb begin
+        unique case (mem_lsu_size[1:0])
+            2'b01:   m2_inf_fast_ld32 = {24'd0, m2_inf_by};
+            2'b10:   m2_inf_fast_ld32 = {{16{mem_is_signed & m2_inf_hw[15]}}, m2_inf_hw};
+            default: m2_inf_fast_ld32 = mem_ea_lo_r[2] ? dc_rdata[31:0] : dc_rdata[63:32];
+        endcase
+    end
+
+    logic [31:0] m2_str_stg_acc;
+    always_comb begin
+        m2_str_stg_acc = (mem_str_bidx == 2'd0) ? 32'd0 : lsw_accum_r;
+        m2_str_stg_acc[{3'd0, (2'd3 - mem_str_bidx)}*8 +: 8] = m2_ld_sh32_r[31:24];
+    end
+    wire [31:0] m2_slow_ld_fmt = mem_is_str
+        ? m2_str_stg_acc
+        : fmt_gval32_hi(mem_lsu_size, mem_is_byterev, mem_is_signed, m2_ld_sh32_r);
 
     // Serialized OEA SPR/SR read pre-mux in MEM1 (serialized UOP_SYS issues with EX..WB empty)
     wire  [5:0] m1_spr_rmap = m1_spr_rmap_r;
@@ -4094,7 +4126,7 @@ module ppc603e_core
         if (m2_is_lm_pair_ld_r) begin
             wb_next_wd_dp = mem_dc_dw[63:32];
         end else if (m2_is_scalar_gpr_ld_r && m2_fast_ld_staged_r) begin
-            wb_next_wd_dp = m2_slow_ld_wd_r;
+            wb_next_wd_dp = m2_slow_ld_fmt;
         end else begin
             unique case (m2_sys_rd_kind_r)
                 3'd1:    wb_next_wd_dp = spr_m10k_out;
@@ -4213,73 +4245,6 @@ module ppc603e_core
                                              ? {ex_br_targ_taken[31:2], 2'b00}
                                              : ex_pc_p4_w;
     assign btb_redir_rd_idx = ex_br_cr_bit ? btb_ridx_cr1 : btb_ridx_cr0;
-
-    wire        m2_ld_is_b      = (mem_lsu_size == 4'd1);
-    wire        m2_ld_is_h      = (mem_lsu_size == 4'd2);
-    wire [31:0] m2_sl_acc_val   = (mem_str_bidx == 2'd0) ? 32'd0 : lsw_accum_r;
-    wire [31:0] m2_sl_const_val = mem_is_str ? m2_sl_acc_val : 32'd0;
-    wire  [3:0] m2_sl_str_hit   = {
-        mem_is_str && (mem_str_bidx == 2'd0),
-        mem_is_str && (mem_str_bidx == 2'd1),
-        mem_is_str && (mem_str_bidx == 2'd2),
-        mem_is_str && (mem_str_bidx == 2'd3)
-    };
-    wire  [3:0] m2_sl_use_const = {
-        (mem_is_str && !m2_sl_str_hit[3]) || (!mem_is_str && ((m2_ld_is_b && !mem_is_signed) || (m2_ld_is_h && (mem_is_byterev || !mem_is_signed)))),
-        (mem_is_str && !m2_sl_str_hit[2]) || (!mem_is_str && ((m2_ld_is_b && !mem_is_signed) || (m2_ld_is_h && (mem_is_byterev || !mem_is_signed)))),
-        (mem_is_str && !m2_sl_str_hit[1]) || (!mem_is_str && (m2_ld_is_b && !mem_is_signed)),
-        (mem_is_str && !m2_sl_str_hit[0])
-    };
-    (* keep = 1 *) wire  [3:1] m2_sl_use_sext = {
-        !mem_is_str && mem_is_signed && (m2_ld_is_b || (m2_ld_is_h && !mem_is_byterev)),
-        !mem_is_str && mem_is_signed && (m2_ld_is_b || (m2_ld_is_h && !mem_is_byterev)),
-        !mem_is_str && mem_is_signed && m2_ld_is_b
-    };
-    wire        m2_sl3_brev     = !mem_is_str && mem_is_byterev;
-    wire        m2_sl1_s3       = mem_is_str || (m2_ld_is_h && !mem_is_byterev);
-    wire        m2_sl0_s3       = mem_is_str || m2_ld_is_b || mem_is_byterev;
-    (* keep = 1 *) wire  [3:0]  m2_sl_use_hc       = {4{m2_fast_ld_staged_r}} | m2_sl_use_const;
-    (* keep = 1 *) wire         m2_sl_use_hc_sr3   = m2_fast_ld_staged_r | m2_sl_use_const[3];
-    (* keep = 1 *) wire         m2_sl1_use_hcs     = m2_sl_use_hc[1]  || m2_sl_use_sext[1];
-    (* keep = 1 *) wire         m2_sl2_use_hcs     = m2_sl_use_hc[2]  || m2_sl_use_sext[2];
-    (* keep = 1 *) wire         m2_sl_sext_g3      = !m2_sl_use_hc[3]  && m2_sl_use_sext[3];
-    (* keep = 1 *) wire         m2_sl_sext_sr3     = !m2_sl_use_hc_sr3 && m2_sl_use_sext[3];
-    (* keep = 1 *) wire         m2_sl3_use_hb      = m2_sl_use_hc[3]  || m2_sl3_brev;
-    (* keep = 1 *) wire         m2_sl3_use_hb_sr   = m2_sl_use_hc_sr3 || m2_sl3_brev;
-    (* keep = 1 *) wire [31:0]  m2_sl_hc_val       = m2_fast_ld_staged_r ? m2_slow_ld_wd_r : m2_sl_const_val;
-    (* keep = 1 *) wire [31:28] m2_sl_hc_sr        = m2_fast_ld_staged_r ? m2_slow_ld_sr_r : m2_sl_const_val[31:28];
-    wire [31:0]  next_m2_slow_ld_wd;
-    wire [31:28] next_m2_slow_ld_sr;
-    genvar gslk;
-    generate
-        for (gslk = 0; gslk < 8; gslk++) begin : g_m2_slow_ld_bits
-            (* keep = 1 *) wire d0_w  = m2_sl0_s3  ? mem_load_hi32[24 + gslk]
-                                                   : (m2_ld_is_h     ? mem_load_hi32[16 + gslk] : mem_load_hi32[gslk]);
-            (* keep = 1 *) wire d1_w  = m2_sl1_s3  ? mem_load_hi32[24 + gslk]
-                                                   : (mem_is_byterev ? mem_load_hi32[16 + gslk] : mem_load_hi32[8 + gslk]);
-            (* keep = 1 *) wire d2_w  = mem_is_str ? mem_load_hi32[24 + gslk]
-                                                   : (mem_is_byterev ? mem_load_hi32[8 + gslk]  : mem_load_hi32[16 + gslk]);
-            (* keep = 1 *) wire b1_w  = m2_sl_use_hc[1] ? m2_sl_hc_val[8 + gslk]  : mem_load_hi32[31];
-            (* keep = 1 *) wire b2_w  = m2_sl_use_hc[2] ? m2_sl_hc_val[16 + gslk] : mem_load_hi32[31];
-            (* keep = 1 *) wire a3_w  = m2_sl_sext_g3  ? mem_load_hi32[31]       : mem_load_hi32[24 + gslk];
-            (* keep = 1 *) wire b3_w  = m2_sl_use_hc[3] ? m2_sl_hc_val[24 + gslk] : mem_load_hi32[gslk];
-            (* keep = 1 *) wire sl0_b = m2_sl_use_hc[0] ? m2_sl_hc_val[gslk]      : d0_w;
-            (* keep = 1 *) wire sl1_b = m2_sl1_use_hcs  ? b1_w : d1_w;
-            (* keep = 1 *) wire sl2_b = m2_sl2_use_hcs  ? b2_w : d2_w;
-            (* keep = 1 *) wire sl3_b = m2_sl3_use_hb   ? b3_w : a3_w;
-            assign next_m2_slow_ld_wd[gslk]      = sl0_b;
-            assign next_m2_slow_ld_wd[8 + gslk]  = sl1_b;
-            assign next_m2_slow_ld_wd[16 + gslk] = sl2_b;
-            assign next_m2_slow_ld_wd[24 + gslk] = sl3_b;
-            if (gslk >= 4) begin : g_sr_hi
-                (* keep = 1 *) wire a3_sr_w  = m2_sl_sext_sr3   ? mem_load_hi32[31]       : mem_load_hi32[24 + gslk];
-                (* keep = 1 *) wire b3_sr_w  = m2_sl_use_hc_sr3 ? m2_sl_hc_sr[24 + gslk]  : mem_load_hi32[gslk];
-                (* keep = 1 *) wire sl3_sr_b = m2_sl3_use_hb_sr ? b3_sr_w : a3_sr_w;
-                assign next_m2_slow_ld_sr[24 + gslk] = sl3_sr_b;
-            end
-        end
-    endgenerate
-    wire _unused_mem_ld_gv = &{1'b0, mem_load_gval};
 
     logic [31:0] next_cr_w;
     always_comb begin
@@ -4759,8 +4724,11 @@ module ppc603e_core
             mem_be0       <= m1_store_fmt80[79:72];
             mem_be1_r     <= m1_store_fmt80[71:64];
         end
-        m2_slow_ld_wd_r <= next_m2_slow_ld_wd;
-        m2_slow_ld_sr_r <= next_m2_slow_ld_sr;
+        if (!m2_fast_ld_staged_r) begin
+            m2_ld_sh32_r    <= mem_load_hi32;
+            m2_slow_ld_wd_r <= m2_inf_fast_ld32;
+            m2_slow_ld_sr_r <= m2_inf_fast_ld32[31:28];
+        end
 
         if (!stall_mem_pipe_dp1) begin
             m2_sys_rd_kind_r <= m1_valid ? m1_sys_rd_kind : 3'd0;
@@ -5459,7 +5427,7 @@ module ppc603e_core
                         bcast_icbi_req <= 1'b1;
                     end
                     if ((mem_kind == UOP_LSU) && mem_is_str && !mem_is_store)
-                        lsw_accum_r <= m2_fast_ld_staged_r ? m2_slow_ld_wd_r : mem_str_next_acc;
+                        lsw_accum_r <= m2_fast_ld_staged_r ? m2_str_stg_acc : mem_str_next_acc;
 
                     if (mem_take_trace)
                         trace_exc_pend_r <= 1'b1;

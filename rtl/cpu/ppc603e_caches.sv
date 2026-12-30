@@ -169,7 +169,7 @@ module ppc603e_icache #(
     (* dont_merge *) logic [6:0] req_cmp_set_r;
     (* dont_merge *) logic       req_cmp_odd_r;
     logic        req_ci_r;
-    (* preserve, dont_merge *) logic [19:0] tag_rd [WAYS];
+    logic [19:0] tag_rd   [WAYS];
     logic [63:0] data_rd  [WAYS];
     logic  [1:0] fill_beat;
     logic  [1:0] fill_way;
@@ -274,70 +274,54 @@ module ppc603e_icache #(
     assign vipt_primed_didx  = vipt_didx_r;
     assign in_lookup_or_done = (state == IC_PRE_LOOKUP) || (state == IC_LOOKUP) || (state == IC_DONE);
 
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w0_b0 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w0_b1 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w1_b0 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w1_b1 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w2_b0 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w2_b1 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w3_b0 [0:63];
-    (* ramstyle = "MLAB, no_rw_check" *) logic [19:0] ic_tag_w3_b1 [0:63];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] ic_tag_w0 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] ic_tag_w1 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] ic_tag_w2 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] ic_tag_w3 [0:127];
 `ifdef VERILATOR
     initial begin
-        for (int s = 0; s < 64; s++) begin
-            ic_tag_w0_b0[s] = 20'd0; ic_tag_w0_b1[s] = 20'd0;
-            ic_tag_w1_b0[s] = 20'd0; ic_tag_w1_b1[s] = 20'd0;
-            ic_tag_w2_b0[s] = 20'd0; ic_tag_w2_b1[s] = 20'd0;
-            ic_tag_w3_b0[s] = 20'd0; ic_tag_w3_b1[s] = 20'd0;
+        for (int s = 0; s < 128; s++) begin
+            ic_tag_w0[s] = 20'd0;
+            ic_tag_w1[s] = 20'd0;
+            ic_tag_w2[s] = 20'd0;
+            ic_tag_w3[s] = 20'd0;
         end
     end
 `endif
-
-    wire        ic_tag_we0_b0 = way_tag_we[0] && !wr_set[6];
-    wire        ic_tag_we0_b1 = way_tag_we[0] &&  wr_set[6];
-    wire        ic_tag_we1_b0 = way_tag_we[1] && !wr_set[6];
-    wire        ic_tag_we1_b1 = way_tag_we[1] &&  wr_set[6];
-    wire        ic_tag_we2_b0 = (WAYS > 2) ? (way_tag_we[WAYS > 2 ? 2 : 0] && !wr_set[6]) : 1'b0;
-    wire        ic_tag_we2_b1 = (WAYS > 2) ? (way_tag_we[WAYS > 2 ? 2 : 0] &&  wr_set[6]) : 1'b0;
-    wire        ic_tag_we3_b0 = (WAYS > 3) ? (way_tag_we[WAYS > 3 ? 3 : 0] && !wr_set[6]) : 1'b0;
-    wire        ic_tag_we3_b1 = (WAYS > 3) ? (way_tag_we[WAYS > 3 ? 3 : 0] &&  wr_set[6]) : 1'b0;
+    logic [19:0] ic_tag_q0, ic_tag_q1, ic_tag_q2, ic_tag_q3;
+    wire         ic_twe2 = (WAYS > 2) ? way_tag_we[WAYS > 2 ? 2 : 0] : 1'b0;
+    wire         ic_twe3 = (WAYS > 3) ? way_tag_we[WAYS > 3 ? 3 : 0] : 1'b0;
+    wire         _unused_ic_tq23 = &{1'b0, (WAYS <= 2 ? ic_tag_q2 : 20'd0), (WAYS <= 3 ? ic_tag_q3 : 20'd0)};
 
     always_ff @(posedge clk) begin
-        if (ic_tag_we0_b0) ic_tag_w0_b0[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we0_b1) ic_tag_w0_b1[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we1_b0) ic_tag_w1_b0[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we1_b1) ic_tag_w1_b1[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we2_b0) ic_tag_w2_b0[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we2_b1) ic_tag_w2_b1[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we3_b0) ic_tag_w3_b0[wr_set[5:0]] <= req_paddr_r[31:12];
-        if (ic_tag_we3_b1) ic_tag_w3_b1[wr_set[5:0]] <= req_paddr_r[31:12];
+        if (way_tag_we[0]) ic_tag_w0[wr_set] <= req_paddr_r[31:12];
+        ic_tag_q0 <= ic_tag_w0[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (way_tag_we[1]) ic_tag_w1[wr_set] <= req_paddr_r[31:12];
+        ic_tag_q1 <= ic_tag_w1[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (ic_twe2) ic_tag_w2[wr_set] <= req_paddr_r[31:12];
+        ic_tag_q2 <= ic_tag_w2[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (ic_twe3) ic_tag_w3[wr_set] <= req_paddr_r[31:12];
+        ic_tag_q3 <= ic_tag_w3[rd_set];
     end
 
-    logic [19:0] ic_tag_b0_q [4];
-    logic [19:0] ic_tag_b1_q [4];
-    assign ic_tag_b0_q[0] = ic_tag_w0_b0[rd_set[5:0]];
-    assign ic_tag_b1_q[0] = ic_tag_w0_b1[rd_set[5:0]];
-    assign ic_tag_b0_q[1] = ic_tag_w1_b0[rd_set[5:0]];
-    assign ic_tag_b1_q[1] = ic_tag_w1_b1[rd_set[5:0]];
-    assign ic_tag_b0_q[2] = ic_tag_w2_b0[rd_set[5:0]];
-    assign ic_tag_b1_q[2] = ic_tag_w2_b1[rd_set[5:0]];
-    assign ic_tag_b0_q[3] = ic_tag_w3_b0[rd_set[5:0]];
-    assign ic_tag_b1_q[3] = ic_tag_w3_b1[rd_set[5:0]];
+    assign tag_rd[0] = ic_tag_q0;
+    assign tag_rd[1] = ic_tag_q1;
 
-    (* keep = 1 *) wire ic_rd_set6 = rd_set[6];
     genvar gw;
     generate
+        if (WAYS > 2) begin : g_ic_trd2
+            assign tag_rd[2] = ic_tag_q2;
+        end
+        if (WAYS > 3) begin : g_ic_trd3
+            assign tag_rd[3] = ic_tag_q3;
+        end
         for (gw = 0; gw < WAYS; gw++) begin : g_ic_ways
-            wire [19:0] next_ic_tag_rd;
-            genvar gicb;
-            for (gicb = 0; gicb < 20; gicb++) begin : g_ic_tag_mux
-                (* keep = 1 *) wire tr_b = ic_rd_set6 ? ic_tag_b1_q[gw][gicb] : ic_tag_b0_q[gw][gicb];
-                assign next_ic_tag_rd[gicb] = tr_b;
-            end
-            always_ff @(posedge clk) begin
-                if (!way_tag_we[gw])
-                    tag_rd[gw] <= next_ic_tag_rd;
-            end
             always_ff @(posedge clk) begin
                 if (way_data_we[gw])
                     data_ram[gw][wr_didx] <= fill_rd_r;
@@ -854,15 +838,7 @@ module ppc603e_dcache #(
                         m1_use_alt_gpr_wd, m1_alt_gpr_wd,
                         m2_fast_rd_cand, m2_fast_wr_cand, m2_set, m2_snoop_hit_in};
 
-    (* ramstyle = "M10K" *) logic     [19:0] tag_ram     [WAYS][0:127];
     (* ramstyle = "M10K" *) logic [WAYS+1:0] dc_meta_ram [0:127]; // {repl_rr[1:0], valid[WAYS-1:0]}
-`ifdef VERILATOR
-    initial begin
-        for (int w = 0; w < WAYS; w++)
-            for (int s = 0; s < 128; s++)
-                tag_ram[w][s] = 20'd0;
-    end
-`endif
 
     logic [WAYS-1:0] valid_q;
     logic [WAYS-1:0] fill_orig_valid;
@@ -920,6 +896,9 @@ module ppc603e_dcache #(
     logic           [31:3] sb_last_paddr_r;
     logic            [7:0] sb_last_be_r;
     logic           [63:0] sb_last_wdata_r;
+    logic                  sb_last_valid_r;
+    logic                  lkp_sb_only_r;
+    logic                  lkp_last_popped_r;
 
 `ifdef VERILATOR
     initial begin
@@ -1112,7 +1091,7 @@ module ppc603e_dcache #(
     wire        cmp_snoop_set = flash_inv || (snoop_inv_valid && ((!PIPELINED_VIPT && in_idle) ? dc_snp_eq_paddr : dc_snp_eq_req));
     wire        cmp_prior_snp = (!PIPELINED_VIPT && in_idle) ? dc_idx_snoop_hit : idle_snoop_hit;
 
-    (* keep = 1 *) wire dc_is_lkp_st = (state == DC_LOOKUP);
+    (* keep = 1 *) wire dc_is_lkp_st = (state == DC_LOOKUP) && !lkp_sb_only_r;
     wire [WAYS-1:0] dc_eff_valid = (cmp_prior_snp || cmp_snoop_set) ? '0 : valid_q;
     logic [WAYS-1:0] raw_dc_way_hit_q     [4];
     logic [WAYS-1:0] raw_dc_way_hit_lat_q [4];
@@ -1528,10 +1507,10 @@ module ppc603e_dcache #(
     wire sb_rdw_paddr = wt_wb_fire && (wt_wb_didx_r == paddr[11:3]);
     wire sb_rdw_req   = wt_wb_fire && (wt_wb_didx_r == req_paddr_r[11:3]);
 
-    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w0 [0:511];
-    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w1 [0:511];
-    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w2 [0:511];
-    (* ramstyle = "M10K" *) logic [7:0][7:0] dc_data_w3 [0:511];
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0][7:0] dc_data_w0 [0:511];
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0][7:0] dc_data_w1 [0:511];
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0][7:0] dc_data_w2 [0:511];
+    (* ramstyle = "M10K, no_rw_check" *) logic [7:0][7:0] dc_data_w3 [0:511];
     (* keep = 1 *) wire [8:0] rd_didx_w0 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
     (* keep = 1 *) wire [8:0] rd_didx_w1 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
     (* keep = 1 *) wire [8:0] rd_didx_w2 = rd_use_idx_ea ? idx_ea[11:3] : rd_alt_didx;
@@ -1597,28 +1576,75 @@ module ppc603e_dcache #(
         dc_data_q3 <= dc_data_w3[rd_didx_w3];
     end
 
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] dc_tag_w0 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] dc_tag_w1 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] dc_tag_w2 [0:127];
+    (* ramstyle = "M10K, no_rw_check" *) logic [19:0] dc_tag_w3 [0:127];
+`ifdef VERILATOR
+    initial begin
+        for (int s = 0; s < 128; s++) begin
+            dc_tag_w0[s] = 20'd0;
+            dc_tag_w1[s] = 20'd0;
+            dc_tag_w2[s] = 20'd0;
+            dc_tag_w3[s] = 20'd0;
+        end
+    end
+`endif
+    logic [19:0] dc_tag_q0, dc_tag_q1, dc_tag_q2, dc_tag_q3;
+    wire         dc_twe2 = (WAYS > 2) ? way_tag_we[WAYS > 2 ? 2 : 0] : 1'b0;
+    wire         dc_twe3 = (WAYS > 3) ? way_tag_we[WAYS > 3 ? 3 : 0] : 1'b0;
+    wire         _unused_dc_tq23 = &{1'b0, (WAYS <= 2 ? dc_tag_q2 : 20'd0), (WAYS <= 3 ? dc_tag_q3 : 20'd0)};
+
+    always_ff @(posedge clk) begin
+        if (way_tag_we[0]) dc_tag_w0[way_tag_wa] <= way_tag_wd;
+        dc_tag_q0 <= dc_tag_w0[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (way_tag_we[1]) dc_tag_w1[way_tag_wa] <= way_tag_wd;
+        dc_tag_q1 <= dc_tag_w1[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (dc_twe2) dc_tag_w2[way_tag_wa] <= way_tag_wd;
+        dc_tag_q2 <= dc_tag_w2[rd_set];
+    end
+    always_ff @(posedge clk) begin
+        if (dc_twe3) dc_tag_w3[way_tag_wa] <= way_tag_wd;
+        dc_tag_q3 <= dc_tag_w3[rd_set];
+    end
+
     assign data_rd[0] = dc_data_q0;
     assign data_rd[1] = dc_data_q1;
+    assign tag_rd[0]  = dc_tag_q0;
+    assign tag_rd[1]  = dc_tag_q1;
 
-    genvar gw;
     generate
         if (WAYS > 2) begin : g_dc_rd2
             assign data_rd[2] = dc_data_q2;
+            assign tag_rd[2]  = dc_tag_q2;
         end
         if (WAYS > 3) begin : g_dc_rd3
             assign data_rd[3] = dc_data_q3;
-        end
-        for (gw = 0; gw < WAYS; gw++) begin : g_dc_ways
-            always_ff @(posedge clk) begin
-                if (way_tag_we[gw])
-                    tag_ram[gw][way_tag_wa] <= way_tag_wd;
-                tag_rd[gw] <= tag_ram[gw][rd_set];
-            end
+            assign tag_rd[3]  = dc_tag_q3;
         end
     endgenerate
 
+    logic lkp_older_sb_hit;
+    always_comb begin
+        lkp_older_sb_hit = !lkp_last_popped_r && wt_wb_valid_r &&
+                           ({wt_wb_tag_r, wt_wb_didx_r} == req_paddr_r[31:3]);
+        for (int i = 0; i < SB_DEPTH; i++) begin
+            if (sb_valid[i] && (SB_LOG2'(i) != sb_tail_m1) &&
+                ({sb_q[i].paddr_hi, sb_q[i].paddr_lo} == req_paddr_r[31:3]))
+                lkp_older_sb_hit = 1'b1;
+        end
+    end
+    wire lkp_sb_fwd_ok = lkp_sb_only_r && !dc_clr_busy && !cmp_prior_snp && !cmp_snoop_set &&
+                         sb_last_valid_r && ((sb_count != '0) || lkp_last_popped_r) &&
+                         (req_be_r != 8'h00) && (sb_last_paddr_r == req_paddr_r[31:3]) &&
+                         ((sb_last_be_r & req_be_r) == req_be_r) && !lkp_older_sb_hit;
+
     assign inflight_done = PIPELINED_VIPT ? (state == DC_DONE)
-                                          : (((state == DC_LOOKUP) && !req_we_r && hit_any) ||
+                                          : (((state == DC_LOOKUP) && !lkp_sb_only_r && !req_we_r && hit_any) ||
                                              lookup_store_push || (state == DC_DONE));
     assign done          = (vipt_load_eval && idle_vipt_hit) || vipt_store_push || inflight_done;
     assign rdata         = PIPELINED_VIPT ? rdata_latch : ((state == DC_DONE) ? rdata_latch : hit_dw);
@@ -1639,7 +1665,10 @@ module ppc603e_dcache #(
     wire [63:0] pre_bus_wdata_idle    = sb_idle_load ? sb_pay_wdata : (bus_load_zero ? 64'd0 : req_wdata_r);
     wire        _unused_sb_next_wt    = &{1'b0, sb_next_e.wt_hit, sb_next_e.wt_way};
 
-    (* keep = 1 *) wire [63:0] rdata_non_lkp = rdata_lat_fill ? fill_rd_r : (rdata_lat_ci ? bus_rdata : rdata_latch);
+    wire rdata_lat_sb = (state == DC_LOOKUP) && lkp_sb_only_r;
+    (* keep = 1 *) wire [63:0] rdata_fill_sb = rdata_lat_sb ? sb_last_wdata_r : fill_rd_r;
+    (* keep = 1 *) wire [63:0] rdata_non_lkp = (rdata_lat_fill || rdata_lat_sb) ? rdata_fill_sb
+                                             : (rdata_lat_ci ? bus_rdata : rdata_latch);
     wire [63:0] next_rdata_latch_w;
     genvar grlq;
     generate
@@ -1796,7 +1825,7 @@ module ppc603e_dcache #(
                     end
                 end
                 DC_LOOKUP: begin
-                    if (!PIPELINED_VIPT) begin
+                    if (!PIPELINED_VIPT && !lkp_sb_only_r) begin
                         if (req_we_r) begin
                             if (req_stwcx_r ? stwcx_resv_ok : (!lookup_store_push && sb_empty)) begin
                                 bus_paddr  <= {req_paddr_r[31:3], 3'b000};
@@ -1873,9 +1902,12 @@ module ppc603e_dcache #(
             sb_count        <= '0;
             sb_bus_active   <= 1'b0;
             sb_byp_v        <= 1'b0;
-            sb_full_r       <= 1'b0;
-            sb_empty_r      <= 1'b1;
-            wt_wb_valid_r   <= 1'b0;
+            sb_full_r         <= 1'b0;
+            sb_empty_r        <= 1'b1;
+            sb_last_valid_r   <= 1'b0;
+            lkp_sb_only_r     <= 1'b0;
+            lkp_last_popped_r <= 1'b0;
+            wt_wb_valid_r     <= 1'b0;
             wt_rdw_valid_r  <= 1'b0;
         end else begin
             logic [SB_LOG2:0] next_sb_count;
@@ -1896,6 +1928,15 @@ module ppc603e_dcache #(
                     fill_snooped    <= 1'b1;
                     fill_orig_valid <= '0;
                 end
+            end
+
+            if (flash_inv) begin
+                sb_last_valid_r <= 1'b0;
+            end else if (sb_push) begin
+                sb_last_valid_r <= !(snoop_inv_valid && (snoop_inv_paddr[11:5] == sb_store_paddr[11:5]));
+            end else if ((snoop_inv_valid && (snoop_inv_paddr[11:5] == sb_last_paddr_r[11:5])) ||
+                         (in_idle && req && (dc_idle_inv_op || (we && (!cache_en || ci || is_stwcx))))) begin
+                sb_last_valid_r <= 1'b0;
             end
 
             if (flash_inv) begin
@@ -1993,6 +2034,8 @@ module ppc603e_dcache #(
 
             unique case (state)
                 DC_IDLE: begin
+                    lkp_sb_only_r     <= 1'b0;
+                    lkp_last_popped_r <= 1'b0;
                     req_we_r        <= we;
                     req_ci_r        <= ci;
                     req_lwarx_r     <= is_lwarx;
@@ -2070,10 +2113,17 @@ module ppc603e_dcache #(
                                 end
                             end else begin
                                 // Unprimed cacheable load or Store Buffer doubleword hazard
-                                if (unprimed_rd_sb_ok && !sb_rdw_paddr)
+                                if (unprimed_rd_sb_ok && !sb_rdw_paddr) begin
                                     state <= DC_LOOKUP;
-                                else
+                                end else if (eff_sb_hit_dw && sb_last_valid_r &&
+                                             ((sb_count != '0) || (PIPELINED_VIPT && wt_wb_valid_r))) begin
+                                    lkp_sb_only_r     <= 1'b1;
+                                    lkp_last_popped_r <= (PIPELINED_VIPT && (sb_count == '0) && wt_wb_valid_r) ||
+                                                         ((sb_count == (SB_LOG2+1)'(1)) && sb_pop);
+                                    state             <= DC_LOOKUP;
+                                end else begin
                                     state <= DC_WAIT_SB;
+                                end
                             end
                         end
                     end else if (dc_clr_busy || flash_inv) begin
@@ -2120,15 +2170,41 @@ module ppc603e_dcache #(
                 end
 
                 DC_LOOKUP: begin
-                    fill_way        <= repl_rr_q;
-                    fill_orig_valid <= dc_eff_valid;
-                    if (req_we_r) begin
-                        wt_hit_r <= hit_any;
-                        wt_way_r <= hit_way_idx;
-                        if (req_stwcx_r) begin
-                            resv_valid <= 1'b0;
-                            if (stwcx_resv_ok) begin
-                                stwcx_ok_latch <= 1'b1;
+                    if (lkp_sb_only_r) begin
+                        lkp_sb_only_r <= 1'b0;
+                        state         <= lkp_sb_fwd_ok ? DC_DONE : DC_WAIT_SB;
+                    end else begin
+                        fill_way        <= repl_rr_q;
+                        fill_orig_valid <= dc_eff_valid;
+                        if (req_we_r) begin
+                            wt_hit_r <= hit_any;
+                            wt_way_r <= hit_way_idx;
+                            if (req_stwcx_r) begin
+                                resv_valid <= 1'b0;
+                                if (stwcx_resv_ok) begin
+                                    stwcx_ok_latch <= 1'b1;
+                                    if (PIPELINED_VIPT) begin
+                                        state <= DC_MISS_REQ;
+                                    end else begin
+                                        bus_req <= 1'b1;
+                                        bus_we  <= 1'b1;
+                                        state   <= DC_WT_BUS;
+                                    end
+                                end else begin
+                                    stwcx_ok_latch <= 1'b0;
+                                    state          <= DC_DONE;
+                                end
+                            end else if (lookup_store_push) begin
+                                // Posted into Store Buffer
+                                if (PIPELINED_VIPT) begin
+                                    state <= DC_DONE;
+                                end else begin
+                                    state <= DC_IDLE;
+                                    if (idx_en && !dc_clr_busy && !flash_inv)
+                                        vipt_primed_r <= 1'b1;
+                                end
+                            end else if (sb_empty) begin
+                                // Uncached store (!cache_en || req_ci_r)
                                 if (PIPELINED_VIPT) begin
                                     state <= DC_MISS_REQ;
                                 end else begin
@@ -2137,52 +2213,31 @@ module ppc603e_dcache #(
                                     state   <= DC_WT_BUS;
                                 end
                             end else begin
-                                stwcx_ok_latch <= 1'b0;
-                                state          <= DC_DONE;
+                                state <= DC_WAIT_SB;
                             end
-                        end else if (lookup_store_push) begin
-                            // Posted into Store Buffer
-                            if (PIPELINED_VIPT) begin
-                                state <= DC_DONE;
-                            end else begin
-                                state <= DC_IDLE;
-                                if (idx_en && !dc_clr_busy && !flash_inv)
-                                    vipt_primed_r <= 1'b1;
-                            end
-                        end else if (sb_empty) begin
-                            // Uncached store (!cache_en || req_ci_r)
-                            if (PIPELINED_VIPT) begin
+                        end else begin
+                            // Cacheable load
+                            if (hit_any) begin
+                                if (PIPELINED_VIPT) begin
+                                    state <= DC_DONE;
+                                end else begin
+                                    state <= DC_IDLE;
+                                    if (idx_en && !dc_clr_busy && !flash_inv)
+                                        vipt_primed_r <= 1'b1;
+                                end
+                            end else if (!sb_empty) begin
+                                state <= DC_WAIT_SB;
+                            end else if (PIPELINED_VIPT) begin
                                 state <= DC_MISS_REQ;
+                            end else if (cache_lock) begin
+                                bus_req <= 1'b1;
+                                bus_we  <= 1'b0;
+                                state   <= DC_CI_RD;
                             end else begin
                                 bus_req <= 1'b1;
-                                bus_we  <= 1'b1;
-                                state   <= DC_WT_BUS;
+                                bus_we  <= 1'b0;
+                                state   <= DC_FILL;
                             end
-                        end else begin
-                            state <= DC_WAIT_SB;
-                        end
-                    end else begin
-                        // Cacheable load
-                        if (hit_any) begin
-                            if (PIPELINED_VIPT) begin
-                                state <= DC_DONE;
-                            end else begin
-                                state <= DC_IDLE;
-                                if (idx_en && !dc_clr_busy && !flash_inv)
-                                    vipt_primed_r <= 1'b1;
-                            end
-                        end else if (!sb_empty) begin
-                            state <= DC_WAIT_SB;
-                        end else if (PIPELINED_VIPT) begin
-                            state <= DC_MISS_REQ;
-                        end else if (cache_lock) begin
-                            bus_req <= 1'b1;
-                            bus_we  <= 1'b0;
-                            state   <= DC_CI_RD;
-                        end else begin
-                            bus_req <= 1'b1;
-                            bus_we  <= 1'b0;
-                            state   <= DC_FILL;
                         end
                     end
                 end

@@ -587,68 +587,40 @@ module ppc603e_mmu
             assign if_fast_ci    = if_use_real ? !(ifetch_ea[31:30] == 2'b00 || ifetch_ea[31:24] == 8'hFF) : if_bat_wimg[2];
         end else begin : g_core_bat
             logic  [3:0] pre_ibat_m;
+            logic [19:5] pre_ibat_rpn_hi [4];
             logic  [3:0] pre_ibat_wimg;
             logic        pre_ibat_ok;
+            logic        pre_if_ci;
             logic  [3:0] pre_dbat_m_hi, pre_dbat_m_lo;
             logic  [1:0] pre_nb01_m_hi, pre_nb01_m_lo;
 
-            logic  [3:0] pre_ibat_m_a,    pre_ibat_m_b;
-            logic [19:0] pre_ibat_rpn_a [4];
-            logic [19:0] pre_ibat_rpn_b [4];
-            logic  [3:0] pre_ibat_wimg_a, pre_ibat_wimg_b;
-            logic        pre_ibat_ok_a,   pre_ibat_ok_b;
-            logic        pre_if_ci_a,     pre_if_ci_b;
-
             always_comb begin
-                for (int c = 0; c < 2; c++) begin
-                    logic [31:12] ea_c;
-                    logic  [3:0]  m_c;
-                    logic [19:0]  rpn_c [4];
-                    logic  [3:0]  wimg_c;
-                    logic         ok_c;
-                    ea_c = (c == 0) ? ifetch_pre_ea[31:12] : ifetch_pre_btb_ea;
-                    for (int i = 0; i < 4; i++) begin
-                        logic v, eq31_29, eq28_v, eq27_26, eq25_24, eq23_22, eq21_20, eq19_18, eq17;
-                        v       = (!msr_pr && ibatu[i][1]) || (msr_pr && ibatu[i][0]);
-                        eq31_29 = (ea_c[31:29] == ibatu[i][31:29]);
-                        eq28_v  = (ea_c[28]    == ibatu[i][28]) && v;
-                        eq27_26 = (((ea_c[27:26] ^ ibatu[i][27:26]) & ~ibatu[i][12:11]) == 2'b00);
-                        eq25_24 = (((ea_c[25:24] ^ ibatu[i][25:24]) & ~ibatu[i][10:9])  == 2'b00);
-                        eq23_22 = (((ea_c[23:22] ^ ibatu[i][23:22]) & ~ibatu[i][8:7])   == 2'b00);
-                        eq21_20 = (((ea_c[21:20] ^ ibatu[i][21:20]) & ~ibatu[i][6:5])   == 2'b00);
-                        eq19_18 = (((ea_c[19:18] ^ ibatu[i][19:18]) & ~ibatu[i][4:3])   == 2'b00);
-                        eq17    = (((ea_c[17]    ^ ibatu[i][17])    & ~ibatu[i][2])     == 1'b0);
-                        m_c[i]  = eq31_29 & eq28_v & eq27_26 & eq25_24 & eq23_22 & eq21_20 & eq19_18 & eq17;
-                        rpn_c[i] = {
-                            ibatl[i][31:28],
-                            (ibatl[i][27:17] & ~ibatu[i][12:2]) | (ea_c[27:17] & ibatu[i][12:2]),
-                            ea_c[16:12]
-                        };
-                    end
-                    wimg_c = m_c[0] ? ibatl[0][6:3] :
-                            (m_c[1] ? ibatl[1][6:3] :
-                            (m_c[2] ? ibatl[2][6:3] : ibatl[3][6:3]));
-                    ok_c   = m_c[0] ? (ibatl[0][1:0] != 2'b00) :
-                            (m_c[1] ? (ibatl[1][1:0] != 2'b00) :
-                            (m_c[2] ? (ibatl[2][1:0] != 2'b00) :
-                                      (ibatl[3][1:0] != 2'b00)));
-                    if (c == 0) begin
-                        pre_ibat_m_a    = m_c;
-                        pre_ibat_rpn_a  = rpn_c;
-                        pre_ibat_wimg_a = wimg_c;
-                        pre_ibat_ok_a   = ok_c;
-                        pre_if_ci_a     = !msr_ir ? !(ea_c[31:30] == 2'b00 || ea_c[31:24] == 8'hFF) : wimg_c[2];
-                    end else begin
-                        pre_ibat_m_b    = m_c;
-                        pre_ibat_rpn_b  = rpn_c;
-                        pre_ibat_wimg_b = wimg_c;
-                        pre_ibat_ok_b   = ok_c;
-                        pre_if_ci_b     = !msr_ir ? !(ea_c[31:30] == 2'b00 || ea_c[31:24] == 8'hFF) : wimg_c[2];
-                    end
+                for (int i = 0; i < 4; i++) begin
+                    logic v, eq31_29, eq28_v, eq27_26, eq25_24, eq23_22, eq21_20, eq19_18, eq17;
+                    v              = (!msr_pr && ibatu[i][1]) || (msr_pr && ibatu[i][0]);
+                    eq31_29        = (eff_if_pre_ea_hi[31:29] == ibatu[i][31:29]);
+                    eq28_v         = (eff_if_pre_ea_hi[28]    == ibatu[i][28]) && v;
+                    eq27_26        = (((eff_if_pre_ea_hi[27:26] ^ ibatu[i][27:26]) & ~ibatu[i][12:11]) == 2'b00);
+                    eq25_24        = (((eff_if_pre_ea_hi[25:24] ^ ibatu[i][25:24]) & ~ibatu[i][10:9])  == 2'b00);
+                    eq23_22        = (((eff_if_pre_ea_hi[23:22] ^ ibatu[i][23:22]) & ~ibatu[i][8:7])   == 2'b00);
+                    eq21_20        = (((eff_if_pre_ea_hi[21:20] ^ ibatu[i][21:20]) & ~ibatu[i][6:5])   == 2'b00);
+                    eq19_18        = (((eff_if_pre_ea_hi[19:18] ^ ibatu[i][19:18]) & ~ibatu[i][4:3])   == 2'b00);
+                    eq17           = (((eff_if_pre_ea_hi[17]    ^ ibatu[i][17])    & ~ibatu[i][2])     == 1'b0);
+                    pre_ibat_m[i]  = eq31_29 & eq28_v & eq27_26 & eq25_24 & eq23_22 & eq21_20 & eq19_18 & eq17;
+                    pre_ibat_rpn_hi[i] = {
+                        ibatl[i][31:28],
+                        (ibatl[i][27:17] & ~ibatu[i][12:2]) | (eff_if_pre_ea_hi[27:17] & ibatu[i][12:2])
+                    };
                 end
-                pre_ibat_m    = ifetch_pre_use_btb ? pre_ibat_m_b    : pre_ibat_m_a;
-                pre_ibat_wimg = ifetch_pre_use_btb ? pre_ibat_wimg_b : pre_ibat_wimg_a;
-                pre_ibat_ok   = ifetch_pre_use_btb ? pre_ibat_ok_b   : pre_ibat_ok_a;
+                pre_ibat_wimg = pre_ibat_m[0] ? ibatl[0][6:3] :
+                               (pre_ibat_m[1] ? ibatl[1][6:3] :
+                               (pre_ibat_m[2] ? ibatl[2][6:3] : ibatl[3][6:3]));
+                pre_ibat_ok   = pre_ibat_m[0] ? (ibatl[0][1:0] != 2'b00) :
+                               (pre_ibat_m[1] ? (ibatl[1][1:0] != 2'b00) :
+                               (pre_ibat_m[2] ? (ibatl[2][1:0] != 2'b00) :
+                                                (ibatl[3][1:0] != 2'b00)));
+                pre_if_ci     = !msr_ir ? !(eff_if_pre_ea_hi[31:30] == 2'b00 || eff_if_pre_ea_hi[31:24] == 8'hFF)
+                                        : pre_ibat_wimg[2];
             end
 
             genvar gdb;
@@ -699,27 +671,17 @@ module ppc603e_mmu
             logic  [4:0] prev_icommit_set_r;
             logic        prev_icommit_way_r;
 
-            (* keep = 1 *) wire [19:5] pre_if_rpn_a_hi = !msr_ir ? ifetch_pre_ea[31:17] :
-                (pre_ibat_m_a[0] ? pre_ibat_rpn_a[0][19:5] : (pre_ibat_m_a[1] ? pre_ibat_rpn_a[1][19:5] :
-                (pre_ibat_m_a[2] ? pre_ibat_rpn_a[2][19:5] : pre_ibat_rpn_a[3][19:5])));
-            (* keep = 1 *) wire [19:5] pre_if_rpn_b_hi = !msr_ir ? ifetch_pre_btb_ea[31:17] :
-                (pre_ibat_m_b[0] ? pre_ibat_rpn_b[0][19:5] : (pre_ibat_m_b[1] ? pre_ibat_rpn_b[1][19:5] :
-                (pre_ibat_m_b[2] ? pre_ibat_rpn_b[2][19:5] : pre_ibat_rpn_b[3][19:5])));
-            wire [19:0] pre_if_rpn_a = {pre_if_rpn_a_hi, ifetch_pre_ea[16:12]};
-            wire [19:0] pre_if_rpn_b = {pre_if_rpn_b_hi, ifetch_pre_btb_ea[16:12]};
-            wire [19:0] next_if_fast_rpn_w;
-            genvar gifr;
-            for (gifr = 0; gifr < 20; gifr++) begin : g_if_fast_rpn_mux
-                (* keep = 1 *) wire ifr_b = ifetch_pre_use_btb ? pre_if_rpn_b[gifr] : pre_if_rpn_a[gifr];
-                assign next_if_fast_rpn_w[gifr] = ifr_b;
-            end
+            wire [19:5] pre_if_rpn_hi = !msr_ir ? eff_if_pre_ea_hi[31:17] :
+                (pre_ibat_m[0] ? pre_ibat_rpn_hi[0] : (pre_ibat_m[1] ? pre_ibat_rpn_hi[1] :
+                (pre_ibat_m[2] ? pre_ibat_rpn_hi[2] : pre_ibat_rpn_hi[3])));
+            wire [19:0] next_if_fast_rpn_w = {pre_if_rpn_hi, eff_if_pre_ea_hi[16:12]};
 
             always_ff @(posedge clk) begin
                 prev_icommit_set_r     <= ifetch_commit_set;
                 prev_icommit_way_r     <= ifetch_commit_way;
                 if (ifetch_pre_en) begin
                     if_fast_rpn_r <= next_if_fast_rpn_w;
-                    if_fast_ci_r  <= ifetch_pre_use_btb ? pre_if_ci_b : pre_if_ci_a;
+                    if_fast_ci_r  <= pre_if_ci;
                     if_bat_wimg_r <= pre_ibat_wimg;
                     if_ikey_r     <= pre_ikey;
                 end
