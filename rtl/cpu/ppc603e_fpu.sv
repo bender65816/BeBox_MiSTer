@@ -535,59 +535,11 @@ module ppc603e_fpu
         shr_s2_y = {q2[107:1], q2[0] | shr_s_r | s2a | s2b};
     end
 
-    // Shared 55-bit adder across FP_MUL3, FP_ADD1, FP_ADD2, FP_ROUND1, FP_CVT2, and FP_DIV
-    wire  [31:0] cvt2_int_abs32 = shr_s2_y[34:3];
-    wire         cvt2_g         = shr_s2_y[2];
-    wire         cvt2_r         = shr_s2_y[1];
-    wire         cvt2_s         = shr_s2_y[0];
-    wire         cvt2_xx        = cvt2_g | cvt2_r | cvt2_s;
-    logic        cvt2_inc;
-    always_comb begin
-        unique case (op_rn)
-            2'b00: cvt2_inc = cvt2_g && (cvt2_r || cvt2_s || cvt2_int_abs32[0]);
-            2'b01: cvt2_inc = 1'b0;
-            2'b10: cvt2_inc = !ub_r.sign && cvt2_xx;
-            2'b11: cvt2_inc =  ub_r.sign && cvt2_xx;
-        endcase
-    end
-
-    wire  [52:0] rnd1_in = op_single ? {round_grs56[55:32], 29'd0} : round_grs56[55:3];
-    logic [54:0] shared_add_a, shared_add_b;
-    logic        shared_add_c;
-    always_comb begin
-        unique case (state)
-            FP_ADD2: begin
-                shared_add_a = {1'b0, add_lg_m[107:54]};
-                shared_add_b = {1'b0, add_sm_m[107:54]};
-                shared_add_c = add_c54_r;
-            end
-            FP_MUL3: begin
-                shared_add_a = {1'b0, add_lg_m[53:0]};
-                shared_add_b = {1'b0, add_sm_m[53:0]};
-                shared_add_c = mul_c40_r;
-            end
-            FP_ROUND1: begin
-                shared_add_a = {2'b00, rnd1_in};
-                shared_add_b = {2'b00, (op_single ? 53'h00_2000_0000 : 53'd0)};
-                shared_add_c = ~op_single;
-            end
-            FP_CVT2: begin
-                shared_add_a = {23'd0, (ub_r.sign ? ~cvt2_int_abs32 : cvt2_int_abs32)};
-                shared_add_b = 55'd0;
-                shared_add_c = ub_r.sign ^ cvt2_inc;
-            end
-            FP_DIV: begin
-                shared_add_a = {1'b0, div_rem};
-                shared_add_b = {1'b1, add_sm_m[53:0]};
-                shared_add_c = 1'b1;
-            end
-            default: begin // FP_ADD1
-                shared_add_a = {1'b0, add_lg_m[53:0]};
-                shared_add_b = {1'b0, add_sm_m[53:0]};
-                shared_add_c = add_is_sub_r;
-            end
-        endcase
-    end
+    // Shared 55-bit adder across mutually exclusive FP_MUL3, FP_ADD1, and FP_ADD2 states
+    wire  [54:0] shared_add_a = (state == FP_ADD2) ? {1'b0, add_lg_m[107:54]} : {1'b0, add_lg_m[53:0]};
+    wire  [54:0] shared_add_b = (state == FP_ADD2) ? {1'b0, add_sm_m[107:54]} : {1'b0, add_sm_m[53:0]};
+    wire         shared_add_c = (state == FP_ADD2) ? add_c54_r :
+                                ((state == FP_MUL3) ? mul_c40_r : add_is_sub_r);
     wire  [54:0] shared_sum55 = shared_add_a + shared_add_b + {54'd0, shared_add_c};
 
     wire  [39:0] mul_hi40    = shared_sum55[39:0];
@@ -1388,7 +1340,7 @@ module ppc603e_fpu
 
             FP_ROUND1: begin
                 logic signed [13:0] e_post;
-                logic        [52:0] rnd_sum53, m_post;
+                logic        [52:0] rnd_in, rnd_inc53, rnd_plus1, rnd_sum53, m_post;
                 logic               rnd_all_ones, rnd_frac_ones, rnd_ovf_hi, m_post_zero, m_post_norm;
                 logic               lsb, g, r_b, s_b, xx, inc;
 
@@ -1411,13 +1363,16 @@ module ppc603e_fpu
                     2'b11: inc =  norm_sign && xx;
                 endcase
 
-                rnd_sum53     = inc ? shared_sum55[52:0] : rnd1_in;
+                rnd_in        = op_single ? {round_grs56[55:32], 29'd0} : round_grs56[55:3];
+                rnd_inc53     = op_single ? 53'h00_2000_0000 : 53'd1;
+                rnd_plus1     = rnd_in + rnd_inc53;
+                rnd_sum53     = inc ? rnd_plus1 : rnd_in;
                 rnd_all_ones  = op_single ? (&round_grs56[55:32]) : (&round_grs56[55:3]);
                 rnd_frac_ones = op_single ? (&round_grs56[54:32]) : (&round_grs56[54:3]);
                 rnd_ovf_hi    = inc && rnd_all_ones;
                 m_post        = rnd_ovf_hi ? {1'b1, 52'd0} : rnd_sum53;
                 e_post        = rnd_ovf_hi ? (round_exp + 14'sd1) : round_exp;
-                m_post_zero   = !inc && (rnd1_in == 53'd0);
+                m_post_zero   = !inc && (rnd_in == 53'd0);
                 m_post_norm   = round_grs56[55] || (inc && rnd_frac_ones);
 
                 rnd_zero_r   <= (round_grs56 == 56'd0);
@@ -1518,24 +1473,25 @@ module ppc603e_fpu
                     div_exp        <= (exact_p4 ? 14'sd1023 : 14'sd1022) - (ub_r.exp >>> 1);
                     state          <= FP_RSQRTE;
                 end else begin
-                    div_sign        <= s;
-                    div_exp         <= ua_r.exp - ub_r.exp;
-                    div_rem         <= {1'b0, ua_r.mant};
-                    add_sm_m[53:0]  <= {1'b1, ~ub_r.mant};
-                    div_q           <= 55'd0;
-                    div_cnt         <= 6'd55;
-                    state           <= FP_DIV;
+                    div_sign <= s;
+                    div_exp  <= ua_r.exp - ub_r.exp;
+                    div_rem  <= {1'b0, ua_r.mant};
+                    div_q    <= 55'd0;
+                    div_cnt  <= 6'd55;
+                    state    <= FP_DIV;
                 end
             end
 
             FP_DIV: begin
-                // 55-cycle Radix-2 restoring divider sharing shared_sum55
+                // 55-cycle Radix-2 restoring divider (1 quotient bit/cycle, IEEE Std 754-1985 sticky rem)
+                logic [54:0] sub1;
                 logic [53:0] rem_sub;
                 logic        q_bit;
 
-                if (!shared_sum55[54]) begin
+                sub1 = {1'b0, div_rem} - {2'b00, ub_r.mant};
+                if (!sub1[54]) begin
                     q_bit   = 1'b1;
-                    rem_sub = shared_sum55[53:0];
+                    rem_sub = sub1[53:0];
                 end else begin
                     q_bit   = 1'b0;
                     rem_sub = div_rem;
@@ -1632,10 +1588,26 @@ module ppc603e_fpu
             end
 
             FP_CVT2: begin
-                cvt_signed_r  <= shared_sum55[31:0];
-                cvt_pos_ovf_r <= !ub_r.sign && (cvt2_int_abs32[31] || (cvt2_inc && (&cvt2_int_abs32[30:0])));
-                saved_xx      <= cvt2_xx;
-                saved_inc     <= cvt2_inc;
+                logic [31:0] int_abs32;
+                logic        g, r_b, s_b, xx_i, inc_i;
+
+                int_abs32 = shr_s2_y[34:3];
+                g         = shr_s2_y[2];
+                r_b       = shr_s2_y[1];
+                s_b       = shr_s2_y[0];
+                xx_i      = g | r_b | s_b;
+
+                unique case (op_rn)
+                    2'b00: inc_i = g && (r_b || s_b || int_abs32[0]);
+                    2'b01: inc_i = 1'b0;
+                    2'b10: inc_i = !ub_r.sign && xx_i;
+                    2'b11: inc_i =  ub_r.sign && xx_i;
+                endcase
+
+                cvt_signed_r  <= (ub_r.sign ? ~int_abs32 : int_abs32) + {31'd0, (ub_r.sign ^ inc_i)};
+                cvt_pos_ovf_r <= !ub_r.sign && (int_abs32[31] || (inc_i && (&int_abs32[30:0])));
+                saved_xx      <= xx_i;
+                saved_inc     <= inc_i;
                 state         <= FP_CVT3;
             end
 
