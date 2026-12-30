@@ -17,11 +17,11 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 - **No SDRAM required**: Uses the DE10-Nano's onboard HPS DDR3 for main RAM (16 MB to 256 MB), 4 MB video memory, 2 MB Flash ROM, and the 64 KB Ethernet packet ring.
 - **PCI Ethernet**: DECchip 21040 ("Tulip") 32-bit PCI Bus-Master controller in PCI Slot 2 with scatter-gather descriptor rings, 192-byte Perfect and 512-bit CRC-32 Hash multicast filtering, station ID ROM, and DDR3 host bridging (Shared eth0, Dedicated eth1, MACVLAN, and TAP modes) for DHCP, DNS, FTP, Telnet, PoorMan HTTP serving, and NetPositive web browsing.
 - **Serial, PPP, and MIDI**: Full 16550A TX/RX UARTs with 16-byte FIFOs and hardware RTS/CTS/DTR/DSR/DCD flow control up to 460800 baud, supporting BeOS PPP dial-up networking, AT virtual modem (midilink), COM4 (19200 8N1, F1 at boot) interactive kernel debugger, and bidirectional MIDI 1 / MIDI 2 I/O.
-- **Accelerated SVGA video**: Cirrus Logic CL-GD5434 PCI SVGA output over HDMI and analog VGA in 8-bit, 15/16-bit, and 32-bit color up to 1280x1024 (including 60 Hz 1024x768 via a 75 MHz pixel clock and direct 100 MHz DDR3 scanout DMA), paired with a 512-byte burst 2D BitBLT engine, 64-bit PCI framebuffer write-combining, a 16-byte prefetching framebuffer read cache, and a hardware mouse cursor.
+- **Accelerated SVGA video**: Cirrus Logic CL-GD5434 PCI SVGA output over HDMI and analog VGA in 8-bit, 15/16-bit, and 32-bit color up to 1280x1024 (including 60 Hz 1024x768 via a 75 MHz pixel clock and direct 100 MHz DDR3 scanout DMA), paired with a 512-byte burst 2D BitBLT engine (with 64-bit fast paths for 8x8 monochrome and color pattern fills, byte-masked transparent glyph color expansion, and binary RMW ROPs), 1-cycle DDR3 VRAM write streaming, a 2 KB 64-bit PCI framebuffer write-combining FIFO, a 256-byte (4 x 64-byte) burst-prefetched framebuffer read cache, and a hardware mouse cursor.
 - **Blinkenlights HUD**: Recreates the dual 16-LED vertical CPU activity meters from the BeBox front bezel as an optional translucent on-screen overlay (Top-Right, Bottom-Right, Left, or Off), plus disk activity indication.
 - **Storage controllers**:
-  - SCSI CD-ROM (ID 3) supporting .iso, .cue/.bin, and .chd disc images with 2 KB multi-block burst reads, hardware multi-session PowerPC BFS auto-discovery for hybrid discs, hot-mount, and software eject.
-  - SCSI Hard Disk (ID 0) supporting read/write .vhd and .img disk images with 2 KB multi-block burst reads, DriveSetup partitioning, and installing BeOS from CD.
+  - SCSI CD-ROM (ID 3) supporting .iso, .cue/.bin, and .chd disc images with 4 KB multi-block burst reads, 32-bit coalesced SCRIPTS DMA, hardware multi-session PowerPC BFS auto-discovery for hybrid discs, hot-mount, and software eject.
+  - SCSI Hard Disk (ID 0) supporting read/write .vhd and .img disk images with 4 KB multi-block burst reads, 32-bit coalesced SCRIPTS DMA, DriveSetup partitioning, and installing BeOS from CD.
   - Primary IDE Master hard disk (.vhd, .img) and 3.5-inch 1.44 MB floppy drive (.img, .ima, .flp).
   - Mounted media remain attached across warm reboots and OSD resets for multi-step OS installations.
 - **16-bit stereo audio and CD-DA**:
@@ -98,10 +98,10 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 ## Hardware Architecture
 
-- **Multi-clock topology**: Decouples the dual-CPU cluster clock (92.31 MHz default; live Intel AN-661 fPLL dynamic reconfiguration across 92.31, 66.67, 100.0, 120.0, and 133.33 MHz after pausing both CPUs and draining posted writes, DMA snoops, and DDR3 bursts) from the 33.333 MHz PCI/ISA bus (with an invariant 8.25 MHz PowerPC Timebase, 0-ppm fractional NCOs for the 1.193182 MHz PIT and 32.768 kHz RTC, 64-bit PCI framebuffer write-combining, and a 16-byte prefetching framebuffer read cache), the 75.0 MHz SVGA pixel clock, and the 100.0 MHz 64-bit HPS DDR3 arbiter via asynchronous Gray-pointer FIFOs and ordered toggle bridges (`BeBox.sv`, `rtl/pll_cpu_ctrl.sv`, `rtl/chipset/bebox_cdc_bridges.sv`).
-- **Dual PowerPC 603/603e SMP cluster**: Two 32-bit 7-stage scalar integer cores with MSR, SRR0/1, HID0/1, IABR, DEC, TB, SPRG0-3, shadow TGPR0-3 for software TLB-miss handlers, 128-entry address-space-tagged zero-bubble BTBs, coherent lwarx/stwcx. reservation snooping, a shared pipelined 64-bit IEEE-754 FPU, per-core MMUs (4 IBATs, 4 DBATs, 16 segment registers, 64-entry 2-way ITLB/DTLB, and 0x1000/0x1100/0x1200 miss vectors), per-core 16 KB 4-way VIPT L1 I-caches and write-through D-caches with 4-entry 64-bit coalescing store buffers and zero-read dcbz line allocation, and a shared 2-way set-associative 128 KB coherent on-chip M10K write-back L2 cache with a 4-beat dirty victim buffer (`rtl/cpu/`, `rtl/chipset/`).
+- **Multi-clock topology**: Decouples the dual-CPU cluster clock (92.31 MHz default; live Intel AN-661 fPLL dynamic reconfiguration across 92.31, 66.67, 100.0, 120.0, and 133.33 MHz after pausing both CPUs and draining posted writes, DMA snoops, and DDR3 bursts) from the 33.333 MHz PCI/ISA bus (with an invariant 8.25 MHz PowerPC Timebase, 0-ppm fractional NCOs for the 1.193182 MHz PIT and 32.768 kHz RTC, a 2 KB 64-bit PCI framebuffer write-combining FIFO, and a 256-byte 4 x 64-byte dual-clock burst-prefetched framebuffer read cache), the 75.0 MHz SVGA pixel clock, and the 100.0 MHz 64-bit HPS DDR3 arbiter via asynchronous Gray-pointer FIFOs and ordered toggle bridges (`BeBox.sv`, `rtl/pll_cpu_ctrl.sv`, `rtl/chipset/bebox_cdc_bridges.sv`).
+- **Dual PowerPC 603/603e SMP cluster**: Two 32-bit 7-stage scalar integer cores with MSR, SRR0/1, HID0/1, IABR, DEC, TB, SPRG0-3, shadow TGPR0-3 for software TLB-miss handlers, 128-entry address-space-tagged zero-bubble BTBs, coherent lwarx/stwcx. reservation snooping, a shared pipelined 64-bit IEEE-754 FPU, per-core MMUs (4 IBATs, 4 DBATs, 16 segment registers, 64-entry 2-way ITLB/DTLB, and 0x1000/0x1100/0x1200 miss vectors), per-core 16 KB 4-way VIPT L1 I-caches and write-through D-caches with 4-entry 64-bit coalescing store buffers, store-to-load doubleword forwarding, and zero-read dcbz line allocation, and a shared 4-quadrant 2-way set-associative 128 KB coherent on-chip M10K write-back L2 cache with early speculative bank-decode lookup, 1-cycle same-line write-hit bursting, and a 4-beat dirty victim buffer (`rtl/cpu/`, `rtl/chipset/`).
 - **Motherboard chipset and BeBox glue**: Motorola MPC105 ("Eagle", 1057:0001) Address Map A host bridge, BeBox interrupt/SMI/reset controller at 0x7FFFF0F0-0x7FFFF4F0, dual 16-LED Blinkenlights register at ISA 0x0C00, 16 KB Boot Nub at 0xFFF00000, and 2 MB MBM29F016A Flash ROM at 0xFFF04000-0xFFFFFFFF.
-- **PCI Bus 0 devices**: Intel 82378ZB SIO bridge (00:0b.0, dual 8259A PICs, 7-channel 8237A DMA, 8254 PIT), NCR 53C810 Fast-SCSI-2 SCRIPTS DMA processor with 2 KB multi-block bursts and hardware multi-session CD-ROM chaining (00:0c.0), Cirrus Logic CL-GD5434 4 MB SVGA + 512-byte burst 2D BitBLT accelerator with direct 100 MHz DDR3 scanline DMA (00:0d.0), and DECchip 21040 Ethernet controller (00:0e.0) (`rtl/pci/`).
+- **PCI Bus 0 devices**: Intel 82378ZB SIO bridge (00:0b.0, dual 8259A PICs, 7-channel 8237A DMA, 8254 PIT), NCR 53C810 Fast-SCSI-2 SCRIPTS DMA processor with 32-bit read/write DMA coalescing, 4 KB multi-block bursts, and hardware multi-session CD-ROM chaining (00:0c.0), Cirrus Logic CL-GD5434 4 MB SVGA + 512-byte burst 2D BitBLT accelerator with direct 100 MHz DDR3 scanline DMA (00:0d.0), and DECchip 21040 Ethernet controller (00:0e.0) (`rtl/pci/`).
 - **ISA and I/O board peripherals**: Intel 82091AA Super I/O (82077AA floppy, primary IDE, COM1/COM2 16550A UARTs, LPT1), 8042 PS/2 keyboard and mouse controller, Benchmarq bq3285 RTC with reset-free M10K CMOS NVRAM and virtual SD slot 4 persistence, Crystal CS4231A Mode 1/2 stereo codec + 24.576 MHz resampler, TI TL16C554 quad UART (COM3/COM4 and MIDI1/MIDI2), and BeBox GeekPort (MAX186 SPI ADC, MAX505 quad DAC, and digital I/O) (`rtl/isa/`, `rtl/bebox_top.sv`).
 
 ## Accuracy, Tradeoffs, and FPGA Fit
@@ -115,14 +115,14 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
   - Nominal 92.31 MHz operation closes static timing across all four industrial Slow/Fast temperature corners (-40 C and 100 C), whereas the 100, 120, and 133.3 MHz Turbo presets rely on typical room-temperature margin.
   - Physical GeekPort/LPT1/IR pins, extra SCSI IDs beyond 0 and 3, and SD write-back of in-system Flash ROM updates are stubbed at the register level.
 
-### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 11)
+### Cyclone V Resource Utilization (5CSEBA6U23I7, Seed 15)
 
 | Resource | Used | Available | Utilization |
 | --- | --- | --- | --- |
-| Logic Utilization (ALMs) | 39,870 | 41,910 | 95% |
-| Total Registers | 40,836 | — | — |
-| Block Memory (M10K Blocks) | 461 | 553 | 83% |
-| Block Memory Bits | 2,710,532 | 5,662,720 | 48% |
+| Logic Utilization (ALMs) | 39,649 | 41,910 | 95% |
+| Total Registers | 41,077 | — | — |
+| Block Memory (M10K Blocks) | 473 | 553 | 86% |
+| Block Memory Bits | 2,774,740 | 5,662,720 | 49% |
 | DSP Blocks | 35 | 112 | 31% |
 | Fractional PLLs | 4 | 6 | 67% |
 
@@ -130,15 +130,15 @@ This core recreates Be Inc.'s dual-processor PowerPC 603/603e workstation in Sys
 
 | Clock Domain | Frequency | Role | Worst Setup Slack | Worst Hold Slack | TNS |
 | --- | --- | --- | --- | --- | --- |
-| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.069 ns (Slow 100C) | +0.107 ns (Fast -40C) | 0.000 ns |
-| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.182 ns (Slow -40C) | +0.132 ns (Fast -40C) | 0.000 ns |
-| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +0.201 ns (Slow 100C) | +0.136 ns (Fast -40C) | 0.000 ns |
-| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +1.364 ns (Slow 100C) | +0.165 ns (Fast -40C) | 0.000 ns |
-| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.777 ns (Slow 100C) | +0.125 ns (Fast -40C) | 0.000 ns |
-| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +8.471 ns (Slow 100C) | +0.114 ns (Fast -40C) | 0.000 ns |
-| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +14.172 ns (Slow -40C) | +0.100 ns (Fast -40C) | 0.000 ns |
+| clk_cpu | 92.308 MHz | Dual PPC603e SMP cluster and 2-way 128 KB L2 | +0.095 ns (Slow 100C) | +0.104 ns (Fast -40C) | 0.000 ns |
+| pll_hdmi | 148.500 MHz | HDMI scaler (ascal, 24 MB triple buffer) | +0.021 ns (Slow -40C) | +0.120 ns (Fast -40C) | 0.000 ns |
+| clk_ddr | 100.000 MHz | 64-bit HPS DDR3 multi-master arbiter | +1.005 ns (Slow -40C) | +0.148 ns (Fast -40C) | 0.000 ns |
+| h2f_user0_clk | 100.000 MHz | HPS sysmem interface | +2.098 ns (Slow 100C) | +0.165 ns (Fast -40C) | 0.000 ns |
+| clk_vid | 75.000 MHz | CL-GD5434 SVGA pixel engine and HUD | +2.571 ns (Slow -40C) | +0.080 ns (Fast -40C) | 0.000 ns |
+| clk_sys | 33.333 MHz | PCI Bus 0, ISA, SCSI, Ethernet, CS4231A | +6.508 ns (Slow 100C) | +0.116 ns (Fast -40C) | 0.000 ns |
+| pll_audio | 24.576 MHz | CS4231A linear resampler, I2S, SPDIF | +13.284 ns (Slow -40C) | +0.123 ns (Fast -40C) | 0.000 ns |
 
-Worst 4-corner Recovery slack is +2.856 ns, Removal slack is +0.490 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
+Worst 4-corner Recovery slack is +3.690 ns, Removal slack is +0.473 ns, and Minimum Pulse Width slack is +0.416 ns (0.000 ns TNS across all corners and analyses).
 
 ## Building and Simulation
 
