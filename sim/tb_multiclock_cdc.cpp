@@ -723,13 +723,17 @@ public:
             fail("WC/LFB test: 8x8b coalesced LFB RAM payload mismatch");
         }
 
-        // 4a. Overlapping byte lanes on same LFB doubleword MUST NOT collapse
+        // 4a. Overlapping byte lanes on same LFB doubleword coalesce in-place (latest store wins)
+        pw_before  = cpu_pw_pushed_;
         ack_before = sys_pw_acked_;
+        const uint64_t orig_118 = lfb_ram_[0x118U >> 3];
         issue_posted_wr(0x00000118U, 0x80U, 0xAA00000000000000ULL, true);
-        issue_posted_wr(0x00000118U, 0x80U, 0x5500000000000000ULL, false);
+        issue_posted_wr(0x00000118U, 0x80U, 0x5500000000000000ULL, true);
+        issue_posted_wr(0x00000118U, 0xC0U, 0x9977000000000000ULL, false);
         wait_pci_quiesced();
-        if ((sys_pw_acked_ - ack_before) != 2 || ((lfb_ram_[0x118U >> 3] >> 56) != 0x55ULL)) {
-            fail("WC/LFB test: overlapping-lane LFB writes collapsed or misordered");
+        if ((cpu_pw_pushed_ - pw_before) != 3 || (sys_pw_acked_ - ack_before) != 1 ||
+            lfb_ram_[0x118U >> 3] != apply_be64(orig_118, 0x9977000000000000ULL, 0xC0U)) {
+            fail("WC/LFB test: overlapping-lane LFB writes failed to coalesce in-place");
         }
 
         // 4b. Legacy VGA (0xA0000..0xBFFFF) & high PCI MMIO (>= 0x0040_0000) MUST NOT coalesce
@@ -738,7 +742,15 @@ public:
         issue_posted_wr(0x000A0120U, 0x0FU, 0x00000000BEEF0000ULL, false);
         wait_pci_quiesced();
         if ((sys_pw_acked_ - ack_before) != 2) {
-            fail("WC/LFB test: legacy 0xA0000 VGA writes illegally coalesced");
+            fail("WC/LFB test: legacy 0xA0000 VGA disjoint writes illegally coalesced");
+        }
+
+        ack_before = sys_pw_acked_;
+        issue_posted_wr(0x000A0120U, 0x80U, 0xAA00000000000000ULL, true);
+        issue_posted_wr(0x000A0120U, 0x80U, 0x5500000000000000ULL, false);
+        wait_pci_quiesced();
+        if ((sys_pw_acked_ - ack_before) != 2 || ((lfb_ram_[0x000A0120U >> 3 & (kLfbWords - 1)] >> 56) != 0x55ULL)) {
+            fail("WC/LFB test: legacy 0xA0000 VGA overlapping writes illegally coalesced");
         }
 
         ack_before = sys_pw_acked_;
@@ -759,11 +771,11 @@ public:
             fail("WC/LFB test: trailing partial LFB write failed to auto-drain via wc_idle_cnt");
         }
 
-        // 5. 16-byte LFB Read-Cache software invert_rect (32 x [lbz -> xori -> stb] across 2 lines)
+        // 5. 4 x 64-byte LFB Read-Cache software invert_rect (32 x [lbz -> xori -> stb] within one 64B line)
         const uint32_t line_addr = 0x00000200U;
         const uint32_t line_idx  = line_addr >> 3;
-        uint64_t orig_line[4];
-        for (uint32_t d = 0; d < 4; d++) {
+        uint64_t orig_line[8];
+        for (uint32_t d = 0; d < 8; d++) {
             orig_line[d] = 0xF0E1D2C3B4A59687ULL ^ (static_cast<uint64_t>(d) * 0x1111111111111111ULL);
             lfb_ram_[line_idx + d]  = orig_line[d];
             lfb_gold_[line_idx + d] = orig_line[d];
@@ -778,7 +790,7 @@ public:
             const uint32_t sh      = (7U - (b & 7U)) * 8U;
             uint32_t rd_cyc = 0;
             uint64_t rd_dw  = issue_mem_rd(dw_addr, &rd_cyc);
-            if ((b & 15U) != 0 && rd_cyc == 2) hit_2cyc_cnt++;
+            if (b != 0 && rd_cyc == 2) hit_2cyc_cnt++;
 
             uint8_t got_byte = static_cast<uint8_t>((rd_dw >> sh) & 0xFFU);
             uint8_t exp_byte = static_cast<uint8_t>((orig_line[b >> 3] >> sh) & 0xFFU);
@@ -790,9 +802,9 @@ public:
                             static_cast<uint64_t>(inv_byte) << sh, false);
         }
 
-        // Expect 2 burst fills (2 x 2 = 4 clk_sys read beats on b=0,16) and 30 clk_cpu cache hits!
-        if ((sys_mem_rd_hs_count_ - rd_hs_before) != 4 || hit_2cyc_cnt != 30) {
-            std::fprintf(stderr, "FAIL [%s]: LFB read cache expected 4 sys reads & 30 fast hits, got sys_rd=%llu hits=%u\n",
+        // Expect 1 x 8-DW burst fill (8 clk_sys read beats on b=0) and 31 clk_cpu cache hits!
+        if ((sys_mem_rd_hs_count_ - rd_hs_before) != 8 || hit_2cyc_cnt != 31) {
+            std::fprintf(stderr, "FAIL [%s]: LFB read cache expected 8 sys reads & 31 fast hits, got sys_rd=%llu hits=%u\n",
                          cfg_.name,
                          static_cast<unsigned long long>(sys_mem_rd_hs_count_ - rd_hs_before),
                          hit_2cyc_cnt);
@@ -809,16 +821,55 @@ public:
             }
         }
 
-        // 6. PCI I/O write invalidation (e.g. 0x3CF GR31 BitBLT start mutating resident 16B line behind CPU)
+        // Untouched upper half of 64B line (DW 4..7) must still hit in 2 cycles, while modified DW 0 must refill!
+        uint32_t cyc_dw4 = 0;
+        const uint64_t hs_pre_dw4 = sys_mem_rd_hs_count_;
+        if (issue_mem_rd(line_addr + 32U, &cyc_dw4) != orig_line[4] || cyc_dw4 != 2 ||
+            (sys_mem_rd_hs_count_ - hs_pre_dw4) != 0) {
+            fail("WC/LFB test: untouched upper DW of 64B line failed to hit in 2 cycles");
+        }
+        const uint64_t hs_pre_dw0 = sys_mem_rd_hs_count_;
+        if (issue_mem_rd(line_addr) != ~orig_line[0] || (sys_mem_rd_hs_count_ - hs_pre_dw0) != 8) {
+            fail("WC/LFB test: modified DW 0 failed to trigger coherent 8-DW slot refill");
+        }
+
+        // 5b. 4-way associativity across 4 distinct 64-byte LFB surfaces
+        const uint32_t surf_addrs[4] = {0x00000400U, 0x00000840U, 0x00000C80U, 0x000010C0U};
+        const uint64_t hs_pre_4way = sys_mem_rd_hs_count_;
+        for (int s = 0; s < 4; s++) {
+            uint32_t s_idx = (surf_addrs[s] >> 3) & (kLfbWords - 1);
+            if (issue_mem_rd(surf_addrs[s]) != lfb_gold_[s_idx]) {
+                fail("WC/LFB test: 4-way cold fill data mismatch");
+            }
+        }
+        if ((sys_mem_rd_hs_count_ - hs_pre_4way) != 32) {
+            fail("WC/LFB test: expected 4 x 8 = 32 sys reads for 4 cold 64B LFB surfaces");
+        }
+        for (int round = 0; round < 2; round++) {
+            for (int s = 0; s < 4; s++) {
+                uint32_t dw_off = static_cast<uint32_t>(((s * 3 + round * 5) & 7) * 8);
+                uint32_t r_cyc  = 0;
+                uint32_t s_idx  = ((surf_addrs[s] + dw_off) >> 3) & (kLfbWords - 1);
+                if (issue_mem_rd(surf_addrs[s] + dw_off, &r_cyc) != lfb_gold_[s_idx] || r_cyc != 2) {
+                    fail("WC/LFB test: 4-way interleaved LFB surface read missed or mismatched");
+                }
+            }
+        }
+        if ((sys_mem_rd_hs_count_ - hs_pre_4way) != 32) {
+            fail("WC/LFB test: unexpected sys reads during 4-way resident surface hits");
+        }
+
+        // 6. PCI I/O write invalidation (e.g. 0x3CF GR31 BitBLT start mutating resident 64B line behind CPU)
         issue_io_wr(0x000003CCU, 0x1U, 0x00000002U);
+        const uint32_t inv_idx = (surf_addrs[2] + 16U) >> 3;
         const uint64_t blt_val = 0xDEADBEEFCAFEBABEULL;
-        lfb_ram_[line_idx + 2]  = blt_val;
-        lfb_gold_[line_idx + 2] = blt_val;
+        lfb_ram_[inv_idx]  = blt_val;
+        lfb_gold_[inv_idx] = blt_val;
 
         const uint64_t rd_hs_pre_inv = sys_mem_rd_hs_count_;
-        uint64_t post_blt = issue_mem_rd(line_addr + 16U);
-        if ((sys_mem_rd_hs_count_ - rd_hs_pre_inv) != 2 || post_blt != blt_val) {
-            fail("WC/LFB test: PCI I/O write failed to invalidate cached LFB read line");
+        uint64_t post_blt = issue_mem_rd(surf_addrs[2] + 16U);
+        if ((sys_mem_rd_hs_count_ - rd_hs_pre_inv) != 8 || post_blt != blt_val) {
+            fail("WC/LFB test: PCI I/O write failed to invalidate cached 64B LFB read line");
         }
         wait_pci_quiesced();
     }
@@ -1005,17 +1056,18 @@ private:
             std::exit(1);
         }
         pending_pws_.pop_front();
+        const uint64_t mask = be64_mask(sys_be);
         uint8_t  accum_be    = first.be;
         uint64_t accum_wdata = first.wdata & be64_mask(first.be);
         uint64_t last_seq    = first.seq;
         uint32_t merged_cnt  = 0;
 
-        while (accum_be != sys_be) {
+        while ((accum_be != sys_be) || ((sys_wdata & mask) != (accum_wdata & mask))) {
             if (!first.is_lfb) {
                 fail("Illegal write-combining observed on non-LFB posted write!");
             }
             if (pending_pws_.empty()) {
-                std::fprintf(stderr, "FAIL [%s]: Posted write BE mismatch got=0x%02x accum=0x%02x (queue empty)\n",
+                std::fprintf(stderr, "FAIL [%s]: Posted write BE/data mismatch got_be=0x%02x accum_be=0x%02x (queue empty)\n",
                              cfg_.name, sys_be, accum_be);
                 std::exit(1);
             }
@@ -1023,20 +1075,16 @@ private:
             if (!nxt.is_lfb || nxt.addr_dw != sys_dw) {
                 fail("Illegal write-combining across distinct doublewords or non-LFB window!");
             }
-            if ((accum_be & nxt.be) != 0) {
-                fail("Illegal write-combining across overlapping byte lanes!");
-            }
             if ((~sys_be & nxt.be) != 0) {
                 fail("Posted write BE on clk_sys missing expected coalesced lanes!");
             }
             accum_be    |= nxt.be;
-            accum_wdata |= (nxt.wdata & be64_mask(nxt.be));
+            accum_wdata  = apply_be64(accum_wdata, nxt.wdata, nxt.be);
             last_seq     = nxt.seq;
             merged_cnt++;
             pending_pws_.pop_front();
         }
 
-        const uint64_t mask = be64_mask(sys_be);
         if ((sys_wdata & mask) != (accum_wdata & mask)) {
             std::fprintf(stderr, "FAIL [%s]: Posted write data mismatch addr_dw=0x%x be=0x%02x got=0x%016llx exp=0x%016llx\n",
                          cfg_.name, sys_dw, sys_be,
@@ -1562,6 +1610,27 @@ private:
         uint32_t addr  = (fast_mmio ? 0x4000U : 0x0000U) | (idx << 3);
         uint8_t  be    = static_cast<uint8_t>(1 + rng_.range(255));
         uint64_t wd    = rng_.next();
+
+        // Keep per-lane byte values distinct across in-flight writes to the same DW so
+        // consume_sys_posted_write's prefix-match scoreboard is unambiguously 1:1.
+        for (int lane = 0; lane < 8; lane++) {
+            uint8_t bval = static_cast<uint8_t>((wd >> (lane * 8)) & 0xFFU);
+            bool clash = true;
+            while (clash) {
+                clash = false;
+                for (const auto& pw : pending_pws_) {
+                    if (pw.addr_dw == (addr >> 3) && ((pw.be >> lane) & 1U)) {
+                        uint8_t pval = static_cast<uint8_t>((pw.wdata >> (lane * 8)) & 0xFFU);
+                        if (bval == pval) {
+                            bval = static_cast<uint8_t>(bval + 1U);
+                            clash = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            wd = (wd & ~(0xFFULL << (lane * 8))) | (static_cast<uint64_t>(bval) << (lane * 8));
+        }
 
         pci_cur_we_       = true;
         pci_cur_addr_     = addr;
@@ -2298,12 +2367,12 @@ int main(int argc, char** argv) {
         {"wc_100.0MHz_p1337_arb",  100.0000000, 1337.0, 3117.0, false},
         {"wc_133.33MHz_p3749_pipe",133.3333333, 3749.0, 2801.0, true},
     };
-    std::printf("=== BeBox Directed 64-Bit Write-Combining & 16-Byte LFB Read-Cache Verification ===\n");
+    std::printf("=== BeBox Directed 64-Bit Write-Combining & 4x64-Byte LFB Read-Cache Verification ===\n");
     for (const auto& sc : wc_lfb_sweeps) {
         MultiClockHarness harness(sc, seed);
         seed += 0x0123456789ABCDEFULL;
         harness.run_wc_and_lfb_cache_test();
-        std::printf("PASS %-22s | 2x32b=2->1 | 4x16b=4->1 | 8x8b=8->1 | non-LFB/overlap safe | 32B RMW: 30/32 LFB$ hits + 32->4 WC writes + I/O inv\n",
+        std::printf("PASS %-22s | 2x32b=2->1 | 4x16b=4->1 | 8x8b=8->1 | ovw=3->1 | 32B RMW: 31/32 LFB$ hits + 32->4 WC + 4-way + I/O inv\n",
                     sc.name);
     }
     std::printf("=== ALL %zu DIRECTED WC + LFB CACHE MULTI-CLOCK RUNS PASSED (random sweep WC merges=%llu) ===\n",
