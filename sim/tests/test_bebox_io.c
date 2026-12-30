@@ -151,11 +151,10 @@ static __attribute__((noinline, minsize)) void puthex(uint32_t v) {
 }
 
 static __attribute__((noinline, noreturn, minsize)) void fail_io(uint32_t code, uint32_t got) {
-    puts_com4("\n[IO_TEST] FAIL code=0x");
+    putc_com4('F');
     puthex(code);
-    puts_com4(" got=0x");
+    putc_com4(':');
     puthex(got);
-    puts_com4("\n");
     out8(0x0C00, 0xEE);
     for (;;) {}
 }
@@ -413,10 +412,11 @@ static inline void run_svga_bitblt_tests(void) {
         0x00, 0x11, 0x10, 0x22, 0x12, 0x33, 0x14, 0x44,
         0x01, 0xAA, 0x11, 0xBB, 0x13, 0xCC, 0x15, 0xDD
     };
-    for (uint32_t i = 0; i < 9U; i++) vram[0x105000U + i] = glyph[i];
+    volatile uint8_t *v5 = vram + 0x105000U;
+    for (uint32_t i = 0; i < 9U; i++) v5[i] = glyph[i];
     fill_vram(0x105200U, 96U,  0x99U);
     fill_vram(0x105400U, 288U, 0x77U);
-    for (uint32_t i = 0; i < 96U; i++) vram[0x105600U + i] = (uint8_t)(0x40U + (i & 31U));
+    for (uint32_t i = 0; i < 96U; i++) v5[0x600U + i] = (uint8_t)(0x40U + (i & 31U));
 
     vga_idx_wr(0x03CE, 0x00, 0x24U);
     vga_idx_wr(0x03CE, 0x01, 0xE7U);
@@ -433,16 +433,28 @@ static inline void run_svga_bitblt_tests(void) {
             uint32_t b = c - 1U;
             exp80 = ((glyph[r * 3U + (b >> 3)] >> (7U - (b & 7U))) & 1U) ? 0xE7U : 0x24U;
         }
-        chk_byte(0x787, i, exp80, vram[0x105200U + i]);
+        chk_byte(0x787, i, exp80, v5[0x200U + i]);
 
         if (c < 24U) {
             uint8_t mb = (glyph[r * 3U + (c >> 3)] >> (7U - (c & 7U))) & 1U;
-            chk_byte(0x788, i, mb ? 0x5EU : (uint8_t)(0x40U + c), vram[0x105600U + i]);
+            chk_byte(0x788, i, mb ? 0x5EU : (uint8_t)(0x40U + c), v5[0x600U + i]);
             uint32_t exp32 = (c < 19U) ? (mb ? 0xAABBCCDDU : 0x11223344U) : 0x77777777U;
-            uint32_t got32 = *(volatile uint32_t *)(0xC0105400U + r * 96U + c * 4U);
+            uint32_t got32 = *(volatile uint32_t *)(v5 + 0x400U + r * 96U + c * 4U);
             if (got32 != exp32) fail_io(0x789, got32);
         }
     }
+
+    // 4b. 8x8 mono transp pattern (0xC8), narrow unaligned glyph (0x88), binary RMW XOR (0x59) + LFB WC overwrite
+    fill_vram(0x105800U, 304U, 0x33U);
+    vga_idx_wr(0x03CE, 0x01, 0xB7U);
+    blt_copy(0x105000U, 0x105803U, 13U, 4U, 8U, 32U, 0xC8U);
+    blt_copy(0x105000U, 0x105905U, 5U, 3U, 3U, 16U, 0x88U);
+    for (uint32_t i = 0; i < 64U; i++) v5[0xC00U + i] = (uint8_t)(0x20U + i);
+    (void)blt_exec(0x100000U, 0x105C03U, 19U, 2U, 32U, 32U, 0x00U, 0x59U, 0U);
+    if (v5[0xC00U] != 0x20U || v5[0xC03U] != (uint8_t)(0x23U ^ vram[0x100000U])) fail_io(0x78CU, v5[0xC03U]);
+    v5[0xC00U] = 0x12U; v5[0xC00U] = 0xABU; v5[0xC01U] = 0xCDU;
+    sync_mem();
+    if ((*(volatile uint32_t *)(v5 + 0xC00U) >> 8) != 0xABCD22U) fail_io(0x78DU, *(volatile uint32_t *)(v5 + 0xC00U));
 
     // 5. Throughput benchmark during active 640x480x32 scanout (4KB copy, 2KB ~D, 2KB 32-bpp mono)
     while ((in8(0x03DA) & 0x08U) != 0U) {}
@@ -450,9 +462,8 @@ static inline void run_svga_bitblt_tests(void) {
     tbs[0] = blt_exec(0x100000U, 0x108000U, 504U, 8U, 512U, 512U, 0x00U, 0x0DU, 0U);
     tbs[1] = blt_exec(0U,        0x108000U, 504U, 4U, 512U, 512U, 0x00U, 0x0BU, 0U);
     tbs[2] = blt_exec(0x100000U, 0x10A000U, 512U, 4U, 16U,  512U, 0xB0U, 0x0DU, 0U);
-    puts_com4("(BLT");
+    putc_com4('B');
     for (uint32_t k = 0; k < 3U; k++) { putc_com4(' '); puthex(tbs[k]); }
-    puts_com4(") ");
 }
 
 static __attribute__((noinline, minsize)) void setup_isa_dma2(uint8_t ch, uint8_t mode, uint32_t pci_addr, uint16_t len_bytes, int unmask) {
@@ -775,14 +786,12 @@ __attribute__((minsize)) void c_io_main(void) {
     uint8_t boot_stage = is_warm ? cmos_read(64) : 0U;
 
     if (boot_stage == 1U) {
-        puts_com4("[IO] B2\n");
         verify_cmos_block(0x900);
         chk_rtc_warm_bin(0x907);
         arm_warm_reboot_spin(2U, 0x80021122U, 0x80033344U, 0x80015566U, 0x11110001U, 0x72U, 0x908U, 0x5A5A0000U);
     }
 
     if (boot_stage == 2U) {
-        puts_com4("[IO] B3 ");
         verify_cmos_block(0x910);
         chk_rtc_warm_bin(0x917);
         verify_scsi_ptrs_zero(0x950);
@@ -790,12 +799,11 @@ __attribute__((minsize)) void c_io_main(void) {
         run_sound_c_playback(0x73, 0x74, 0x920);
         run_r3_kbd_pic_test();
         run_soft_reboot_8042_pic_test();
-        puts_com4("OK\n");
+        putc_com4('.');
         arm_warm_reboot_spin(3U, 0x800299AAU, 0x8003BBCCU, 0x80017788U, 0x22220002U, 0x75U, 0x988U, 0xA5A50000U);
     }
 
     if (boot_stage == 3U) {
-        puts_com4("[IO] B4\n");
         verify_cmos_block(0x990);
         verify_scsi_ptrs_zero(0x9A0);
         verify_l2_sentinels(0x22220002U, 0, 0x9D0);
@@ -815,7 +823,6 @@ __attribute__((minsize)) void c_io_main(void) {
         static const uint8_t exp_ms_msf[12] = {0, 10, 1, 3, 0, 0x14, 3, 0, 0, 0, 12, 51};
         static const uint8_t cdb_cap10[10]  = {0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0};
         static const uint8_t cdb_rd_t3[10]  = {0x28, 0, 0, 0, 0x03, 0x21, 0, 0, 2, 0};
-        puts_com4("[IO] B5 ");
         verify_cmos_block(0x9F0);
         chk_cmos_extra(0x9F4);
         static const uint8_t exp_b5[] = {1U, 0U, 5U, 0U, 64U, 4U, 11U, 2U, 9U, 0x26U};
@@ -834,7 +841,7 @@ __attribute__((minsize)) void c_io_main(void) {
             uint8_t exp = (i >= 32U && i < 36U) ? (uint8_t)bfs_sig[i - 32U] : ov_pat_byte(i);
             chk_byte(0x9FC, i, exp, rb[i]);
         }
-        puts_com4("OK\n[IO_TEST] ALL I/O TESTS PASSED!\n");
+        puts_com4("PASS\n");
         out8(0x0C00, 0xA5);
         for (;;) {}
     }
@@ -850,10 +857,10 @@ __attribute__((minsize)) void c_io_main(void) {
         if ((uint32_t)(tb_read() - tb_w) > 64U) fail_io(0x1F1, tb_w);
     }
 
-    puts_com4("[IO] Start\n");
+    puts_com4("[IO]0");
     scsi_host_init();
 
-    puts_com4("  1.Mode ");
+
     volatile uint8_t *mbuf = (volatile uint8_t *)0x00020000U;
     for (int i = 0; i < 128; i++) mbuf[i] = 0xCC;
 
@@ -884,7 +891,7 @@ __attribute__((minsize)) void c_io_main(void) {
     static const uint8_t cdb_sense[6] = {0x03, 0x00, 0x00, 0x00, 18, 0x00};
     scsi0_rd6(cdb_sense, 18, 0x20D);
     if (mbuf[2] != 0x05 || mbuf[12] != 0x24) fail_io(0x20E, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
-    puts_com4("OK\n  2.HDD ");
+
     volatile uint8_t *wbuf  = (volatile uint8_t *)0x00030000U;
     volatile uint8_t *rbuf  = (volatile uint8_t *)0x00031000U;
     volatile uint8_t *cdbuf = (volatile uint8_t *)0x00032000U;
@@ -922,7 +929,7 @@ __attribute__((minsize)) void c_io_main(void) {
     scsi_chk(0, cdb_oob, 10, (void *)rbuf, 512, 0, 0x02, 0x30A);
     scsi0_rd6(cdb_sense, 18, 0x30B);
     if (mbuf[2] != 0x05 || mbuf[12] != 0x21) fail_io(0x30C, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
-    puts_com4("OK\n  3.CD ");
+
     static const uint8_t cdb_tur[6]   = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     static const uint8_t cdb_inq[6]   = {0x12, 0x00, 0x00, 0x00, 36,   0x00};
     static const uint8_t cdb_eject[6] = {0x1B, 0x00, 0x00, 0x00, 0x02, 0x00};
@@ -933,13 +940,21 @@ __attribute__((minsize)) void c_io_main(void) {
     scsi_nd6(3, cdb_eject, 0x00, 0x402);
     scsi_rd_mbuf(3, cdb_inq, 6, 36, 0x403);
     if (mbuf[0] != 0x05) fail_io(0x403, mbuf[0]);
+    // Unaligned (+2) non-multiple-of-4 (35B) 53C810 PH_DATA_IN partial-dword lead + tail flush
+    {
+        static const uint8_t cdb_i35[6] = {0x12, 0, 0, 0, 35, 0};
+        volatile uint32_t *u32 = (volatile uint32_t *)0x00020100U;
+        for (uint32_t i = 0; i < 10U; i++) u32[i] = 0xAAAAAAAAU;
+        sync_mem();
+        scsi_chk(3, cdb_i35, 6, (void *)0x00020102U, 35, 0, 0x00, 0x40A);
+    }
     scsi_nd6(3, cdb_tur,   0x02, 0x404);
     scsi_rd_mbuf(3, cdb_sense, 6, 18, 0x405);
     if (mbuf[2] != 0x02 || mbuf[12] != 0x3A) fail_io(0x406, ((uint32_t)mbuf[2] << 8) | mbuf[12]);
     scsi_nd6(3, cdb_spin,  0x02, 0x407);
     scsi_nd6(3, cdb_load,  0x00, 0x408);
     scsi_nd6(3, cdb_tur,   0x00, 0x409);
-    puts_com4("OK\n  4.ISA ");
+
     if ((in8(0x01F7) | in8(0x0177) | in8(0x0376)) != 0x00U) fail_io(0x501, in8(0x01F7));
 
     // FDC LOCK (0x94) -> 0x10 and DUMPREG (0x0E) -> 10 bytes with byte 7 bit 6 = 1
@@ -1012,7 +1027,7 @@ __attribute__((minsize)) void c_io_main(void) {
     // 5. Full-Duplex CS4231A Playback (DMA 6) + Post-Mix Capture (DMA 7)
     //    Under Concurrent NCR 53C810 SCSI DMA Contention
     // -----------------------------------------------------------------------
-    puts_com4("  5.FDX ");
+
     volatile int16_t *play_fd = (volatile int16_t *)0x00041000U;
     volatile int16_t *cap_fd  = (volatile int16_t *)0x00042000U;
     for (int f = 0; f < 32; f++) {
@@ -1048,7 +1063,7 @@ __attribute__((minsize)) void c_io_main(void) {
     wss_write(24, 0x00);
     if ((in8(0x00D0) & 0x08U) == 0) fail_io(0x604, 0);
     if (cap_fd[12] < 12000 || cap_fd[13] > -9000) fail_io(0x605, (uint16_t)cap_fd[12]);
-    puts_com4("OK\n  6.CDDA ");
+
     static const uint8_t cdb_toc_lba[10] = {0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 28, 0x00};
     scsi_rd_mbuf(3, cdb_toc_lba, 10, 28, 0x701);
     if (mbuf[1] != 26 || mbuf[2] != 1 || mbuf[3] != 2 || mbuf[13] != 0x10 || mbuf[14] != 2 || mbuf[18] != 0x08)
@@ -1168,7 +1183,7 @@ __attribute__((minsize)) void c_io_main(void) {
     // -----------------------------------------------------------------------
     // 7. Cirrus CL-GD5434 32-bpp TrueColor Pitch (16B CR13) & 32x32 HW Cursor
     // -----------------------------------------------------------------------
-    puts_com4("  7.SVGA ");
+
     svga_enable_640x480x32();
 
     // Write distinct B,G,R,A pixels on row 0 (offset 0 & 1320), row 1 (offset 2560), and blue backdrop under cursor
@@ -1205,14 +1220,13 @@ __attribute__((minsize)) void c_io_main(void) {
         while ((in8(0x03DA) & 0x08U) == 0) {}
     }
     run_svga_bitblt_tests();
-    puts_com4("OK\n");
 
     // -----------------------------------------------------------------------
     // 8. Pre-Warm-Reset sound.c Multi-Buffer CS4231A Playback
     // -----------------------------------------------------------------------
-    puts_com4("  8.WSS ");
+
     run_sound_c_playback(0x62, 0x63, 0x800);
-    puts_com4("OK\n  9.CMOS\n");
+
     {
         uint32_t sum = 0;
         for (uint8_t i = 14; i <= 62; i++) {

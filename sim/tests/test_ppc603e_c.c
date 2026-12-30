@@ -77,6 +77,164 @@ static void test_unaligned_mem(void) {
     if (p[5] != 0xA5 || p[10] != 0xAA) fail(0x2021);
 }
 
+// 2b. Test Store-Buffer DW forwarding, partial-store fallback, and 2-stage MEM2 slow-load formatting
+static void test_sb_fwd_and_mem2_align(void) {
+    volatile uint8_t *base = (volatile uint8_t *)0x00053000U;
+    volatile uint8_t *other = (volatile uint8_t *)0x00053100U;
+
+    // Seed 64-bit DW at base[0..7] with known distinct bytes and ensure cached & committed
+    static const uint8_t seed[8] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    for (int i = 0; i < 8; i++) base[i] = seed[i];
+    __asm__ volatile ("sync" ::: "memory");
+    volatile uint32_t warm = *(volatile uint32_t *)base;
+    (void)warm;
+
+    // Full-word stw followed immediately by lwz/lhz/lbz within same DW (hits SB forward)
+    uint32_t r_w, r_h, r_b;
+    __asm__ volatile (
+        "stw %3, 0(%4)\n\t"
+        "lwz %0, 0(%4)\n\t"
+        "lhz %1, 2(%4)\n\t"
+        "lbz %2, 1(%4)\n\t"
+        : "=&r"(r_w), "=&r"(r_h), "=&r"(r_b)
+        : "r"(0xDEADBEEFU), "b"(base)
+        : "memory"
+    );
+    if (r_w != 0xDEADBEEFU) fail(0x2101);
+    if (r_h != 0x0000BEEFU) fail(0x2102);
+    if (r_b != 0x000000ADU) fail(0x2103);
+
+    // Lower word stw followed immediately by lwz/lhz/lbz
+    __asm__ volatile (
+        "stw %3, 4(%4)\n\t"
+        "lwz %0, 4(%4)\n\t"
+        "lhz %1, 4(%4)\n\t"
+        "lbz %2, 7(%4)\n\t"
+        : "=&r"(r_w), "=&r"(r_h), "=&r"(r_b)
+        : "r"(0xCAFEBABEU), "b"(base)
+        : "memory"
+    );
+    if (r_w != 0xCAFEBABEU) fail(0x2104);
+    if (r_h != 0x0000CAFEU) fail(0x2105);
+    if (r_b != 0x000000BEU) fail(0x2106);
+
+    // Partial stb followed immediately by wider lwz covering unwritten bytes (must fall back to DC_WAIT_SB)
+    for (int i = 0; i < 8; i++) base[i] = seed[i];
+    __asm__ volatile ("sync" ::: "memory");
+    warm = *(volatile uint32_t *)base;
+    __asm__ volatile (
+        "stb %1, 1(%2)\n\t"
+        "lwz %0, 0(%2)\n\t"
+        : "=&r"(r_w)
+        : "r"(0xAAU), "b"(base)
+        : "memory"
+    );
+    if (r_w != 0x11AA3344U) fail(0x2107);
+
+    // Partial sth at +6 followed immediately by wider lwz at +4
+    __asm__ volatile (
+        "sth %1, 6(%2)\n\t"
+        "lwz %0, 4(%2)\n\t"
+        : "=&r"(r_w)
+        : "r"(0xBEEFU), "b"(base)
+        : "memory"
+    );
+    if (r_w != 0x5566BEEFU) fail(0x2108);
+
+    // Upper word stw followed immediately by unaligned lwz spanning into lower word (+2..+5)
+    __asm__ volatile (
+        "stw %1, 0(%2)\n\t"
+        "lwz %0, 2(%2)\n\t"
+        : "=&r"(r_w)
+        : "r"(0x12345678U), "b"(base)
+        : "memory"
+    );
+    if (r_w != 0x56785566U) fail(0x2109);
+
+    // Back-to-back partial stores to different lanes of same DW (with prior store to busy SB drain)
+    for (int i = 0; i < 8; i++) base[i] = seed[i];
+    __asm__ volatile ("sync" ::: "memory");
+    warm = *(volatile uint32_t *)base;
+    __asm__ volatile (
+        "stw %1, 0(%3)\n\t"
+        "stb %2, 0(%4)\n\t"
+        "stb %5, 3(%4)\n\t"
+        "lwz %0, 0(%4)\n\t"
+        : "=&r"(r_w)
+        : "r"(0x99887766U), "r"(0xF1U), "b"(other), "b"(base), "r"(0xE2U)
+        : "memory"
+    );
+    if (r_w != 0xF12233E2U) fail(0x210A);
+
+    // Same-DW multi-entry overwrite: older entry covers byte 1, newer overwrites byte 1, read whole word
+    for (int i = 0; i < 8; i++) base[i] = seed[i];
+    __asm__ volatile ("sync" ::: "memory");
+    warm = *(volatile uint32_t *)base;
+    __asm__ volatile (
+        "stw %1, 8(%3)\n\t"
+        "stb %2, 1(%4)\n\t"
+        "stb %5, 1(%4)\n\t"
+        "lwz %0, 0(%4)\n\t"
+        : "=&r"(r_w)
+        : "r"(0x44556677U), "r"(0x33U), "b"(other), "b"(base), "r"(0xCCU)
+        : "memory"
+    );
+    if (r_w != 0x11CC3344U) fail(0x210B);
+
+    // Two partial stores covering distinct halves of same DW while SB drains, then lhz/lwz across both
+    for (int i = 0; i < 8; i++) base[i] = seed[i];
+    __asm__ volatile ("sync" ::: "memory");
+    warm = *(volatile uint32_t *)base;
+    __asm__ volatile (
+        "stw %1, 16(%3)\n\t"
+        "sth %2, 4(%4)\n\t"
+        "sth %5, 6(%4)\n\t"
+        "lwz %0, 4(%4)\n\t"
+        : "=&r"(r_w)
+        : "r"(0x01020304U), "r"(0xA1B2U), "b"(other), "b"(base), "r"(0xC3D4U)
+        : "memory"
+    );
+    if (r_w != 0xA1B2C3D4U) fail(0x210C);
+
+    // Unaligned & byte-reversed MEM2 slow-load formatting (lha, lhbrx, lwbrx) w/ immediate EX use + WB
+    for (int i = 0; i < 16; i++) base[i] = (uint8_t)((i & 1) ? (0x80 + i) : (0x10 + i));
+    __asm__ volatile ("sync" ::: "memory");
+
+    for (int off = 0; off < 9; off++) {
+        uint8_t b0 = base[off], b1 = base[off + 1], b2 = base[off + 2], b3 = base[off + 3];
+        int32_t exp_lha = (int32_t)(int16_t)(((uint16_t)b0 << 8) | b1);
+        uint32_t exp_lhbrx = ((uint32_t)b1 << 8) | b0;
+        uint32_t exp_lwbrx = ((uint32_t)b3 << 24) | ((uint32_t)b2 << 16) | ((uint32_t)b1 << 8) | b0;
+        int32_t g_lha_imm, g_lha_wb;
+        uint32_t g_lhb_imm, g_lwb_imm, g_lwb_wb;
+        volatile uint8_t *pa = base + off;
+        __asm__ volatile (
+            "lha %0, 0(%2)\n\t"
+            "addi %0, %0, 1\n\t"
+            "lha %1, 0(%2)\n\t"
+            "nop\n\t"
+            : "=&r"(g_lha_imm), "=&r"(g_lha_wb)
+            : "b"(pa)
+        );
+        if (g_lha_imm != (exp_lha + 1)) fail(0x2120 + off);
+        if (g_lha_wb != exp_lha) fail(0x2130 + off);
+
+        __asm__ volatile (
+            "lhbrx %0, 0, %3\n\t"
+            "addi %0, %0, 3\n\t"
+            "lwbrx %1, 0, %3\n\t"
+            "addi %1, %1, 5\n\t"
+            "lwbrx %2, 0, %3\n\t"
+            "nop\n\t"
+            : "=&r"(g_lhb_imm), "=&r"(g_lwb_imm), "=&r"(g_lwb_wb)
+            : "r"(pa)
+        );
+        if (g_lhb_imm != (exp_lhbrx + 3U)) fail(0x2140 + off);
+        if (g_lwb_imm != (exp_lwbrx + 5U)) fail(0x2150 + off);
+        if (g_lwb_wb != exp_lwbrx) fail(0x2160 + off);
+    }
+}
+
 // 3. Test IEEE-754 Single & Double FPU (fadd, fsub, fmul, fdiv, fmadd, fcmpu, fctiwz, lfs/stfs)
 __attribute__((noinline))
 static double fp_fma(double a, double c, double b) {
@@ -144,6 +302,10 @@ void c_main(void) {
 
     puts_uart("  3. Unaligned Big-Endian loads & stores... ");
     test_unaligned_mem();
+    puts_uart("OK\n");
+
+    puts_uart("  3b. SB DW forward, partial fallback & MEM2 align... ");
+    test_sb_fwd_and_mem2_align();
     puts_uart("OK\n");
 
     puts_uart("  4. Byte-reversed PCI ops & dcbz... ");

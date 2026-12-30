@@ -527,6 +527,19 @@ int main(int argc, char **argv) {
     uint32_t prev_c0_exc = 0, prev_c1_exc = 0;
     uint64_t exc_0300 = 0, exc_0400 = 0, exc_0500 = 0, exc_0700 = 0, exc_0900 = 0, exc_tlb = 0;
 
+    int      com4_tx_bytes = 0;
+    int      uart_txd_fall = 0;
+    int      uart_txd_rise = 0;
+    uint8_t  prev_uart_txd = 1;
+    std::string com4_first_chars;
+    std::string uart_rx_decoded;
+    int      uart_rx_st    = 0;
+    int      uart_rx_cnt   = 0;
+    int      uart_rx_bit   = 0;
+    uint8_t  uart_rx_byte  = 0;
+    int      uart_rx_ferr  = 0;
+    const int uart_bit_cyc = 96; // VERILATOR !SIM_REAL_BAUD: ref_clk_ce=1, 16 * divisor(6) = 96 clk_sys/bit (8N1)
+
     for (uint64_t cyc = 0; cyc < max_cycles; cyc++) {
         cur_sys_cyc = cyc;
 
@@ -689,8 +702,37 @@ int main(int argc, char **argv) {
 
             if (sys_rise) {
                 if (top->dbg_com4_tx_valid) {
-                    putchar((char)top->dbg_com4_tx_byte);
+                    char ch = (char)top->dbg_com4_tx_byte;
+                    putchar(ch);
                     fflush(stdout);
+                    com4_tx_bytes++;
+                    if (com4_first_chars.size() < 32) com4_first_chars.push_back(ch);
+                }
+                if (selftest_mode && !top->mach_rst_out) {
+                    uint8_t txd = (uint8_t)(top->uart_txd & 1);
+                    if (prev_uart_txd && !txd) uart_txd_fall++;
+                    if (!prev_uart_txd && txd) uart_txd_rise++;
+                    prev_uart_txd = txd;
+                    // Decode 8N1 frames on physical uart_txd pin from shared uart_wire_phy (COM4)
+                    if (uart_rx_st == 0) {
+                        if (!txd) { uart_rx_st = 1; uart_rx_cnt = uart_bit_cyc / 2; uart_rx_bit = 0; uart_rx_byte = 0; }
+                    } else if (--uart_rx_cnt <= 0) {
+                        if (uart_rx_st == 1) {
+                            if (!txd) { uart_rx_st = 2; uart_rx_cnt = uart_bit_cyc; }
+                            else      { uart_rx_st = 0; }
+                        } else if (uart_rx_st == 2) {
+                            uart_rx_byte |= (uint8_t)(txd << uart_rx_bit);
+                            if (++uart_rx_bit == 8) uart_rx_st = 3;
+                            uart_rx_cnt = uart_bit_cyc;
+                        } else {
+                            if (!txd) uart_rx_ferr++;
+                            else if (uart_rx_decoded.size() < 16) uart_rx_decoded.push_back((char)uart_rx_byte);
+                            uart_rx_st = 0;
+                        }
+                    }
+                } else {
+                    prev_uart_txd = (uint8_t)(top->uart_txd & 1);
+                    uart_rx_st = 0;
                 }
 
                 if ((int16_t)top->audio_l != 0 && (int16_t)top->audio_r != 0) {
@@ -798,19 +840,81 @@ int main(int argc, char **argv) {
                             top->cfg_nvram_save  = 1;
                             nvram_save_btn_hold  = 8;
                         } else if (prev_blink == 0xA5 || prev_blink == 0xEE) {
+                            // Verify Wave-2 SVGA BitBLT (0xC8, narrow 0x88, RMW XOR 0x59), LFB WC overwrite, & 53C810 unaligned 35B PH_DATA_IN
+                            bool ext_qa_ok = (prev_blink == 0xA5);
+                            if (ext_qa_ok) {
+                                static const uint8_t glyph[9] = {0xA5, 0x3C, 0xF0, 0x5A, 0xC3, 0x0F, 0x81, 0x42, 0xAA};
+                                for (uint32_t i = 0; i < 128U && ext_qa_ok; i++) {
+                                    uint32_t r = i >> 5, c = i & 31U;
+                                    uint8_t exp = (c >= 3U && c < 16U && ((glyph[r] >> (7U - ((c - 3U) & 7U))) & 1U)) ? 0xB7U : 0x33U;
+                                    uint8_t got = g_vram[0x105800U + i];
+                                    if (got != exp) {
+                                        fprintf(stderr, "\n[tb_bebox_full] SVGA 0xC8 FAIL i=%u exp=0x%02x got=0x%02x\n", i, exp, got);
+                                        ext_qa_ok = false;
+                                    }
+                                }
+                                for (uint32_t i = 0; i < 48U && ext_qa_ok; i++) {
+                                    uint32_t r = i >> 4, c = i & 15U;
+                                    // CL-GD5434 color-expand packs monochrome source rows to ceil((w + clip) / 8) = 1B/row here
+                                    uint8_t exp = (c >= 5U && c < 10U && ((glyph[r] >> (7U - (c - 5U))) & 1U)) ? 0xB7U : 0x33U;
+                                    uint8_t got = g_vram[0x105900U + i];
+                                    if (got != exp) {
+                                        fprintf(stderr, "\n[tb_bebox_full] SVGA narrow 0x88 FAIL i=%u exp=0x%02x got=0x%02x\n", i, exp, got);
+                                        ext_qa_ok = false;
+                                    }
+                                }
+                                for (uint32_t i = 0; i < 64U && ext_qa_ok; i++) {
+                                    uint32_t c = i & 31U;
+                                    uint8_t exp = (uint8_t)(0x20U + i);
+                                    if (c >= 3U && c < 22U) exp ^= g_vram[0x100000U + (i & 32U) + (c - 3U)];
+                                    if (i == 0U) exp = 0xABU;
+                                    if (i == 1U) exp = 0xCDU;
+                                    uint8_t got = g_vram[0x105C00U + i];
+                                    if (got != exp) {
+                                        fprintf(stderr, "\n[tb_bebox_full] SVGA RMW 0x59 / LFB WC FAIL i=%u exp=0x%02x got=0x%02x\n", i, exp, got);
+                                        ext_qa_ok = false;
+                                    }
+                                }
+                                static const uint8_t exp_inq35[35] = {
+                                    0x05, 0x80, 0x02, 0x02, 31, 0, 0, 0x10,
+                                    'T','O','S','H','I','B','A',' ',
+                                    'C','D','-','R','O','M',' ','X',
+                                    'M','-','3','7','0','1','T','A',
+                                    '1','.','0'
+                                };
+                                if (ext_qa_ok && (g_dram[0x00020101U] != 0xAAU || g_dram[0x00020125U] != 0xAAU)) {
+                                    fprintf(stderr, "\n[tb_bebox_full] 53C810 unaligned 35B GUARD FAIL pre=0x%02x post=0x%02x\n",
+                                            g_dram[0x00020101U], g_dram[0x00020125U]);
+                                    ext_qa_ok = false;
+                                }
+                                for (uint32_t i = 0; i < 35U && ext_qa_ok; i++) {
+                                    uint8_t got = g_dram[0x00020102U + i];
+                                    if (got != exp_inq35[i]) {
+                                        fprintf(stderr, "\n[tb_bebox_full] 53C810 unaligned 35B DATA FAIL i=%u exp=0x%02x got=0x%02x\n",
+                                                i, exp_inq35[i], got);
+                                        ext_qa_ok = false;
+                                    }
+                                }
+                            }
+                            bool uart_phy_ok = (com4_tx_bytes >= 8) && (uart_txd_fall >= 8) &&
+                                               (uart_txd_rise >= 8) && (uart_rx_ferr == 0) &&
+                                               (uart_rx_decoded.size() >= 4) &&
+                                               (com4_first_chars.rfind(uart_rx_decoded.substr(0, 4), 0) == 0);
                             bool ok = (prev_blink == 0xA5) && (audio_nz_samples > 0) &&
                                       saw_pre_aud_ok && saw_post_aud_ok &&
                                       saw_soft_reset && saw_osd_warm_rst && saw_osd_warm_rst_2 &&
                                       saw_soft_reboot_ms && saw_nvram_autosave && saw_nvram_cold_reload &&
-                                      (ddr_busy_stalls > 0);
+                                      uart_phy_ok && ext_qa_ok && (ddr_busy_stalls > 0);
                             printf("[tb_bebox_full] SELFTEST %s (sys_cyc=%llu, cpu_cyc=%llu, audio_nz=%d, "
-                                   "ddr_stalls=%llu, ddr_rd_beats=%llu/%llu, warm_rsts=%d, pre_aud=%d, post_aud=%d)\n",
+                                   "ddr_stalls=%llu, ddr_rd_beats=%llu/%llu, warm_rsts=%d, pre_aud=%d, post_aud=%d, "
+                                   "uart_phy=%d fall=%d ferr=%d dec=\"%s\" ext_qa=%d)\n",
                                    ok ? "PASSED" : "FAILED", (unsigned long long)cyc,
                                    (unsigned long long)(cyc * 3ULL), audio_nz_samples,
                                    (unsigned long long)ddr_busy_stalls,
                                    (unsigned long long)ddr_rd_beats_ret,
                                    (unsigned long long)ddr_rd_beats_acc,
-                                   warm_rst_transitions, (int)saw_pre_aud_ok, (int)saw_post_aud_ok);
+                                   warm_rst_transitions, (int)saw_pre_aud_ok, (int)saw_post_aud_ok,
+                                   (int)uart_phy_ok, uart_txd_fall, uart_rx_ferr, uart_rx_decoded.c_str(), (int)ext_qa_ok);
                             if (!ok) {
                                 delete top;
                                 return 1;
