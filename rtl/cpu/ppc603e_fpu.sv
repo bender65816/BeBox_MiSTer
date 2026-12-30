@@ -547,27 +547,19 @@ module ppc603e_fpu
     wire  [54:0] fp_add_lo55 = shared_sum55;
     wire  [53:0] fp_add_hi54 = shared_sum55[53:0];
 
-    // Fast operations skipping directly FP_IDLE -> FP_FINISH (fmr/fabs/fnabs/fneg/fsel/FPSCR)
-    wire [5:0] in_opcd  = insn[31:26];
-    wire [4:0] in_frd   = insn[25:21];
-    wire [9:0] in_xo10  = insn[10:1];
-    wire [4:0] in_xo5   = insn[5:1];
-    wire       in_rc    = insn[0];
-    wire       in_op63  = (in_opcd == 6'd63);
-    wire       in_aform = (in_opcd == 6'd59) || (in_op63 && in_xo10[4]);
-
-    wire is_fast_op = (in_op63 && !in_aform && (
-        in_xo10 == 10'd38  || // mtfsb1
-        in_xo10 == 10'd40  || // fneg
-        in_xo10 == 10'd64  || // mcrfs
-        in_xo10 == 10'd70  || // mtfsb0
-        in_xo10 == 10'd72  || // fmr
-        in_xo10 == 10'd134 || // mtfsfi
-        in_xo10 == 10'd136 || // fnabs
-        in_xo10 == 10'd264 || // fabs
-        in_xo10 == 10'd583 || // mffs
-        in_xo10 == 10'd711    // mtfsf
-    )) || (in_op63 && in_aform && in_xo5 == 5'd23); // fsel
+    // Fast registered operations committing from FP_UNPACK1 -> FP_FINISH (fmr/fabs/fnabs/fneg/fsel/FPSCR)
+    wire is_fast_op = (is_op63 && !is_aform && (
+        xo10 == 10'd38  || // mtfsb1
+        xo10 == 10'd40  || // fneg
+        xo10 == 10'd64  || // mcrfs
+        xo10 == 10'd70  || // mtfsb0
+        xo10 == 10'd72  || // fmr
+        xo10 == 10'd134 || // mtfsfi
+        xo10 == 10'd136 || // fnabs
+        xo10 == 10'd264 || // fabs
+        xo10 == 10'd583 || // mffs
+        xo10 == 10'd711    // mtfsf
+    )) || (is_op63 && is_aform && xo5 == 5'd23); // fsel
 
     fp_unpacked_t ua_in, ub_in;
     always_comb begin
@@ -581,72 +573,70 @@ module ppc603e_fpu
     logic  [3:0] fast_mcrfs_cr4;
 
     always_comb begin
-        logic [2:0]  crfd, crfs;
-        logic [31:0] nf, clr_mask;
-        logic [3:0]  imm;
-        logic [7:0]  fm;
-        logic        fra_ez, fra_em, fra_fnz;
-        logic        fast_is_fsel, fast_is_mffs, fast_sel_c, fast_fpr_sign;
+        fp_unpacked_t ua_c;
+        logic [2:0]   crfd, crfs;
+        logic [31:0]  nf, clr_mask;
+        logic [3:0]   imm;
+        logic [7:0]   fm;
+        logic         fast_is_fsel, fast_is_mffs, fast_sel_c, fast_fpr_sign;
 
         fast_fpr_we      = 1'b0;
         fast_fpscr_we    = 1'b0;
         fast_mcrfs_cr_we = 1'b0;
         fast_mcrfs_cr4   = 4'd0;
 
-        fra_ez       = (fra[62:52] == 11'd0);
-        fra_em       = (fra[62:52] == 11'h7FF);
-        fra_fnz      = (fra[51:0]  != 52'd0);
-        crfd         = insn[25:23];
-        crfs         = insn[20:18];
-        nf           = fpscr_in;
+        ua_c         = ua_in;
+        crfd         = insn_r[25:23];
+        crfs         = insn_r[20:18];
+        nf           = fpscr_r;
         clr_mask     = 32'd0;
-        imm          = insn[15:12];
-        fm           = insn[24:17];
-        fast_is_fsel = in_op63 && in_aform && (in_xo5 == 5'd23);
-        fast_is_mffs = in_op63 && !in_aform && (in_xo10 == 10'd583);
-        fast_sel_c   = fast_is_fsel && !(fra_em && fra_fnz) && ((fra_ez && !fra_fnz) || !fra[63]);
+        imm          = insn_r[15:12];
+        fm           = insn_r[24:17];
+        fast_is_fsel = is_op63 && is_aform && (xo5 == 5'd23);
+        fast_is_mffs = is_op63 && !is_aform && (xo10 == 10'd583);
+        fast_sel_c   = fast_is_fsel && (!ua_c.is_nan && (ua_c.is_zero || !ua_c.sign));
 
         if (fast_sel_c)
-            fast_fpr_sign = frc[63];
+            fast_fpr_sign = frc_r[63];
         else if (fast_is_fsel)
-            fast_fpr_sign = frb[63];
-        else if (in_xo10 == 10'd40)
-            fast_fpr_sign = ~frb[63];
-        else if (in_xo10 == 10'd136 || fast_is_mffs)
+            fast_fpr_sign = frb_r[63];
+        else if (xo10 == 10'd40)
+            fast_fpr_sign = ~frb_r[63];
+        else if (xo10 == 10'd136 || fast_is_mffs)
             fast_fpr_sign = 1'b1;
-        else if (in_xo10 == 10'd264)
+        else if (xo10 == 10'd264)
             fast_fpr_sign = 1'b0;
         else
-            fast_fpr_sign = frb[63];
+            fast_fpr_sign = frb_r[63];
 
         fast_fpr_val = {
             fast_fpr_sign,
-            fast_sel_c ? frc[62:32] : (fast_is_mffs ? 31'h7FFF_FFFF : frb[62:32]),
-            fast_sel_c ? frc[31:0]  : (fast_is_mffs ? fpscr_in      : frb[31:0])
+            fast_sel_c ? frc_r[62:32] : (fast_is_mffs ? 31'h7FFF_FFFF : frb_r[62:32]),
+            fast_sel_c ? frc_r[31:0]  : (fast_is_mffs ? fpscr_r       : frb_r[31:0])
         };
 
         if (fast_is_fsel) begin
             fast_fpr_we = 1'b1;
-        end else if (in_op63 && !in_aform) begin
-            unique case (in_xo10)
+        end else if (is_op63 && !is_aform) begin
+            unique case (xo10)
                 10'd40, 10'd72, 10'd136, 10'd264, 10'd583: begin // fneg/fmr/fnabs/fabs/mffs
                     fast_fpr_we = 1'b1;
                 end
 
                 10'd64: begin // mcrfs crfD, crfS
                     fast_mcrfs_cr_we = 1'b1;
-                    fast_mcrfs_cr4   = fpscr_in[(7 - crfs)*4 +: 4];
+                    fast_mcrfs_cr4   = fpscr_r[(7 - crfs)*4 +: 4];
                     clr_mask         = (32'hF << ((7 - crfs)*4)) & 32'h9FF8_0700;
-                    nf               = fpscr_in & ~clr_mask;
+                    nf               = fpscr_r & ~clr_mask;
                     fast_fpscr_we    = 1'b1;
                 end
 
                 10'd38, 10'd70: begin // mtfsb1 / mtfsb0 crbD
-                    if (in_frd != 5'd1 && in_frd != 5'd2) begin
-                        nf[31 - in_frd] = (in_xo10 == 10'd38);
+                    if (frd != 5'd1 && frd != 5'd2) begin
+                        nf[31 - frd] = (xo10 == 10'd38);
                     end
-                    if (in_xo10 == 10'd38 && in_frd >= 5'd3 && (31 - in_frd) >= 8 &&
-                        ((32'd1 << (31 - in_frd)) & 32'h3FF8_0700) != 0 && !fpscr_in[31 - in_frd])
+                    if (xo10 == 10'd38 && frd >= 5'd3 && (31 - frd) >= 8 &&
+                        ((32'd1 << (31 - frd)) & 32'h3FF8_0700) != 0 && !fpscr_r[31 - frd])
                         nf[31] = 1'b1;
                     fast_fpscr_we = 1'b1;
                 end
@@ -665,10 +655,10 @@ module ppc603e_fpu
                     for (int f = 0; f < 8; f++) begin
                         if (fm[f]) begin
                             if (f == 7) begin
-                                nf[31] = frb[31];
-                                nf[28] = frb[28];
+                                nf[31] = frb_r[31];
+                                nf[28] = frb_r[28];
                             end else begin
-                                nf[f*4 +: 4] = frb[f*4 +: 4];
+                                nf[f*4 +: 4] = frb_r[f*4 +: 4];
                             end
                         end
                     end
@@ -716,7 +706,6 @@ module ppc603e_fpu
 
     wire [31:0] cvt_signed_w = cvt_signed_r;
     wire        fp_go        = start && (TRUST_START || is_fpu_op);
-    wire        fp_go_fast   = fp_go && is_fast_op;
 
     // Registered output & multi-cycle IEEE-754 execution FSM
     assign busy = (state != FP_IDLE);
@@ -994,7 +983,19 @@ module ppc603e_fpu
                 unp_use_a_sub_r   <= nuse_a;
                 unp_use_b_sub_r   <= nuse_b;
                 unp_use_c_sub_r   <= nuse_c;
-                state             <= FP_UNPACK2;
+                if (is_fast_op) begin
+                    fin_is_fast_r  <= 1'b1;
+                    fin_fpr_we_r   <= fast_fpr_we;
+                    fin_fpr_r      <= fast_fpr_val;
+                    fin_fpscr_we_r <= fast_fpscr_we;
+                    fin_cr_we_r    <= fast_mcrfs_cr_we || rc;
+                    fin_use_cr1_r  <= rc;
+                    fin_nf_r       <= fast_raw_nf;
+                    fin_cmp_cr4_r  <= fast_mcrfs_cr4;
+                    state          <= FP_FINISH;
+                end else begin
+                    state          <= FP_UNPACK2;
+                end
             end
 
             FP_UNPACK2: begin
@@ -1753,19 +1754,8 @@ module ppc603e_fpu
         shr_is_sub_ctrl_r <= go_sub_shr1 && !commit_mc;
 
         if (in_fp_idle_r) begin
+            state[3:0] <= 4'b0000;
             state[4]   <= fp_go;
-            state[3]   <= 1'b0;
-            state[2:0] <= {3{fp_go_fast}};
-            if (fp_go_fast) begin
-                fin_is_fast_r  <= 1'b1;
-                fin_fpr_we_r   <= fast_fpr_we;
-                fin_fpr_r      <= fast_fpr_val;
-                fin_fpscr_we_r <= fast_fpscr_we;
-                fin_cr_we_r    <= fast_mcrfs_cr_we || in_rc;
-                fin_use_cr1_r  <= in_rc;
-                fin_nf_r       <= fast_raw_nf;
-                fin_cmp_cr4_r  <= fast_mcrfs_cr4;
-            end
         end
         in_fp_idle_r <= next_in_fp_idle;
 

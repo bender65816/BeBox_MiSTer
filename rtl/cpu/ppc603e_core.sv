@@ -4865,13 +4865,12 @@ module ppc603e_core
         end
     endgenerate
 
-    (* keep = 1 *) wire ex_fpu_want_stay    = ex_fpu_want_r && ex_valid && !(fpu_start && fpu_launch_ack) &&
-                                              !((ex_kind == UOP_FPU) && fpu_valid);
-    (* keep = 1 *) wire ex_fw_hold_or_skid  = !core_rst && !redir_valid &&
-                                              (stall_ex ? ex_fpu_want_stay : (ex_skid_valid && ex_skid_r.wait_fpu_op));
-    (* keep = 1 *) wire ex_fw_id_en         = !core_rst && !redir_valid && !stall_ex && !ex_skid_valid &&
-                                              id_valid && !m1_br_redir_r && id_uop_bundle.wait_fpu_op;
-    (* keep = 1 *) wire next_ex_fpu_want_w  = ex_fw_hold_or_skid || (ex_fw_id_en && id_can_issue);
+    (* keep = 1 *) wire ex_fpu_want_stay = !core_rst && ex_fpu_want_r && ex_valid && !(fpu_start && fpu_launch_ack) &&
+                                           !((ex_kind == UOP_FPU) && fpu_valid);
+    (* keep = 1 *) wire ex_fw_skid_pre   = !core_rst && ex_skid_valid && ex_skid_r.wait_fpu_op;
+    (* keep = 1 *) wire ex_fw_id_pre     = !core_rst && !ex_skid_valid && id_valid && !m1_br_redir_r && id_uop_bundle.wait_fpu_op;
+    wire                next_ex_fpu_want_w = !redir_valid &&
+                                             (stall_ex ? ex_fpu_want_stay : (ex_fw_skid_pre || (ex_fw_id_pre && id_can_issue)));
 
     // Main Sequential Pipeline & Architectural State Machine
     always_ff @(posedge clk) begin
